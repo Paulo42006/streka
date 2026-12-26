@@ -209,6 +209,9 @@ export class Game {
           for (const e of events) {
             // Skip local shooter's shot & movement events already predicted at 0ms on the non-host client
             if (e.type === 'shot' && e.shooterId === this.localId) continue;
+            // Skip echoed bullet wall-impacts for local shots (already triggered by advanceCosmeticProjectiles);
+            // keep knife stick impacts since thrown knives are not cosmetically predicted.
+            if (e.type === 'impact' && e.weaponId !== 'knife' && e.shooterId === this.localId) continue;
             if (
               (e.type === 'reload' ||
                 e.type === 'dryfire' ||

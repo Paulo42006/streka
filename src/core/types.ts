@@ -99,7 +99,7 @@ export type GameEvent =
       dirY: number;
       force: number;
     }
-  | { type: 'impact'; x: number; y: number; nx: number; ny: number; fromX: number; fromY: number; weaponId: WeaponId }
+  | { type: 'impact'; x: number; y: number; nx: number; ny: number; fromX: number; fromY: number; weaponId: WeaponId; shooterId?: number }
   | { type: 'reload'; id: number }
   | { type: 'dryfire'; id: number }
   | { type: 'jump'; id: number; double: boolean }

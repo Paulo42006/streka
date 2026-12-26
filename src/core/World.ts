@@ -378,25 +378,53 @@ export class World {
       const y0 = pr.y;
       const x1 = x0 + pr.vx * dt;
       const y1 = y0 + pr.vy * dt;
-      if (raycast(solids, x0, y0, x1, y1)) {
-        pr.alive = false;
-        continue;
-      }
+      const wall = raycast(solids, x0, y0, x1, y1);
+      let bestT = wall ? wall.t : 1;
       let hitBody = false;
       for (const s of this.players) {
         if (!s.alive || s.id === pr.ownerId) continue;
         if (this.mode === 'tdm' && s.team === pr.team) continue;
         const hd = s.head();
-        if (hd && segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r) >= 0) {
-          hitBody = true;
-          break;
+        if (hd) {
+          const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
+          if (t >= 0 && t < bestT) {
+            bestT = t;
+            hitBody = true;
+          }
         }
-        if (segRect(x0, y0, x1, y1, s.bodyHit())) {
+        const hit = segRect(x0, y0, x1, y1, s.bodyHit());
+        if (hit && hit.t < bestT - 1e-4) {
+          bestT = hit.t;
           hitBody = true;
-          break;
         }
       }
       if (hitBody) {
+        pr.alive = false;
+        continue;
+      }
+      const segLen = Math.hypot(x1 - x0, y1 - y0);
+      if (wall) {
+        const hx = x0 + (x1 - x0) * wall.t;
+        const hy = y0 + (y1 - y0) * wall.t;
+        pr.traveled += segLen * wall.t;
+        const sp = pr.speed || 1;
+        const dirX = pr.vx / sp;
+        const dirY = pr.vy / sp;
+        const startOff = pr.def.grip + pr.def.muzzle;
+        const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
+        const fromX = hx - dirX * tail;
+        const fromY = hy - dirY * tail;
+        this.emit({
+          type: 'impact',
+          x: hx,
+          y: hy,
+          nx: wall.nx,
+          ny: wall.ny,
+          fromX,
+          fromY,
+          weaponId: pr.weaponId,
+          shooterId: pr.ownerId,
+        });
         pr.alive = false;
         continue;
       }
@@ -404,7 +432,7 @@ export class World {
       pr.py = y0;
       pr.x = x1;
       pr.y = y1;
-      pr.traveled += Math.hypot(x1 - x0, y1 - y0);
+      pr.traveled += segLen;
       if (pr.traveled > pr.def.range) pr.alive = false;
     }
     this.projectiles = this.projectiles.filter((p) => p.alive);
@@ -951,7 +979,7 @@ export class World {
             break;
           }
         }
-        this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId });
+        this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
         pr.alive = false;
       } else {
         pr.px = x0;
