@@ -1,0 +1,871 @@
+import type { MatchResult } from '../core/Match';
+import { TEAM_COLORS, clamp, type GameMode, type KillCause, type TeamId } from '../core/types';
+import type { World } from '../core/World';
+import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
+import { drawWeaponIcon } from '../entities/Weapon';
+
+export interface KillFeedEntry {
+  killer: string;
+  killerTeam: TeamId;
+  victim: string;
+  victimTeam: TeamId;
+  cause: KillCause;
+  headshot: boolean;
+  life: number;
+  maxLife: number;
+}
+
+export interface CoinBreakdown {
+  kills: number;
+  killCoins: number;
+  headshots: number;
+  headshotCoins: number;
+  winBonus: number;
+  participation: number;
+  total: number;
+  xpEarned?: number;
+  newLevel?: number;
+  levelsGained?: number;
+}
+
+export interface EndOverlayCallbacks {
+  onPlayAgain: () => void;
+  onLobby: () => void;
+}
+
+/**
+ * In-game HUD rendered on the canvas for crisp 60 FPS feedback, plus a small
+ * DOM overlay for the end-of-round scoreboard / pause modal.
+ */
+export class HUD {
+  feed: KillFeedEntry[] = [];
+  private hitMarkerT = 0;
+  private hitMarkerHead = false;
+  private hitMarkerKill = false;
+  private damageFlash = 0;
+  private crosshairSpread = 0;
+  private killBannerT = 0;
+  private killBannerText = '';
+  private killBannerHead = false;
+  private modalEl: HTMLElement | null = null;
+  private overlay: HTMLElement;
+  private vigGrad: CanvasGradient | null = null;
+  private vigW = 0;
+  private vigH = 0;
+  private tabEl: HTMLDivElement;
+  private deathTintEl: HTMLDivElement;
+
+  constructor(overlay: HTMLElement) {
+    this.overlay = overlay;
+    this.deathTintEl = document.createElement('div');
+    this.deathTintEl.className = 'death-tint';
+    this.overlay.appendChild(this.deathTintEl);
+
+    this.tabEl = document.createElement('div');
+    this.tabEl.className = 'tab-board';
+    this.overlay.appendChild(this.tabEl);
+  }
+
+  setDeathTint(active: boolean): void {
+    this.deathTintEl.classList.toggle('active', active);
+  }
+
+  setTabBoard(
+    show: boolean,
+    world?: World,
+    localId?: number,
+    localLevel = 1,
+    pingMs = 0,
+    levelMap?: Map<number, number>,
+  ): void {
+    this.tabEl.classList.toggle('active', show && !!world);
+    if (!show || !world) return;
+    const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const secs = Math.max(0, Math.ceil(world.match.timeLeft));
+    const mm = Math.floor(secs / 60);
+    const ss = String(secs % 60).padStart(2, '0');
+    const rows = sorted
+      .map((p) => {
+        const kd = (p.kills / Math.max(1, p.deaths)).toFixed(2);
+        const lv = p.id === localId ? localLevel : levelMap?.get(p.id) ?? Math.max(1, ((p.id * 3) % 7) + 1);
+        const score = p.kills * 100 + p.headshots * 50;
+        const dot =
+          world.mode === 'tdm'
+            ? `<span class="team-dot" style="background:${TEAM_COLORS[p.team]}"></span>`
+            : `<span class="team-dot" style="background:${p.skin.color === 'rainbow' ? '#ffd44d' : p.skin.color}"></span>`;
+        const status = p.alive ? '<span style="color:#4ade80;font-size:11px;">ALIVE</span>' : '<span style="color:#f87171;font-size:11px;">DEAD</span>';
+        return `<tr class="${p.id === localId ? 'me' : ''}">
+          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${escapeHtml(p.name)}</td>
+          <td>${status}</td>
+          <td class="num">${p.kills}</td>
+          <td class="num">${p.deaths}</td>
+          <td class="num">${kd}</td>
+          <td class="num">${p.headshots}</td>
+          <td class="num" style="color:#f5b942">${score}</td>
+        </tr>`;
+      })
+      .join('');
+
+    const pingTag = pingMs > 0 ? ` • PING ${pingMs}ms` : '';
+    this.tabEl.innerHTML = `<div class="tab-board-card">
+      <div class="tab-board-head">
+        <div class="tab-board-title">${escapeHtml(world.map.name.toUpperCase())} • ${world.mode.toUpperCase()}</div>
+        <div class="tab-board-sub">ROUND ${world.match.round} • ${mm}:${ss}${pingTag}</div>
+      </div>
+      <table class="scoreboard">
+        <thead>
+          <tr>
+            <th>Player</th>
+            <th>Status</th>
+            <th class="num">K</th>
+            <th class="num">D</th>
+            <th class="num">K/D</th>
+            <th class="num">HS</th>
+            <th class="num">Score</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  }
+
+  /** Exposed so Game can sync the zero-lag GPU crosshair without per-frame canvas lag. */
+  get reticleState(): { spread: number; hitAlpha: number; hitRed: boolean; hitKill: boolean } {
+    return {
+      spread: this.crosshairSpread,
+      hitAlpha: this.hitMarkerT > 0 ? Math.min(1, this.hitMarkerT / 0.14) : 0,
+      hitRed: this.hitMarkerHead || this.hitMarkerKill,
+      hitKill: this.hitMarkerKill,
+    };
+  }
+
+  reset(): void {
+    this.feed = [];
+    this.hitMarkerT = 0;
+    this.damageFlash = 0;
+    this.killBannerT = 0;
+    this.hideModal();
+  }
+
+  pushKill(entry: Omit<KillFeedEntry, 'life' | 'maxLife'>): void {
+    this.feed.unshift({ ...entry, life: 6.5, maxLife: 6.5 });
+    if (this.feed.length > 5) this.feed.length = 5;
+  }
+
+  hitMarker(head: boolean, kill: boolean): void {
+    this.hitMarkerT = kill ? 0.34 : head ? 0.28 : 0.2;
+    this.hitMarkerHead = head;
+    this.hitMarkerKill = kill;
+  }
+
+  onLocalDamaged(amount: number): void {
+    this.damageFlash = Math.min(1, this.damageFlash + clamp(amount / 45, 0.22, 0.75));
+  }
+
+  onLocalKill(victimName: string, head: boolean): void {
+    this.killBannerT = 1.6;
+    this.killBannerText = head ? `HEADSHOT  •  ${victimName}` : `ELIMINATED  •  ${victimName}`;
+    this.killBannerHead = head;
+  }
+
+  update(dt: number, local: Stickman | undefined): void {
+    this.hitMarkerT = Math.max(0, this.hitMarkerT - dt);
+    this.damageFlash = Math.max(0, this.damageFlash - dt * 1.9);
+    this.killBannerT = Math.max(0, this.killBannerT - dt);
+    for (let i = this.feed.length - 1; i >= 0; i--) {
+      this.feed[i].life -= dt;
+      if (this.feed[i].life <= 0) this.feed.splice(i, 1);
+    }
+
+    if (local && local.alive) {
+      const w = local.weapon;
+      const moveN = Math.min(1, Math.abs(local.vx) / RUN_SPEED);
+      const targetSpread =
+        w.def.spread * 240 + local.bloom * 240 + w.def.moveSpread * moveN * 260 + (local.grounded ? 0 : 10) + (local.crouching ? -4 : 0);
+      const k = 1 - Math.exp(-dt * 14);
+      this.crosshairSpread += (Math.max(4, Math.min(34, targetSpread)) - this.crosshairSpread) * k;
+    }
+  }
+
+  render(
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number,
+    world: World,
+    local: Stickman | undefined,
+    mouseX: number,
+    mouseY: number,
+    coins: number,
+    showCrosshair: boolean,
+    infiniteAmmo = false,
+    spectateName = '',
+    onlinePingMs = 0,
+  ): void {
+    ctx.save();
+
+    // Damage & low-HP vignette (cached gradient)
+    const lowHp = local && local.alive && local.hp < 35 ? (35 - local.hp) / 35 : 0;
+    const vig = Math.max(this.damageFlash * 0.55, lowHp * 0.35);
+    if (vig > 0.01) {
+      if (!this.vigGrad || this.vigW !== cssW || this.vigH !== cssH) {
+        const g = ctx.createRadialGradient(cssW / 2, cssH / 2, cssH * 0.25, cssW / 2, cssH / 2, cssW * 0.72);
+        g.addColorStop(0, 'rgba(200,20,25,0)');
+        g.addColorStop(1, 'rgba(200,20,25,1)');
+        this.vigGrad = g;
+        this.vigW = cssW;
+        this.vigH = cssH;
+      }
+      ctx.save();
+      ctx.globalAlpha = vig;
+      ctx.fillStyle = this.vigGrad;
+      ctx.fillRect(0, 0, cssW, cssH);
+      ctx.restore();
+    }
+
+    // Subtle corner tags (matches concept art; offset below always-visible FPS counter)
+    ctx.font = '700 12px "Chakra Petch", Rajdhani, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(232,236,242,0.55)';
+    ctx.textAlign = 'left';
+    const netLabel = onlinePingMs > 0 ? `ONLINE (${onlinePingMs}ms)  •  ` : 'LOCAL MATCH  •  ';
+    ctx.fillText(netLabel + world.mode.toUpperCase(), 12, 26);
+    if (world.map.id === 'sandbox') {
+      ctx.fillStyle = 'rgba(245,185,66,0.78)';
+      ctx.fillText('[B] SPAWN CRATE   •   [N] RESPAWN BOTS', 12, 42);
+    }
+    ctx.fillStyle = 'rgba(232,236,242,0.55)';
+    ctx.textAlign = 'right';
+    ctx.fillText(world.map.name.toUpperCase(), cssW - 20, 14);
+
+    this.drawTopCenter(ctx, cssW, world, local);
+    this.drawKillFeed(ctx, cssW);
+
+    if (local) {
+      this.drawBottomLeft(ctx, cssH, local, infiniteAmmo);
+      this.drawBottomRight(ctx, cssW, cssH, local, coins);
+    }
+
+    // Countdown / kill banner
+    if (world.match.phase === 'countdown') {
+      const n = Math.max(1, Math.ceil(world.match.countdown));
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '700 72px "Chakra Petch", sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillText(String(n), cssW / 2 + 2, cssH * 0.36 + 3);
+      ctx.fillStyle = '#f5b942';
+      ctx.fillText(String(n), cssW / 2, cssH * 0.36);
+      ctx.font = '700 15px Rajdhani, sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      ctx.fillText('GET READY', cssW / 2, cssH * 0.36 + 48);
+      ctx.restore();
+    } else if (this.killBannerT > 0) {
+      const a = Math.min(1, this.killBannerT * 2.5);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '700 16px "Chakra Petch", Rajdhani, sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.65)';
+      ctx.fillText(this.killBannerText, cssW / 2 + 1, cssH * 0.22 + 1);
+      ctx.fillStyle = this.killBannerHead ? '#ff4d4f' : '#f5b942';
+      ctx.fillText(this.killBannerText, cssW / 2, cssH * 0.22);
+      ctx.restore();
+    }
+
+    // Respawn / eliminated notice + Spectating target indicator
+    if (local && !local.alive && world.match.phase === 'live') {
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const msg = world.mode === 'lms' ? 'ELIMINATED' : `RESPAWNING IN ${Math.max(0.1, local.respawnT).toFixed(1)}s`;
+      ctx.fillStyle = 'rgba(10,12,16,0.78)';
+      ctx.fillRect(cssW / 2 - 170, cssH - 76, 340, 48);
+      ctx.strokeStyle = 'rgba(255,77,79,0.55)';
+      ctx.strokeRect(cssW / 2 - 170, cssH - 76, 340, 48);
+      ctx.font = '700 14px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#ff6b6d';
+      ctx.fillText(msg, cssW / 2, cssH - 61);
+      if (spectateName) {
+        ctx.font = '600 12px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#e5e7eb';
+        ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 42);
+      }
+      ctx.restore();
+    }
+
+    if (showCrosshair && local && local.alive && world.match.phase !== 'ended') {
+      this.drawCrosshair(ctx, mouseX, mouseY, local);
+    }
+
+    ctx.restore();
+  }
+
+  private drawTopCenter(ctx: CanvasRenderingContext2D, cssW: number, world: World, local: Stickman | undefined): void {
+    const cx = cssW / 2;
+    const m = world.match;
+    const secs = Math.max(0, Math.ceil(m.timeLeft));
+    const mm = Math.floor(secs / 60);
+    const ss = String(secs % 60).padStart(2, '0');
+    const timeStr = `${mm}:${ss}`;
+
+    ctx.save();
+    // Round label
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.font = '700 11px "Chakra Petch", sans-serif';
+    ctx.fillStyle = 'rgba(232,236,242,0.72)';
+    ctx.fillText(`ROUND ${m.round}`, cx, 8);
+
+    // Timer center box
+    const tw = 90;
+    const th = 36;
+    const ty = 22;
+    ctx.fillStyle = 'rgba(12,14,19,0.88)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1;
+    ctx.fillRect(cx - tw / 2, ty, tw, th);
+    ctx.strokeRect(cx - tw / 2, ty, tw, th);
+
+    ctx.font = '700 24px "Chakra Petch", sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = secs <= 10 ? '#ff5555' : '#f4f6f8';
+    ctx.fillText(timeStr, cx, ty + th / 2 + 1);
+
+    if (world.mode === 'tdm') {
+      // Red slanted wing
+      ctx.fillStyle = 'rgba(210,48,50,0.88)';
+      ctx.beginPath();
+      ctx.moveTo(cx - tw / 2 - 86, ty + 4);
+      ctx.lineTo(cx - tw / 2, ty + 4);
+      ctx.lineTo(cx - tw / 2, ty + th - 4);
+      ctx.lineTo(cx - tw / 2 - 74, ty + th - 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Blue slanted wing
+      ctx.fillStyle = 'rgba(42,118,225,0.88)';
+      ctx.beginPath();
+      ctx.moveTo(cx + tw / 2, ty + 4);
+      ctx.lineTo(cx + tw / 2 + 86, ty + 4);
+      ctx.lineTo(cx + tw / 2 + 74, ty + th - 4);
+      ctx.lineTo(cx + tw / 2, ty + th - 4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.font = '700 14px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#fff';
+      ctx.fillText('RED', cx - tw / 2 - 42, ty + th / 2 + 1);
+      ctx.fillText('BLUE', cx + tw / 2 + 42, ty + th / 2 + 1);
+
+      // Score pill beneath timer
+      ctx.fillStyle = 'rgba(10,12,16,0.82)';
+      ctx.fillRect(cx - 46, ty + th + 2, 92, 22);
+      ctx.font = '700 17px "Chakra Petch", sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = TEAM_COLORS[1];
+      ctx.fillText(String(m.teamScore[1]), cx - 8, ty + th + 13);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.fillText('-', cx, ty + th + 13);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = TEAM_COLORS[2];
+      ctx.fillText(String(m.teamScore[2]), cx + 8, ty + th + 13);
+    } else if (world.mode === 'ffa') {
+      const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+      const leader = sorted[0];
+      const mine = local?.kills ?? 0;
+      ctx.fillStyle = 'rgba(12,14,19,0.82)';
+      ctx.fillRect(cx - 108, ty + th + 2, 216, 22);
+      ctx.font = '700 13px Rajdhani, sans-serif';
+      ctx.fillStyle = '#f5b942';
+      ctx.textAlign = 'center';
+      ctx.fillText(`LEADER: ${leader ? `${leader.name} (${leader.kills})` : '—'}   •   YOU: ${mine}`, cx, ty + th + 13);
+    } else {
+      const alive = world.players.filter((p) => p.alive).length;
+      ctx.fillStyle = 'rgba(12,14,19,0.82)';
+      ctx.fillRect(cx - 72, ty + th + 2, 144, 22);
+      ctx.font = '700 13px "Chakra Petch", sans-serif';
+      ctx.fillStyle = alive <= 2 ? '#ff5c5c' : '#e8eaee';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${alive} ALIVE`, cx, ty + th + 13);
+    }
+
+    ctx.restore();
+  }
+
+  private drawKillFeed(ctx: CanvasRenderingContext2D, cssW: number): void {
+    let y = 40;
+    const xRight = cssW - 18;
+    ctx.save();
+    for (const e of this.feed) {
+      const alpha = Math.min(1, e.life / 1.0);
+      ctx.globalAlpha = alpha;
+      const killerTxt = e.killer;
+      const victimTxt = e.victim;
+      const hsTxt = e.headshot ? ' (HS)' : '';
+      ctx.font = '700 13px Rajdhani, sans-serif';
+      const kw = ctx.measureText(killerTxt).width;
+      const vw = ctx.measureText(victimTxt).width;
+      const hsw = hsTxt ? ctx.measureText(hsTxt).width : 0;
+      const iconW = e.cause === 'lava' || e.cause === 'grenade' ? 42 : 42;
+      const pad = 10;
+      const w = pad + kw + 8 + iconW + 8 + vw + hsw + pad;
+      const h = 24;
+      const x = xRight - w;
+
+      ctx.fillStyle = 'rgba(12,14,19,0.78)';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = e.headshot ? '#ff4d4f' : 'rgba(255,255,255,0.18)';
+      ctx.fillRect(xRight - 2, y, 2, h);
+
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      let cx = x + pad;
+      ctx.fillStyle = e.killer === 'LAVA' ? '#ff8a24' : e.killerTeam ? TEAM_COLORS[e.killerTeam] : '#f5b942';
+      ctx.fillText(killerTxt, cx, y + h / 2 + 0.5);
+      cx += kw + 8;
+
+      if (e.cause === 'lava' || e.cause === 'grenade') {
+        ctx.fillStyle = e.cause === 'lava' ? '#ff7a2a' : '#fb923c';
+        ctx.textAlign = 'center';
+        ctx.font = '700 11px "Chakra Petch", sans-serif';
+        ctx.fillText(e.cause === 'lava' ? 'LAVA' : 'FRAG', cx + iconW / 2, y + h / 2 + 0.5);
+        ctx.font = '700 13px Rajdhani, sans-serif';
+        ctx.textAlign = 'left';
+      } else {
+        drawWeaponIcon(ctx, e.cause, cx + iconW / 2, y + h / 2, iconW - 4, 14, e.headshot ? '#ffcfcf' : '#e6ebf2');
+      }
+      cx += iconW + 8;
+
+      ctx.fillStyle = e.victimTeam ? TEAM_COLORS[e.victimTeam] : '#e8eaee';
+      ctx.fillText(victimTxt, cx, y + h / 2 + 0.5);
+      if (hsTxt) {
+        cx += vw;
+        ctx.fillStyle = '#ff5254';
+        ctx.fillText(hsTxt, cx, y + h / 2 + 0.5);
+      }
+
+      y += h + 5;
+    }
+    ctx.restore();
+  }
+
+  private drawBottomLeft(ctx: CanvasRenderingContext2D, cssH: number, local: Stickman, infiniteAmmo: boolean): void {
+    const x = 20;
+    const y = cssH - 96;
+    ctx.save();
+
+    // HP bar row
+    const hpRatio = clamp(local.hp / local.maxHp, 0, 1);
+    const barW = 160;
+    const barH = 14;
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(x, y + 6, 12, 3);
+    ctx.fillRect(x + 4.5, y + 1.5, 3, 12);
+
+    ctx.fillStyle = 'rgba(12,14,19,0.85)';
+    ctx.fillRect(x + 20, y, barW, barH);
+    ctx.fillStyle = hpRatio > 0.55 ? '#45d66b' : hpRatio > 0.25 ? '#f5b942' : '#ff4d4f';
+    ctx.fillRect(x + 20, y, barW * hpRatio, barH);
+    ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+    ctx.strokeRect(x + 20, y, barW, barH);
+
+    ctx.font = '700 15px "Chakra Petch", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#eef1f5';
+    ctx.fillText(`${Math.ceil(local.hp)}/${local.maxHp} HP`, x + 190, y + barH / 2 + 0.5);
+
+    // Weapon slots + ammo panel
+    const sy = y + 22;
+    const slotH = 54;
+    const primaryW = 166;
+    const sideW = 54;
+    const cur = local.weapon;
+
+    // Main active ammo + kit block
+    ctx.fillStyle = 'rgba(12,14,19,0.88)';
+    ctx.fillRect(x, sy, primaryW, slotH);
+    ctx.strokeStyle = 'rgba(245,185,66,0.45)';
+    ctx.strokeRect(x, sy, primaryW, slotH);
+
+    drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 72, 26, '#eef1f5');
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'alphabetic';
+    if (cur.isMelee) {
+      ctx.font = '700 18px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#e8eaee';
+      ctx.fillText('MELEE', x + primaryW - 10, sy + 28);
+    } else if (infiniteAmmo) {
+      ctx.font = '700 28px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#4ade80';
+      ctx.fillText('∞', x + primaryW - 10, sy + 30);
+    } else if (cur.reloading) {
+      ctx.font = '700 13px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#f5b942';
+      ctx.fillText('RELOAD', x + primaryW - 10, sy + 28);
+    } else {
+      ctx.font = '700 22px "Chakra Petch", sans-serif';
+      ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
+      const ammoStr = String(cur.ammo);
+      const resStr = ` / ${cur.reserve}`;
+      const resW = (() => {
+        ctx.font = '600 14px "Chakra Petch", sans-serif';
+        return ctx.measureText(resStr).width;
+      })();
+      ctx.font = '600 14px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#8b94a3';
+      ctx.fillText(resStr, x + primaryW - 10, sy + 28);
+      ctx.font = '700 22px "Chakra Petch", sans-serif';
+      ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
+      ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
+    }
+    ctx.font = '700 11px Rajdhani, sans-serif';
+    ctx.fillStyle = '#9aa3b2';
+    ctx.textAlign = 'right';
+    ctx.fillText(`KIT: ${local.kit.name.toUpperCase()}`, x + primaryW - 10, sy + 45);
+
+    // 3 slot mini-boxes (with knife-available indicator on slot 3)
+    const labels = ['1', '2', '3'];
+    let sx = x + primaryW + 8;
+    for (let i = 0; i < 3; i++) {
+      const active = local.slot === i;
+      const primaryDropped = i === 0 && !local.hasPrimary;
+      const knifeGone = i === 2 && !local.hasKnife;
+      ctx.fillStyle = active ? 'rgba(245,185,66,0.18)' : 'rgba(12,14,19,0.78)';
+      ctx.fillRect(sx, sy, sideW, slotH);
+      ctx.strokeStyle = active ? '#f5b942' : knifeGone || primaryDropped ? 'rgba(255,90,90,0.35)' : 'rgba(255,255,255,0.16)';
+      ctx.strokeRect(sx, sy, sideW, slotH);
+      drawWeaponIcon(
+        ctx,
+        local.weapons[i].def.id,
+        sx + sideW / 2,
+        sy + 26,
+        sideW - 12,
+        20,
+        knifeGone || primaryDropped ? 'rgba(139,148,163,0.28)' : active ? '#ffffff' : '#8b94a3',
+      );
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = '700 10px "Chakra Petch", sans-serif';
+      ctx.fillStyle = active ? '#f5b942' : '#7b8494';
+      ctx.fillText(labels[i], sx + 5, sy + 4);
+      if (i === 0 && primaryDropped) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = '700 9px Rajdhani, sans-serif';
+        ctx.fillStyle = '#ff6b6d';
+        ctx.fillText('EMPTY', sx + sideW / 2, sy + slotH - 3);
+      } else if (i === 2) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = '700 9px Rajdhani, sans-serif';
+        ctx.fillStyle = local.hasKnife ? '#4ade80' : '#ff6b6d';
+        ctx.fillText(local.hasKnife ? 'G / RMB' : 'THROWN', sx + sideW / 2, sy + slotH - 3);
+      }
+      sx += sideW + 6;
+    }
+    ctx.restore();
+  }
+
+  private drawBottomRight(ctx: CanvasRenderingContext2D, cssW: number, cssH: number, local: Stickman, coins: number): void {
+    const xRight = cssW - 20;
+    const y = cssH - 74;
+    ctx.save();
+
+    // Coin pill above roll box
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 18px "Chakra Petch", sans-serif';
+    ctx.fillStyle = '#f5b942';
+    const coinText = String(coins);
+    const cw = ctx.measureText(coinText).width;
+    ctx.fillText(coinText, xRight, y - 16);
+    ctx.beginPath();
+    ctx.arc(xRight - cw - 12, y - 16, 7, 0, Math.PI * 2);
+    ctx.fillStyle = '#f5b942';
+    ctx.fill();
+    ctx.strokeStyle = '#996206';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Dodge Roll indicator
+    const boxW = 152;
+    const boxH = 52;
+    const bx = xRight - boxW;
+    const ready = local.rollCd <= 0 && !local.rolling;
+    const cdTotal = ROLL_CD + 0.38;
+    const progress = ready ? 1 : clamp(1 - local.rollCd / cdTotal, 0, 1);
+
+    ctx.fillStyle = 'rgba(12,14,19,0.88)';
+    ctx.fillRect(bx, y, boxW, boxH);
+    if (!ready) {
+      ctx.fillStyle = 'rgba(74,222,128,0.16)';
+      ctx.fillRect(bx, y, boxW * progress, boxH);
+    }
+    ctx.strokeStyle = ready ? 'rgba(74,222,128,0.7)' : 'rgba(255,255,255,0.18)';
+    ctx.strokeRect(bx, y, boxW, boxH);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = '700 14px "Chakra Petch", sans-serif';
+    ctx.fillStyle = '#eef1f5';
+    ctx.fillText('DODGE ROLL', bx + 12, y + 10);
+
+    ctx.font = '700 12px Rajdhani, sans-serif';
+    ctx.fillStyle = ready ? '#4ade80' : '#f5b942';
+    ctx.fillText(ready ? '[READY]  SHIFT' : `${local.rollCd.toFixed(1)}s`, bx + 12, y + 29);
+
+    // Small status dot/chevron
+    ctx.fillStyle = ready ? '#4ade80' : '#555d6b';
+    ctx.beginPath();
+    ctx.arc(xRight - 18, y + boxH / 2, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Compact equipment badges (Jetpack & Grenades) left of Dodge Roll box
+    let badgeX = bx - 8;
+    if (local.hasJetpack) {
+      const bw = 96;
+      badgeX -= bw;
+      const hot = local.jetpackOverheated;
+      ctx.fillStyle = 'rgba(12,14,19,0.88)';
+      ctx.fillRect(badgeX, y, bw, boxH);
+      // Subtle heat fill bar inside badge
+      if (local.jetpackHeat > 0.01) {
+        ctx.fillStyle = hot ? 'rgba(255,77,79,0.32)' : 'rgba(255,174,66,0.22)';
+        ctx.fillRect(badgeX, y, bw * local.jetpackHeat, boxH);
+      }
+      ctx.strokeStyle = hot ? '#ff4d4f' : local.jetpacking ? '#ffae42' : '#22d3ee';
+      ctx.strokeRect(badgeX, y, bw, boxH);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.font = '700 12px "Chakra Petch", sans-serif';
+      ctx.fillStyle = hot ? '#ff6b6d' : '#22d3ee';
+      ctx.fillText(hot ? 'OVERHEAT' : 'JETPACK', badgeX + bw / 2, y + 10);
+      ctx.font = '700 10px Rajdhani, sans-serif';
+      ctx.fillStyle = hot ? '#ff8b8d' : local.jetpacking ? '#ffae42' : '#9aa3b2';
+      ctx.fillText(hot ? 'COOLING...' : 'HOLD SPACE', badgeX + bw / 2, y + 29);
+      badgeX -= 8;
+    }
+    if (local.grenades > 0) {
+      const bw = 74;
+      badgeX -= bw;
+      ctx.fillStyle = 'rgba(12,14,19,0.88)';
+      ctx.fillRect(badgeX, y, bw, boxH);
+      ctx.strokeStyle = '#fb923c';
+      ctx.strokeRect(badgeX, y, bw, boxH);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.font = '700 13px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#fb923c';
+      ctx.fillText(`FRAG ×${local.grenades}`, badgeX + bw / 2, y + 10);
+      ctx.font = '700 10px Rajdhani, sans-serif';
+      ctx.fillStyle = '#9aa3b2';
+      ctx.fillText('KEY [C]', badgeX + bw / 2, y + 29);
+    }
+    ctx.restore();
+  }
+
+  private drawCrosshair(ctx: CanvasRenderingContext2D, mx: number, my: number, local: Stickman): void {
+    const gap = this.crosshairSpread;
+    const len = 7;
+    ctx.save();
+    ctx.translate(mx, my);
+
+    // Outer subtle dark outline + crisp white ticks
+    const drawTicks = (stroke: string, width: number) => {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(-gap - len, 0);
+      ctx.lineTo(-gap, 0);
+      ctx.moveTo(gap, 0);
+      ctx.lineTo(gap + len, 0);
+      ctx.moveTo(0, -gap - len);
+      ctx.lineTo(0, -gap);
+      ctx.moveTo(0, gap);
+      ctx.lineTo(0, gap + len);
+      ctx.stroke();
+    };
+    drawTicks('rgba(0,0,0,0.75)', 4);
+    drawTicks(local.rolling ? 'rgba(255,100,100,0.6)' : '#f8fafc', 1.8);
+
+    // Center dot
+    ctx.fillStyle = local.rolling ? '#ff5555' : '#f5b942';
+    ctx.beginPath();
+    ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Reload arc
+    const w = local.weapon;
+    if (w.reloading) {
+      const r = gap + len + 7;
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = '#f5b942';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
+      ctx.stroke();
+    }
+
+    // Hitmarker X
+    if (this.hitMarkerT > 0) {
+      const a = Math.min(1, this.hitMarkerT / 0.14);
+      const col = this.hitMarkerHead || this.hitMarkerKill ? '#ff3b47' : '#ffffff';
+      const inner = this.hitMarkerKill ? 5 : 4;
+      const outer = this.hitMarkerKill ? 14 : 11;
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = this.hitMarkerHead || this.hitMarkerKill ? 2.6 : 2;
+      ctx.beginPath();
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          ctx.moveTo(sx * inner, sy * inner);
+          ctx.lineTo(sx * outer, sy * outer);
+        }
+      }
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ==================== DOM End-of-Round / Pause ====================
+  showEndOverlay(world: World, result: MatchResult, localId: number, coins: CoinBreakdown, cb: EndOverlayCallbacks): void {
+    this.hideModal();
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-backdrop';
+
+    const titleClass = result.winnerTeam === 1 ? 'red' : result.winnerTeam === 2 ? 'blue' : 'gold';
+    const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const mvp = world.get(result.mvpId) ?? sorted[0];
+
+    const rows = sorted
+      .map((p) => {
+        const kd = (p.kills / Math.max(1, p.deaths)).toFixed(2);
+        const dot =
+          world.mode === 'tdm'
+            ? `<span class="team-dot" style="background:${TEAM_COLORS[p.team]}"></span>`
+            : `<span class="team-dot" style="background:${p.skin.color}"></span>`;
+        const isMe = p.id === localId;
+        const isMvp = mvp && p.id === mvp.id;
+        return `<tr class="${isMe ? 'me' : ''}">
+          <td>${dot}${escapeHtml(p.name)}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
+          <td class="num">${p.kills}</td>
+          <td class="num">${p.deaths}</td>
+          <td class="num">${p.headshots}</td>
+          <td class="num">${kd}</td>
+        </tr>`;
+      })
+      .join('');
+
+    const scoreSub =
+      world.mode === 'tdm'
+        ? `RED ${world.match.teamScore[1]} — ${world.match.teamScore[2]} BLUE`
+        : world.mode === 'ffa'
+          ? 'FREE-FOR-ALL'
+          : 'LAST MAN STANDING';
+
+    wrap.innerHTML = `
+      <div class="modal-card">
+        <div class="end-banner">
+          <div class="end-title ${titleClass}">${escapeHtml(result.title)}</div>
+          <div class="end-sub">${scoreSub} • ${escapeHtml(world.map.name)}</div>
+        </div>
+        ${
+          mvp
+            ? `<div class="mvp-strip">
+                <div><span class="mvp-badge">MVP</span>${escapeHtml(mvp.name)}</div>
+                <div>${mvp.kills} K / ${mvp.deaths} D / ${mvp.headshots} HS</div>
+              </div>`
+            : ''
+        }
+        <table class="scoreboard">
+          <thead>
+            <tr>
+              <th>Player</th>
+              <th class="num">Kills</th>
+              <th class="num">Deaths</th>
+              <th class="num">HS</th>
+              <th class="num">K/D</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <div class="coin-breakdown">
+          <span>Kills (${coins.kills}) <b>+${coins.killCoins}</b></span>
+          <span>Headshots (${coins.headshots}) <b>+${coins.headshotCoins}</b></span>
+          ${coins.winBonus > 0 ? `<span>Win Bonus <b>+${coins.winBonus}</b></span>` : ''}
+          <span>Match <b>+${coins.participation}</b></span>
+          ${coins.xpEarned ? `<span>XP <b style="color:#60a5fa">+${coins.xpEarned}${coins.levelsGained ? ` (LV. ${coins.newLevel}!)` : ''}</b></span>` : ''}
+          <span class="total">TOTAL +${coins.total} COINS</span>
+        </div>
+        <div class="modal-actions">
+          <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">Lobby</button>
+          <button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;">Play Again</button>
+        </div>
+      </div>
+    `;
+
+    wrap.querySelector('[data-act="again"]')?.addEventListener('click', () => {
+      this.hideModal();
+      cb.onPlayAgain();
+    });
+    wrap.querySelector('[data-act="lobby"]')?.addEventListener('click', () => {
+      this.hideModal();
+      cb.onLobby();
+    });
+
+    this.overlay.appendChild(wrap);
+    this.modalEl = wrap;
+  }
+
+  showPauseOverlay(cb: { onResume: () => void; onRestart: () => void; onLobby: () => void }): void {
+    this.hideModal();
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-backdrop';
+    wrap.innerHTML = `
+      <div class="modal-card" style="width:min(380px,90vw);text-align:center;">
+        <div class="end-title gold" style="font-size:32px;">PAUSED</div>
+        <div class="modal-actions" style="flex-direction:column;gap:8px;margin-top:6px;">
+          <button class="play-btn" data-act="resume" style="width:100%;padding:11px;font-size:17px;">Resume</button>
+          <button class="btn-secondary" data-act="restart" style="padding:10px;">Restart Round</button>
+          <button class="btn-secondary" data-act="lobby" style="padding:10px;">Back to Lobby</button>
+        </div>
+      </div>
+    `;
+    wrap.querySelector('[data-act="resume"]')?.addEventListener('click', () => {
+      this.hideModal();
+      cb.onResume();
+    });
+    wrap.querySelector('[data-act="restart"]')?.addEventListener('click', () => {
+      this.hideModal();
+      cb.onRestart();
+    });
+    wrap.querySelector('[data-act="lobby"]')?.addEventListener('click', () => {
+      this.hideModal();
+      cb.onLobby();
+    });
+    this.overlay.appendChild(wrap);
+    this.modalEl = wrap;
+  }
+
+  hideModal(): void {
+    if (this.modalEl) {
+      this.modalEl.remove();
+      this.modalEl = null;
+    }
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export type { GameMode };

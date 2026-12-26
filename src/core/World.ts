@@ -1,0 +1,1057 @@
+import { Projectile } from '../entities/Projectile';
+import { RUN_SPEED, Stickman, type CollisionMap } from '../entities/Stickman';
+import { WEAPONS, WeaponState } from '../entities/Weapon';
+import type { BreakableCrate, Grenade, Pickup, PickupKind, ThrownKnife } from '../entities/WorldObjects';
+import type { KitDef } from '../data/kits';
+import type { SkinLoadout } from '../data/skins';
+import type { GameMap } from '../maps/MapBase';
+import type { NetWorldSnapshot } from '../network/NetworkClient';
+import { Match } from './Match';
+import { GRAVITY, pointInSolid, raycast, segCircle, segRect, type Solid } from './Physics';
+import {
+  emptyCommand,
+  pick,
+  rand,
+  type GameEvent,
+  type GameMode,
+  type KillCause,
+  type PlayerCommand,
+  type TeamId,
+  type WeaponId,
+} from './types';
+
+/** Plain-data snapshot of the authoritative state (for Phase 2 netcode). */
+export interface WorldSnapshot {
+  time: number;
+  phase: string;
+  timeLeft: number;
+  teamScore: [number, number];
+  players: {
+    id: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    h: number;
+    aim: number;
+    facing: number;
+    hp: number;
+    alive: boolean;
+    slot: number;
+    ammo: number;
+    flags: number; // bit0 crouch, bit1 roll, bit2 wall, bit3 ladder, bit4 grounded
+    kills: number;
+    deaths: number;
+  }[];
+  projectiles: { x: number; y: number; vx: number; vy: number; w: WeaponId; o: number }[];
+}
+
+/**
+ * Authoritative simulation. Pure state + rules: consumes PlayerCommands,
+ * produces GameEvents. Contains no rendering, audio or DOM code, so the exact
+ * same class can run on a Node/Socket.io server in Phase 2.
+ */
+export class World {
+  map: GameMap;
+  mode: GameMode;
+  players: Stickman[] = [];
+  projectiles: Projectile[] = [];
+  crates: BreakableCrate[] = [];
+  pickups: Pickup[] = [];
+  knives: ThrownKnife[] = [];
+  grenades: Grenade[] = [];
+  events: GameEvent[] = [];
+  time = 0;
+  tick = 0;
+  match: Match;
+  private nextId = 1;
+  private nextObjId = 1;
+  private activeSolids: Solid[] = [];
+  private collisionMap: CollisionMap;
+  private airdropT = 18;
+  private readonly emit = (e: GameEvent) => this.events.push(e);
+
+  constructor(map: GameMap, mode: GameMode) {
+    this.map = map;
+    this.mode = mode;
+    this.match = new Match(mode);
+    this.collisionMap = { solids: this.activeSolids, ladders: map.ladders };
+    this.spawnInitialObjects();
+  }
+
+  private rebuildSolids(): void {
+    this.activeSolids.length = 0;
+    for (const s of this.map.solids) this.activeSolids.push(s);
+    for (const c of this.crates) if (c.alive) this.activeSolids.push(c.solid);
+  }
+
+  private spawnInitialObjects(): void {
+    this.crates.length = 0;
+    this.pickups.length = 0;
+    this.knives.length = 0;
+    this.grenades.length = 0;
+    for (const sp of this.map.breakableSpawns) {
+      this.spawnCrate(sp.x, sp.y);
+    }
+    for (const ps of this.map.pickupSpawns) {
+      this.spawnPickup(ps.x, ps.y, ps.kind, false, false);
+    }
+    this.rebuildSolids();
+  }
+
+  spawnCrate(x: number, y: number): BreakableCrate {
+    const w = 44;
+    const h = 44;
+    const solid: Solid = { x, y, w, h, kind: 'crate', oneWay: false, climbable: false };
+    const crate: BreakableCrate = { id: this.nextObjId++, x, y, w, h, hp: 55, maxHp: 55, alive: true, flash: 0, solid };
+    this.crates.push(crate);
+    this.rebuildSolids();
+    return crate;
+  }
+
+  spawnPickup(
+    x: number,
+    y: number,
+    kind: PickupKind,
+    damaged = false,
+    parachute = false,
+    weaponId?: WeaponId,
+    dropOwnerId = -1,
+    tossVx?: number,
+  ): Pickup {
+    const rarePool: WeaponId[] = ['sniper', 'shotgun', 'revolver'];
+    const p: Pickup = {
+      id: this.nextObjId++,
+      x,
+      y,
+      vx: tossVx ?? (damaged ? rand(-90, 90) : rand(-40, 40)),
+      vy: parachute ? 65 : damaged ? -180 : -160,
+      kind,
+      weaponId: kind === 'rare_weapon' ? (weaponId ?? pick(rarePool)) : undefined,
+      life: damaged ? 3.5 : 18, // Ground loot despawns after 18s (damaged jetpacks after 3.5s)
+      bob: rand(0, Math.PI * 2),
+      grounded: false,
+      damaged,
+      sparkT: 0.1,
+      parachute,
+      pickupCd: dropOwnerId >= 0 ? 0.8 : 0,
+      dropOwnerId,
+    };
+    this.pickups.push(p);
+    return p;
+  }
+
+  respawnAllBots(): void {
+    for (const p of this.players) {
+      if (!p.isBot) continue;
+      const sp = this.match.pickSpawn(this, p);
+      p.spawn(sp.x, sp.y);
+      this.emit({ type: 'spawn', id: p.id });
+    }
+  }
+
+  addPlayer(name: string, team: TeamId, isBot: boolean, skin: SkinLoadout, kit: KitDef): Stickman {
+    const s = new Stickman(this.nextId++, name, team, isBot, skin, kit);
+    this.players.push(s);
+    return s;
+  }
+
+  get(id: number): Stickman | undefined {
+    return this.players.find((p) => p.id === id);
+  }
+
+  hostile(a: Stickman, b: Stickman): boolean {
+    if (a === b) return false;
+    return this.mode !== 'tdm' || a.team !== b.team;
+  }
+
+  lineOfSight(x0: number, y0: number, x1: number, y1: number): boolean {
+    return raycast(this.activeSolids, x0, y0, x1, y1) === null;
+  }
+
+  start(): void {
+    this.match.spawnAll(this);
+  }
+
+  step(dt: number, commands: Map<number, PlayerCommand>): void {
+    this.time += dt;
+    this.tick++;
+    this.match.update(this, dt);
+    const live = this.match.phase === 'live';
+    for (const p of this.players) {
+      let cmd = commands.get(p.id) ?? emptyCommand();
+      if (!live) {
+        const c = emptyCommand();
+        c.aimX = cmd.aimX;
+        c.aimY = cmd.aimY;
+        cmd = c;
+      }
+      p.update(cmd, dt, this.collisionMap, this.emit);
+      if (!p.alive) continue;
+      p.updateWeapons(dt, this.emit);
+      if (live) this.handleCombat(p, cmd);
+      if (this.map.isInLava(p.x, p.y)) {
+        this.emit({ type: 'lava', id: p.id, x: p.x, y: Math.min(p.y, this.map.lava.y) });
+        const credit = this.time - p.lastAttackerTime < 4 ? p.lastAttacker : -1;
+        this.kill(p, credit, 'lava', false, 0, -1, 200);
+      }
+    }
+    this.updateProjectiles(dt);
+    this.updateWorldObjects(dt, live);
+  }
+
+  // ------------------------------------------------------------ combat
+  private handleCombat(p: Stickman, cmd: PlayerCommand): void {
+    if (cmd.switchSlot >= 0) {
+      if (cmd.switchSlot === 0 && !p.hasPrimary) {
+        // Primary dropped; stay on Secondary/Knife
+      } else if (cmd.switchSlot === 2 && !p.hasKnife) {
+        // Can't equip knife while thrown
+      } else {
+        p.switchTo(cmd.switchSlot, this.emit);
+      }
+    }
+
+    // Manual weapon drop (X): drops current Primary onto the ground as a collectible pickup
+    if (cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+      const oldWid = p.weapons[0].def.id;
+      this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165);
+      p.hasPrimary = false;
+      p.switchTo(1, this.emit);
+      this.emit({ type: 'pickup', id: p.id, label: `DROPPED ${WEAPONS[oldWid].name.toUpperCase()}`, color: '#cbd5e1', x: p.x, y: p.y - 52 });
+      return;
+    }
+
+    if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
+    if (cmd.firePressed) p.triggerBuf = 0.15;
+
+    // Dedicated throwable knife (Right-Click or G) — ONLY allowed when knife is equipped (slot 2)
+    if (cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+      this.throwKnife(p);
+      return;
+    }
+
+    // Dedicated throwable grenade (C)
+    if (cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+      this.throwGrenade(p);
+      return;
+    }
+
+    // anchoring on wall / ladder to draw and shoot
+    if ((cmd.fire || cmd.firePressed) && (p.onWall !== 0 || p.onLadder) && !p.rolling) {
+      if (p.holstered) p.switchT = Math.max(p.switchT, 0.12);
+      p.wallAnchorT = 0.45;
+    }
+    if (!p.canFire()) return;
+    const w = p.weapon;
+    if (w.isMelee) {
+      if (!p.hasKnife) {
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        return;
+      }
+      if ((cmd.firePressed || cmd.fire) && w.cooldown <= 0) this.slash(p);
+      return;
+    }
+    if (w.reloading) return;
+    if (w.ammo <= 0) {
+      if (cmd.firePressed) this.emit({ type: 'dryfire', id: p.id });
+      if (w.startReload()) this.emit({ type: 'reload', id: p.id });
+      return;
+    }
+    const trigger = w.def.auto ? cmd.fire : p.triggerBuf > 0;
+    if (trigger && w.cooldown <= 0) {
+      this.fire(p);
+      p.triggerBuf = 0;
+    }
+  }
+
+  private fire(p: Stickman): void {
+    const w = p.weapon;
+    const d = w.def;
+    w.ammo--;
+    w.cooldown = d.interval;
+    p.spawnProtect = 0;
+    const sh = p.shoulder();
+    const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
+    let spread = d.spread + p.bloom + d.moveSpread * speedN;
+    if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
+    if (p.crouching) spread *= 0.5;
+    for (let i = 0; i < d.pellets; i++) {
+      const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
+      this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
+    }
+    p.bloom = Math.min(d.maxBloom, p.bloom + d.bloom);
+    p.recoil = 1;
+    if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
+    const m = p.muzzle();
+    this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
+    if (w.ammo === 0 && w.startReload()) this.emit({ type: 'reload', id: p.id });
+  }
+
+  private slash(p: Stickman): void {
+    const w = p.weapon;
+    const d = w.def;
+    w.cooldown = d.interval;
+    p.slashT = 0;
+    p.spawnProtect = 0;
+    this.emit({ type: 'slash', id: p.id });
+    const sh = p.shoulder();
+    for (const s of this.players) {
+      if (!s.alive || !this.hostile(p, s)) continue;
+      const r = s.bodyHit();
+      const cx = Math.max(r.x, Math.min(sh.x, r.x + r.w));
+      const cy = Math.max(r.y, Math.min(sh.y, r.y + r.h));
+      const dx = cx - sh.x;
+      const dy = cy - sh.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > d.range) continue;
+      let diff = Math.abs(Math.atan2(dy, dx) - p.aim);
+      if (diff > Math.PI) diff = Math.PI * 2 - diff;
+      if (dist > 18 && diff > 1.15) continue;
+      if (!this.lineOfSight(sh.x, sh.y, cx, cy)) continue;
+      const backstab = s.facing === p.facing && Math.sign(s.x - p.x) === p.facing;
+      const dirX = Math.sign(s.x - p.x) || p.facing;
+      this.damage(s, backstab ? 100 : d.damage, p.id, 'knife', false, dirX, -0.3, cx, cy, sh.x, sh.y);
+    }
+    for (const c of this.crates) {
+      if (!c.alive) continue;
+      const cx = Math.max(c.x, Math.min(sh.x, c.x + c.w));
+      const cy = Math.max(c.y, Math.min(sh.y, c.y + c.h));
+      if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 8) {
+        this.damageCrate(c, 35);
+      }
+    }
+  }
+
+  private throwKnife(p: Stickman): void {
+    p.hasKnife = false;
+    p.spawnProtect = 0;
+    // Automatically switch back to Primary if held, otherwise Secondary
+    if (p.slot === 2) p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+    const sh = p.shoulder();
+    const speed = 1180;
+    this.knives.push({
+      id: this.nextObjId++,
+      x: sh.x + Math.cos(p.aim) * 14,
+      y: sh.y + Math.sin(p.aim) * 14,
+      vx: Math.cos(p.aim) * speed + p.vx * 0.25,
+      vy: Math.sin(p.aim) * speed - 50,
+      rot: p.aim,
+      ownerId: p.id,
+      team: p.team,
+      state: 'flying',
+      stuckPlayerId: -1,
+      stuckCrateId: -1,
+      offsetX: 0,
+      offsetY: 0,
+      life: 28,
+    });
+    this.emit({ type: 'knifethrow', id: p.id });
+  }
+
+  private throwGrenade(p: Stickman): void {
+    p.grenades--;
+    p.spawnProtect = 0;
+    const sh = p.shoulder();
+    const speed = 660;
+    this.grenades.push({
+      id: this.nextObjId++,
+      x: sh.x + Math.cos(p.aim) * 12,
+      y: sh.y + Math.sin(p.aim) * 12,
+      vx: Math.cos(p.aim) * speed + p.vx * 0.3,
+      vy: Math.sin(p.aim) * speed - 120,
+      rot: 0,
+      ownerId: p.id,
+      team: p.team,
+      fuse: 1.6,
+      age: 0,
+    });
+    this.emit({ type: 'knifethrow', id: p.id });
+  }
+
+  private damageCrate(c: BreakableCrate, amount: number): void {
+    if (!c.alive) return;
+    c.hp -= amount;
+    c.flash = 0.08;
+    if (c.hp <= 0) {
+      c.alive = false;
+      this.rebuildSolids();
+      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2 });
+      for (const k of this.knives) {
+        if (k.state === 'stuck_world' && k.stuckCrateId === c.id) {
+          k.state = 'dropped';
+          k.stuckCrateId = -1;
+          k.vx = rand(-50, 50);
+          k.vy = -120;
+        }
+      }
+      const r = Math.random();
+      const kind: PickupKind =
+        r < 0.22 ? 'jetpack' : r < 0.44 ? 'medkit' : r < 0.66 ? 'ammo' : r < 0.84 ? 'grenade' : 'rare_weapon';
+      this.spawnPickup(c.x + c.w / 2, c.y + c.h / 2, kind, false, false);
+    }
+  }
+
+  private updateWorldObjects(dt: number, live: boolean): void {
+    const solids = this.activeSolids;
+
+    for (const c of this.crates) if (c.flash > 0) c.flash -= dt;
+
+    if (live) {
+      this.airdropT -= dt;
+      if (this.airdropT <= 0) {
+        this.airdropT = this.map.id === 'sandbox' ? 14 : 22;
+        if (this.pickups.length < 10) {
+          const ax = rand(220, this.map.width - 220);
+          const kind: PickupKind = Math.random() < 0.55 ? 'jetpack' : Math.random() < 0.5 ? 'rare_weapon' : 'medkit';
+          this.spawnPickup(ax, 70, kind, false, true);
+        }
+      }
+    }
+
+    for (let i = this.pickups.length - 1; i >= 0; i--) {
+      const pk = this.pickups[i];
+      pk.life -= dt;
+      if (pk.pickupCd > 0) pk.pickupCd = Math.max(0, pk.pickupCd - dt);
+      if (pk.life <= 0) {
+        this.pickups.splice(i, 1);
+        continue;
+      }
+      if (!pk.grounded) {
+        const grav = pk.parachute ? 0 : GRAVITY * 0.65;
+        pk.vy = pk.parachute ? 95 : Math.min(pk.vy + grav * dt, 650);
+        const nx = pk.x + pk.vx * dt;
+        const ny = pk.y + pk.vy * dt;
+        if (pointInSolid(solids, nx, pk.y - 6, false)) pk.vx = -pk.vx * 0.4;
+        else pk.x = nx;
+        const hitFloor = pointInSolid(solids, pk.x, ny, true);
+        if (hitFloor && pk.vy >= 0) {
+          pk.y = hitFloor.y;
+          pk.vy = 0;
+          pk.vx = 0;
+          pk.grounded = true;
+          pk.parachute = false;
+        } else {
+          pk.y = ny;
+        }
+      }
+      if (pk.damaged) {
+        pk.sparkT -= dt;
+        if (pk.sparkT <= 0) {
+          pk.sparkT = rand(0.12, 0.25);
+          this.emit({ type: 'impact', x: pk.x + rand(-6, 6), y: pk.y - 8, nx: rand(-0.6, 0.6), ny: -1, fromX: pk.x, fromY: pk.y - 8, weaponId: 'pistol' });
+        }
+        continue;
+      }
+      for (const pl of this.players) {
+        if (!pl.alive) continue;
+        if (pk.pickupCd > 0 && pk.dropOwnerId === pl.id) continue;
+        if (Math.hypot(pl.x - pk.x, pl.y - 24 - (pk.y - 10)) < 32) {
+          if (this.applyPickup(pl, pk)) {
+            this.pickups.splice(i, 1);
+            break;
+          }
+        }
+      }
+    }
+
+    for (let i = this.knives.length - 1; i >= 0; i--) {
+      const k = this.knives[i];
+      k.life -= dt;
+      if (k.life <= 0) {
+        this.knives.splice(i, 1);
+        continue;
+      }
+      if (k.state === 'flying') {
+        const x0 = k.x;
+        const y0 = k.y;
+        k.vy += 460 * dt;
+        const x1 = x0 + k.vx * dt;
+        const y1 = y0 + k.vy * dt;
+        k.rot += (k.vx >= 0 ? 1 : -1) * 26 * dt;
+
+        const wall = raycast(solids, x0, y0, x1, y1);
+        let bestT = wall ? wall.t : 1;
+        let victim: Stickman | null = null;
+        let head = false;
+
+        for (const s of this.players) {
+          if (!s.alive || s.id === k.ownerId) continue;
+          if (this.mode === 'tdm' && s.team === k.team) continue;
+          const hd = s.head();
+          if (hd) {
+            const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r + 3);
+            if (t >= 0 && t < bestT) {
+              bestT = t;
+              victim = s;
+              head = true;
+            }
+          }
+          const bh = segRect(x0, y0, x1, y1, s.bodyHit());
+          if (bh && bh.t < bestT) {
+            bestT = bh.t;
+            victim = s;
+            head = false;
+          }
+        }
+
+        const hx = x0 + (x1 - x0) * bestT;
+        const hy = y0 + (y1 - y0) * bestT;
+        const sp = Math.hypot(k.vx, k.vy) || 1;
+        const dx = k.vx / sp;
+        const dy = k.vy / sp;
+
+        if (victim) {
+          const dmg = head ? 150 : 75;
+          k.x = hx;
+          k.y = hy;
+          k.rot = Math.atan2(dy, dx);
+          this.damage(victim, dmg, k.ownerId, 'knife', head, dx, dy, hx, hy, x0, y0);
+          if (victim.alive) {
+            k.state = 'stuck_player';
+            k.stuckPlayerId = victim.id;
+            k.offsetX = hx - victim.x;
+            k.offsetY = hy - victim.y;
+          } else {
+            k.state = 'dropped';
+            k.vx = dx * 80;
+            k.vy = -120;
+          }
+        } else if (wall) {
+          k.x = hx;
+          k.y = hy;
+          k.rot = Math.atan2(dy, dx);
+          k.state = 'stuck_world';
+          k.vx = 0;
+          k.vy = 0;
+          for (const c of this.crates) {
+            if (c.alive && hx >= c.x - 2 && hx <= c.x + c.w + 2 && hy >= c.y - 2 && hy <= c.y + c.h + 2) {
+              k.stuckCrateId = c.id;
+              this.damageCrate(c, 35);
+              break;
+            }
+          }
+          this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX: x0, fromY: y0, weaponId: 'knife' });
+        } else {
+          k.x = x1;
+          k.y = y1;
+        }
+      } else if (k.state === 'stuck_player') {
+        const host = this.get(k.stuckPlayerId);
+        if (!host || !host.alive) {
+          k.state = 'dropped';
+          k.stuckPlayerId = -1;
+          k.vx = rand(-60, 60);
+          k.vy = -130;
+        } else {
+          k.x = host.x + k.offsetX;
+          k.y = host.y + k.offsetY;
+        }
+      } else if (k.state === 'dropped') {
+        k.vy = Math.min(k.vy + GRAVITY * 0.7 * dt, 700);
+        const ny = k.y + k.vy * dt;
+        const floor = pointInSolid(solids, k.x, ny, true);
+        if (floor && k.vy >= 0) {
+          k.y = floor.y - 3;
+          k.vy = 0;
+          k.vx *= 0.6;
+        } else {
+          k.x += k.vx * dt;
+          k.y = ny;
+        }
+      }
+
+      if (k.state === 'stuck_world' || k.state === 'dropped') {
+        for (const pl of this.players) {
+          if (!pl.alive || pl.hasKnife) continue;
+          if (Math.hypot(pl.x - k.x, pl.y - 24 - k.y) < 32) {
+            pl.hasKnife = true;
+            this.emit({ type: 'pickup', id: pl.id, label: 'KNIFE RECOVERED', color: '#ffe082', x: pl.x, y: pl.y - 52 });
+            this.knives.splice(i, 1);
+            break;
+          }
+        }
+      }
+    }
+
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i];
+      g.age += dt;
+      g.fuse -= dt;
+      g.vy = Math.min(g.vy + GRAVITY * 0.72 * dt, 850);
+      const nx = g.x + g.vx * dt;
+      const ny = g.y + g.vy * dt;
+      if (pointInSolid(solids, nx, g.y, false)) {
+        g.vx = -g.vx * 0.52;
+      } else {
+        g.x = nx;
+      }
+      const fy = pointInSolid(solids, g.x, ny, true);
+      if (fy) {
+        g.vy = -g.vy * 0.45;
+        g.vx *= 0.78;
+      } else {
+        g.y = ny;
+      }
+      g.rot += g.vx * dt * 0.05;
+
+      let explode = g.fuse <= 0;
+      if (!explode && g.age > 0.14) {
+        for (const s of this.players) {
+          if (!s.alive || s.id === g.ownerId) continue;
+          if (this.mode === 'tdm' && s.team === g.team) continue;
+          if (Math.hypot(s.x - g.x, s.y - 28 - g.y) < 22) {
+            explode = true;
+            break;
+          }
+        }
+      }
+      if (explode) {
+        this.detonateGrenade(g);
+        this.grenades.splice(i, 1);
+      }
+    }
+  }
+
+  private applyPickup(p: Stickman, pk: Pickup): boolean {
+    switch (pk.kind) {
+      case 'jetpack':
+        if (p.hasJetpack) return false;
+        p.hasJetpack = true;
+        this.emit({ type: 'pickup', id: p.id, label: 'JETPACK EQUIPPED!', color: '#22d3ee', x: p.x, y: p.y - 56 });
+        return true;
+      case 'medkit':
+        if (p.hp >= p.maxHp) return false;
+        p.hp = p.maxHp;
+        this.emit({ type: 'pickup', id: p.id, label: '+FULL HP', color: '#4ade80', x: p.x, y: p.y - 56 });
+        return true;
+      case 'ammo':
+        for (const w of p.weapons) {
+          if (!w.isMelee) {
+            w.ammo = w.def.mag;
+            w.reserve = w.def.reserve;
+          }
+        }
+        this.emit({ type: 'pickup', id: p.id, label: '+AMMO FULL', color: '#f5b942', x: p.x, y: p.y - 56 });
+        return true;
+      case 'grenade':
+        p.grenades = Math.min(3, p.grenades + 1);
+        this.emit({ type: 'pickup', id: p.id, label: '+1 GRENADE [C]', color: '#fb923c', x: p.x, y: p.y - 56 });
+        return true;
+      case 'rare_weapon': {
+        const wid = pk.weaponId ?? 'sniper';
+        // If already holding a primary, drop the previous one as a collectible pickup
+        if (p.hasPrimary) {
+          const oldWid = p.weapons[0].def.id;
+          this.spawnPickup(p.x - p.facing * 12, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, -p.facing * 125);
+        }
+        p.weapons[0] = new WeaponState(wid);
+        p.hasPrimary = true;
+        p.slot = 0;
+        p.switchT = 0.2;
+        this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: '#ffd166', x: p.x, y: p.y - 56 });
+        return true;
+      }
+    }
+  }
+
+  private detonateGrenade(g: Grenade): void {
+    const r = 145;
+    this.emit({ type: 'explosion', x: g.x, y: g.y, r });
+    for (const c of this.crates) {
+      if (!c.alive) continue;
+      if (Math.hypot(c.x + c.w / 2 - g.x, c.y + c.h / 2 - g.y) < r) {
+        this.damageCrate(c, 80);
+      }
+    }
+    for (const s of this.players) {
+      if (!s.alive) continue;
+      if (this.mode === 'tdm' && s.id !== g.ownerId && s.team === g.team) continue;
+      const dx = s.x - g.x;
+      const dy = s.y - 28 - g.y;
+      const d = Math.hypot(dx, dy);
+      if (d > r) continue;
+      const falloff = 1 - (d / r) * 0.72;
+      const dmg = Math.round(115 * falloff);
+      const nx = d > 1 ? dx / d : 0;
+      const ny = d > 1 ? dy / d - 0.35 : -1;
+      s.hp -= dmg;
+      s.lastHitTime = s.time;
+      s.flash = 0.14;
+      s.vx += nx * 380 * falloff;
+      s.vy += ny * 380 * falloff;
+      this.emit({ type: 'hit', victimId: s.id, attackerId: g.ownerId, weaponId: 'shotgun', headshot: false, damage: dmg, x: s.x, y: s.y - 28, dirX: nx, dirY: ny, fromX: g.x, fromY: g.y });
+      if (s.hp <= 0) {
+        this.kill(s, g.ownerId, 'grenade', false, nx, ny, 1400 * falloff);
+      }
+    }
+  }
+
+  private updateProjectiles(dt: number): void {
+    const solids = this.activeSolids;
+    for (const pr of this.projectiles) {
+      if (!pr.alive) continue;
+      pr.age += dt;
+      const x0 = pr.x;
+      const y0 = pr.y;
+      const x1 = x0 + pr.vx * dt;
+      const y1 = y0 + pr.vy * dt;
+      const wall = raycast(solids, x0, y0, x1, y1);
+      let bestT = wall ? wall.t : 1;
+      let victim: Stickman | null = null;
+      let head = false;
+      for (const s of this.players) {
+        if (!s.alive || s.id === pr.ownerId) continue;
+        if (this.mode === 'tdm' && s.team === pr.team) continue;
+        const hd = s.head();
+        if (hd) {
+          const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
+          if (t >= 0 && t < bestT) {
+            bestT = t;
+            victim = s;
+            head = true;
+          }
+        }
+        const hit = segRect(x0, y0, x1, y1, s.bodyHit());
+        if (hit && hit.t < bestT - 1e-4) {
+          bestT = hit.t;
+          victim = s;
+          head = false;
+        }
+      }
+      const hx = x0 + (x1 - x0) * bestT;
+      const hy = y0 + (y1 - y0) * bestT;
+      const segLen = Math.hypot(x1 - x0, y1 - y0);
+      pr.traveled += segLen * bestT;
+      const sp = pr.speed || 1;
+      const dirX = pr.vx / sp;
+      const dirY = pr.vy / sp;
+      const startOff = pr.def.grip + pr.def.muzzle;
+      const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
+      const fromX = hx - dirX * tail;
+      const fromY = hy - dirY * tail;
+      if (victim) {
+        const dmg = pr.damage() * (head ? pr.def.headMult : 1);
+        this.damage(victim, dmg, pr.ownerId, pr.weaponId, head, dirX, dirY, hx, hy, fromX, fromY);
+        pr.alive = false;
+      } else if (wall) {
+        for (const c of this.crates) {
+          if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
+            this.damageCrate(c, pr.damage());
+            break;
+          }
+        }
+        this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId });
+        pr.alive = false;
+      } else {
+        pr.px = x0;
+        pr.py = y0;
+        pr.x = x1;
+        pr.y = y1;
+        if (pr.traveled > pr.def.range) pr.alive = false;
+      }
+    }
+    this.projectiles = this.projectiles.filter((p) => p.alive);
+  }
+
+  damage(
+    victim: Stickman,
+    amount: number,
+    attackerId: number,
+    weapon: WeaponId,
+    headshot: boolean,
+    dirX: number,
+    dirY: number,
+    x: number,
+    y: number,
+    fromX: number,
+    fromY: number,
+  ): void {
+    if (!victim.alive || victim.spawnProtect > 0) return;
+    const def = WEAPONS[weapon];
+    const attacker = this.get(attackerId);
+    amount = Math.round(amount);
+    victim.hp -= amount;
+    victim.lastHitTime = victim.time;
+    victim.flash = 0.12;
+    victim.lastAttacker = attackerId;
+    victim.lastAttackerTime = this.time;
+    if (victim.onWall === 0 && !victim.onLadder) {
+      victim.vx += dirX * def.knockback;
+      victim.vy += dirY * def.knockback * 0.4;
+    }
+    if (attacker) attacker.damageDealt += amount;
+    this.emit({ type: 'hit', victimId: victim.id, attackerId, weaponId: weapon, headshot, damage: amount, x, y, dirX, dirY, fromX, fromY });
+    if (victim.hp <= 0) this.kill(victim, attackerId, weapon, headshot, dirX, dirY, def.killForce * (headshot ? 1.15 : 1));
+  }
+
+  kill(victim: Stickman, killerId: number, cause: KillCause, headshot: boolean, dirX: number, dirY: number, force: number): void {
+    if (!victim.alive) return;
+    victim.alive = false;
+    victim.hp = 0;
+    victim.deaths++;
+    victim.killedBy = killerId;
+    if (victim.hasJetpack) {
+      victim.hasJetpack = false;
+      victim.jetpacking = false;
+      this.spawnPickup(victim.x, victim.y - 16, 'jetpack', true, false);
+    }
+    const killer = killerId >= 0 ? this.get(killerId) : undefined;
+    if (killer && killer !== victim) {
+      killer.kills++;
+      if (headshot) killer.headshots++;
+    }
+    this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
+    this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
+  }
+
+  /** Compact authoritative snapshot broadcast at ~25 Hz in online rooms. */
+  serializeNet(): NetWorldSnapshot {
+    return {
+      t: this.time,
+      phase: this.match.phase,
+      countdown: this.match.countdown,
+      timeLeft: this.match.timeLeft,
+      round: this.match.round,
+      teamScore: [this.match.teamScore[1], this.match.teamScore[2]],
+      result: this.match.result,
+      players: this.players.map((p) => ({
+        id: p.id,
+        x: Math.round(p.x * 10) / 10,
+        y: Math.round(p.y * 10) / 10,
+        vx: Math.round(p.vx),
+        vy: Math.round(p.vy),
+        aim: Math.round(p.aim * 1000) / 1000,
+        facing: p.facing,
+        hp: Math.ceil(p.hp),
+        alive: p.alive,
+        slot: p.slot,
+        ammo: p.weapon.ammo,
+        reserve: p.weapon.reserve,
+        reloading: p.weapon.reloading,
+        reloadT: Math.round(p.weapon.reloadT * 100) / 100,
+        rollT: Math.round(p.rollT * 100) / 100,
+        rollDir: p.rollDir,
+        rollCd: Math.round(p.rollCd * 100) / 100,
+        onWall: p.onWall,
+        onLadder: p.onLadder,
+        wallDetachT: Math.round(p.wallDetachT * 100) / 100,
+        wallDetachDir: p.wallDetachDir,
+        wallDetachJump: p.wallDetachJump,
+        crouching: p.crouching,
+        grounded: p.grounded,
+        hasJetpack: p.hasJetpack,
+        jetpacking: p.jetpacking,
+        jetpackHeat: Math.round(p.jetpackHeat * 100) / 100,
+        jetpackOverheated: p.jetpackOverheated,
+        hasPrimary: p.hasPrimary,
+        hasKnife: p.hasKnife,
+        grenades: p.grenades,
+        primaryWeaponId: p.weapons[0].def.id,
+        kills: p.kills,
+        deaths: p.deaths,
+        headshots: p.headshots,
+        respawnT: Math.round(p.respawnT * 10) / 10,
+        spawnProtect: Math.round(p.spawnProtect * 10) / 10,
+        flash: Math.round(p.flash * 100) / 100,
+        slashT: Math.round(p.slashT * 100) / 100,
+        recoil: Math.round(p.recoil * 100) / 100,
+        switchT: Math.round(Math.max(0, p.switchT) * 100) / 100,
+      })),
+      projectiles: this.projectiles.map((pr) => ({
+        x: Math.round(pr.x),
+        y: Math.round(pr.y),
+        vx: Math.round(pr.vx),
+        vy: Math.round(pr.vy),
+        w: pr.weaponId,
+        o: pr.ownerId,
+      })),
+      crates: this.crates.map((c) => ({
+        id: c.id,
+        x: c.x,
+        y: c.y,
+        hp: c.hp,
+        alive: c.alive,
+        flash: c.flash,
+      })),
+      pickups: this.pickups.map((pk) => ({
+        id: pk.id,
+        x: Math.round(pk.x),
+        y: Math.round(pk.y),
+        kind: pk.kind,
+        weaponId: pk.weaponId,
+        life: Math.round(pk.life * 10) / 10,
+        bob: pk.bob,
+        grounded: pk.grounded,
+        damaged: pk.damaged,
+        parachute: pk.parachute,
+      })),
+      knives: this.knives.map((k) => ({
+        id: k.id,
+        x: Math.round(k.x),
+        y: Math.round(k.y),
+        rot: Math.round(k.rot * 100) / 100,
+        state: k.state,
+      })),
+      grenades: this.grenades.map((g) => ({
+        id: g.id,
+        x: Math.round(g.x),
+        y: Math.round(g.y),
+        rot: Math.round(g.rot * 100) / 100,
+        fuse: Math.round(g.fuse * 100) / 100,
+      })),
+    };
+  }
+
+  /** Applies an authoritative host snapshot on a non-host client (position & aim interpolation handled per-frame). */
+  applyNetSnapshot(snap: NetWorldSnapshot, localId = -1, forceSnap = false): void {
+    this.time = snap.t;
+    this.match.phase = snap.phase;
+    this.match.countdown = snap.countdown;
+    this.match.timeLeft = snap.timeLeft;
+    this.match.round = snap.round;
+    this.match.teamScore[1] = snap.teamScore[0];
+    this.match.teamScore[2] = snap.teamScore[1];
+    this.match.result = snap.result;
+
+    for (const ps of snap.players) {
+      const p = this.get(ps.id);
+      if (!p) continue;
+      // Snap immediately on first packet, respawn, or large teleport; otherwise client interpolates smoothly
+      const dist = Math.hypot(ps.x - p.x, ps.y - p.y);
+      if (forceSnap || !p.alive || dist > 220) {
+        p.x = ps.x;
+        p.y = ps.y;
+      }
+      p.vx = ps.vx;
+      p.vy = ps.vy;
+      // Keep local client's aim responsive to their own cursor; remote players interpolate aim smoothly
+      if (ps.id !== localId) {
+        if (forceSnap) p.aim = ps.aim;
+        p.facing = ps.facing;
+      }
+      p.hp = ps.hp;
+      p.alive = ps.alive;
+      if (p.weapons[0].def.id !== ps.primaryWeaponId) {
+        p.weapons[0] = new WeaponState(ps.primaryWeaponId);
+      }
+      p.slot = ps.slot;
+      p.weapon.ammo = ps.ammo;
+      p.weapon.reserve = ps.reserve;
+      p.weapon.reloading = ps.reloading;
+      p.weapon.reloadT = ps.reloadT;
+      p.rolling = ps.rollT > 0;
+      p.rollT = ps.rollT;
+      p.rollDir = ps.rollDir;
+      p.rollCd = ps.rollCd;
+      p.onWall = ps.onWall;
+      p.onLadder = ps.onLadder;
+      p.wallDetachT = ps.wallDetachT;
+      p.wallDetachDir = ps.wallDetachDir;
+      p.wallDetachJump = ps.wallDetachJump;
+      p.crouching = ps.crouching;
+      p.grounded = ps.grounded;
+      p.hasJetpack = ps.hasJetpack;
+      p.jetpacking = ps.jetpacking;
+      p.jetpackHeat = ps.jetpackHeat;
+      p.jetpackOverheated = ps.jetpackOverheated;
+      p.hasPrimary = ps.hasPrimary;
+      p.hasKnife = ps.hasKnife;
+      p.grenades = ps.grenades;
+      p.kills = ps.kills;
+      p.deaths = ps.deaths;
+      p.headshots = ps.headshots;
+      p.respawnT = ps.respawnT;
+      p.spawnProtect = ps.spawnProtect;
+      p.flash = ps.flash;
+      p.slashT = ps.slashT;
+      p.recoil = ps.recoil;
+      p.switchT = ps.switchT;
+      p.h = ps.crouching || ps.rollT > 0 ? 32 : 60;
+    }
+
+    // Sync projectiles
+    this.projectiles = snap.projectiles.map((pr) => {
+      const proj = new Projectile(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
+      proj.vx = pr.vx;
+      proj.vy = pr.vy;
+      return proj;
+    });
+
+    // Sync breakable crates
+    let solidsDirty = false;
+    for (const cs of snap.crates) {
+      let c = this.crates.find((x) => x.id === cs.id);
+      if (!c) {
+        const solid: Solid = { x: cs.x, y: cs.y, w: 44, h: 44, kind: 'crate', oneWay: false, climbable: false };
+        c = { id: cs.id, x: cs.x, y: cs.y, w: 44, h: 44, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
+        this.crates.push(c);
+        solidsDirty = true;
+      } else {
+        if (c.alive !== cs.alive) solidsDirty = true;
+        c.hp = cs.hp;
+        c.alive = cs.alive;
+        c.flash = cs.flash;
+      }
+    }
+    if (solidsDirty) this.rebuildSolids();
+
+    // Sync pickups, knives & grenades
+    this.pickups = snap.pickups.map((pk) => ({
+      ...pk,
+      vx: 0,
+      vy: 0,
+      sparkT: 0.2,
+      pickupCd: 0,
+      dropOwnerId: -1,
+    }));
+    this.knives = snap.knives.map((k) => ({
+      ...k,
+      vx: 0,
+      vy: 0,
+      ownerId: -1,
+      team: 0,
+      stuckPlayerId: -1,
+      stuckCrateId: -1,
+      offsetX: 0,
+      offsetY: 0,
+      life: 10,
+    }));
+    this.grenades = snap.grenades.map((g) => ({
+      ...g,
+      vx: 0,
+      vy: 0,
+      ownerId: -1,
+      team: 0,
+      age: 0.2,
+    }));
+  }
+
+  snapshot(): WorldSnapshot {
+    return {
+      time: this.time,
+      phase: this.match.phase,
+      timeLeft: this.match.timeLeft,
+      teamScore: [this.match.teamScore[1], this.match.teamScore[2]],
+      players: this.players.map((p) => ({
+        id: p.id,
+        x: p.x,
+        y: p.y,
+        vx: p.vx,
+        vy: p.vy,
+        h: p.h,
+        aim: p.aim,
+        facing: p.facing,
+        hp: p.hp,
+        alive: p.alive,
+        slot: p.slot,
+        ammo: p.weapon.ammo,
+        flags:
+          (p.crouching ? 1 : 0) | (p.rolling ? 2 : 0) | (p.onWall ? 4 : 0) | (p.onLadder ? 8 : 0) | (p.grounded ? 16 : 0),
+        kills: p.kills,
+        deaths: p.deaths,
+      })),
+      projectiles: this.projectiles.map((p) => ({ x: p.x, y: p.y, vx: p.vx, vy: p.vy, w: p.weaponId, o: p.ownerId })),
+    };
+  }
+}

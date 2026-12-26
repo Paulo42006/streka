@@ -1,0 +1,137 @@
+// Shared, serializable types. Everything that crosses the (future) network
+// boundary lives here: commands go client -> server, events/snapshots go back.
+
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
+/** 0 = no team (FFA), 1 = Red, 2 = Blue */
+export type TeamId = 0 | 1 | 2;
+export type GameMode = 'tdm' | 'ffa' | 'lms';
+export type MapId = 'industrial' | 'desert' | 'meadow' | 'sandbox' | 'random';
+export type PlayableMapId = Exclude<MapId, 'random'>;
+export type WeaponId =
+  | 'ar'
+  | 'pistol'
+  | 'smg'
+  | 'lpistol'
+  | 'sniper'
+  | 'mpistol'
+  | 'shotgun'
+  | 'revolver'
+  | 'knife';
+export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher';
+
+/**
+ * One tick of intent for one stickman. Local input, bots and (Phase 2)
+ * remote clients all produce these; the World only ever consumes commands.
+ */
+export interface PlayerCommand {
+  moveX: number; // -1..1
+  up: boolean; // held (climb / ladder)
+  down: boolean; // held (crouch / descend)
+  jump: boolean; // edge
+  jumpHeld: boolean; // held (variable jump height)
+  spaceHeld: boolean; // held (Space specifically, for Jetpack thrust after double jump)
+  upPressed: boolean; // edge (W doubles as jump when not climbing)
+  roll: boolean; // edge
+  fire: boolean; // held
+  firePressed: boolean; // edge
+  throwKnife: boolean; // edge (Right-Click or G, when knife equipped)
+  throwGrenade: boolean; // edge (C)
+  dropWeapon: boolean; // edge (X)
+  aimX: number; // world coords
+  aimY: number;
+  switchSlot: number; // -1 = none, 0 primary, 1 secondary, 2 knife
+  reload: boolean; // edge
+}
+
+export function emptyCommand(): PlayerCommand {
+  return {
+    moveX: 0,
+    up: false,
+    down: false,
+    jump: false,
+    jumpHeld: false,
+    spaceHeld: false,
+    upPressed: false,
+    roll: false,
+    fire: false,
+    firePressed: false,
+    throwKnife: false,
+    throwGrenade: false,
+    dropWeapon: false,
+    aimX: 0,
+    aimY: 0,
+    switchSlot: -1,
+    reload: false,
+  };
+}
+
+export type KillCause = WeaponId | 'lava' | 'grenade';
+
+/** Simulation events. Consumed by FX/audio/HUD locally, broadcast in Phase 2. */
+export type GameEvent =
+  | { type: 'shot'; shooterId: number; weaponId: WeaponId; x: number; y: number; angle: number }
+  | {
+      type: 'hit';
+      victimId: number;
+      attackerId: number;
+      weaponId: WeaponId;
+      headshot: boolean;
+      damage: number;
+      x: number;
+      y: number;
+      dirX: number;
+      dirY: number;
+      fromX: number;
+      fromY: number;
+    }
+  | {
+      type: 'kill';
+      victimId: number;
+      killerId: number; // -1 = environment
+      cause: KillCause;
+      headshot: boolean;
+      dirX: number;
+      dirY: number;
+      force: number;
+    }
+  | { type: 'impact'; x: number; y: number; nx: number; ny: number; fromX: number; fromY: number; weaponId: WeaponId }
+  | { type: 'reload'; id: number }
+  | { type: 'dryfire'; id: number }
+  | { type: 'jump'; id: number; double: boolean }
+  | { type: 'wallpush'; id: number; wallDir: number; jump: boolean }
+  | { type: 'roll'; id: number }
+  | { type: 'rollend'; id: number }
+  | { type: 'land'; id: number; speed: number }
+  | { type: 'slash'; id: number }
+  | { type: 'spawn'; id: number }
+  | { type: 'switch'; id: number }
+  | { type: 'lava'; id: number; x: number; y: number }
+  | { type: 'cratebreak'; x: number; y: number }
+  | { type: 'pickup'; id: number; label: string; color: string; x: number; y: number }
+  | { type: 'jetpack'; id: number; x: number; y: number }
+  | { type: 'knifethrow'; id: number }
+  | { type: 'explosion'; x: number; y: number; r: number };
+
+export const TEAM_COLORS: Record<TeamId, string> = {
+  0: '#e8eaee',
+  1: '#ff4d4f',
+  2: '#3d8bff',
+};
+
+export const TEAM_NAMES: Record<TeamId, string> = { 0: 'FFA', 1: 'RED', 2: 'BLUE' };
+
+export const MODE_INFO: Record<GameMode, { name: string; short: string; desc: string }> = {
+  tdm: { name: 'Team Deathmatch', short: 'TDM', desc: 'Red vs Blue. Most team kills in 60s wins.' },
+  ffa: { name: 'Deathmatch', short: 'FFA', desc: 'Free-for-all. Top fragger takes the round.' },
+  lms: { name: 'Last Man Standing', short: 'LMS', desc: 'One life. Be the last one breathing.' },
+};
+
+export const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
+export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+export const rand = (a: number, b: number) => a + Math.random() * (b - a);
+export const randInt = (a: number, b: number) => Math.floor(rand(a, b + 1));
+export const pick = <T>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)];

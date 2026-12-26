@@ -1,0 +1,159 @@
+import type { GameMap } from '../maps/MapBase';
+import type { Stickman } from '../entities/Stickman';
+import { TEAM_NAMES, rand, type GameMode, type TeamId, type Vec2 } from './types';
+import type { World } from './World';
+
+export type MatchPhase = 'countdown' | 'live' | 'ended';
+
+export interface MatchResult {
+  mode: GameMode;
+  draw: boolean;
+  winnerTeam: TeamId; // tdm only
+  winnerId: number; // ffa / lms (-1 if none)
+  title: string;
+  mvpId: number;
+}
+
+export const ROUND_TIME = 60;
+const RESPAWN_TIME = 2.2;
+
+/** Round rules: timer, scoring, respawns, smart spawns, win conditions. */
+export class Match {
+  mode: GameMode;
+  phase: MatchPhase = 'countdown';
+  countdown = 2.5;
+  timeLeft = ROUND_TIME;
+  teamScore: Record<1 | 2, number> = { 1: 0, 2: 0 };
+  result: MatchResult | null = null;
+  endT = 0;
+  round = 1;
+
+  constructor(mode: GameMode) {
+    this.mode = mode;
+  }
+
+  update(world: World, dt: number): void {
+    if (this.phase === 'countdown') {
+      this.countdown -= dt;
+      if (this.countdown <= 0) this.phase = 'live';
+      return;
+    }
+    if (this.phase === 'ended') {
+      this.endT += dt;
+      return;
+    }
+    this.timeLeft -= dt;
+
+    if (this.mode !== 'lms') {
+      for (const p of world.players) {
+        if (p.alive) continue;
+        p.respawnT -= dt;
+        if (p.respawnT <= 0) {
+          const s = this.pickSpawn(world, p);
+          p.spawn(s.x, s.y);
+          world.events.push({ type: 'spawn', id: p.id });
+        }
+      }
+    } else {
+      const alive = world.players.filter((p) => p.alive);
+      if (alive.length <= 1) {
+        this.end(world);
+        return;
+      }
+    }
+    if (this.timeLeft <= 0) {
+      this.timeLeft = 0;
+      this.end(world);
+    }
+  }
+
+  onKill(killer: Stickman | undefined, victim: Stickman): void {
+    victim.respawnT = RESPAWN_TIME;
+    if (this.mode === 'tdm' && killer && killer.team !== victim.team && killer.team !== 0) {
+      this.teamScore[killer.team as 1 | 2]++;
+    }
+  }
+
+  spawnAll(world: World): void {
+    const map = world.map;
+    const used = new Set<number>();
+    const order = (pts: Vec2[]) => pts.map((p, i) => ({ p, i })).sort(() => Math.random() - 0.5);
+    for (const pl of world.players) {
+      let candidates = order(map.spawns);
+      if (this.mode === 'tdm') {
+        const side = candidates.filter(({ p }) => (pl.team === 1 ? p.x < map.width / 2 - 100 : p.x > map.width / 2 + 100));
+        if (side.length) candidates = [...side, ...candidates];
+      }
+      const pick = candidates.find(({ i }) => !used.has(i)) ?? candidates[0];
+      used.add(pick.i);
+      pl.spawn(pick.p.x, pick.p.y);
+      pl.spawnProtect = 0;
+    }
+  }
+
+  /** Smart spawn: far from enemies, out of their sightlines, well-spaced for tactical pacing. */
+  pickSpawn(world: World, who: Stickman): Vec2 {
+    const map: GameMap = world.map;
+    let best = map.spawns[0];
+    let bestScore = -Infinity;
+    for (const s of map.spawns) {
+      let minD = 1600;
+      let seen = false;
+      let crowded = false;
+      let tooClose = false;
+      for (const o of world.players) {
+        if (!o.alive || o === who) continue;
+        const d = Math.hypot(o.x - s.x, o.y - s.y);
+        if (d < 90) crowded = true;
+        if (!world.hostile(who, o)) continue;
+        if (d < 340) tooClose = true;
+        minD = Math.min(minD, d);
+        const h = o.head();
+        if (h && d < 1400 && world.lineOfSight(h.x, h.y, s.x, s.y - 40)) seen = true;
+      }
+      let score = minD - (seen ? 800 : 0) - (crowded ? 450 : 0) - (tooClose ? 320 : 0) + rand(0, 120);
+      if (this.mode === 'tdm') {
+        const own = who.team === 1 ? s.x < map.width / 2 : s.x > map.width / 2;
+        if (own) score += 280;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private end(world: World): void {
+    this.phase = 'ended';
+    this.endT = 0;
+    const players = world.players;
+    const byPerf = [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const mvp = byPerf[0];
+    let res: MatchResult;
+    if (this.mode === 'tdm') {
+      const r = this.teamScore[1];
+      const b = this.teamScore[2];
+      const draw = r === b;
+      const winnerTeam: TeamId = draw ? 0 : r > b ? 1 : 2;
+      res = { mode: this.mode, draw, winnerTeam, winnerId: -1, title: draw ? 'DRAW' : `${TEAM_NAMES[winnerTeam]} TEAM WINS`, mvpId: mvp?.id ?? -1 };
+    } else if (this.mode === 'ffa') {
+      const top = byPerf[0];
+      const second = byPerf[1];
+      const draw = !!second && top.kills === second.kills && top.deaths === second.deaths;
+      res = { mode: this.mode, draw, winnerTeam: 0, winnerId: draw ? -1 : top.id, title: draw ? 'DRAW' : `${top.name.toUpperCase()} WINS`, mvpId: mvp?.id ?? -1 };
+    } else {
+      const alive = players.filter((p) => p.alive).sort((a, b) => b.kills - a.kills || b.hp - a.hp);
+      const w = alive[0];
+      res = {
+        mode: this.mode,
+        draw: !w,
+        winnerTeam: 0,
+        winnerId: w ? w.id : -1,
+        title: w ? `${w.name.toUpperCase()} SURVIVES` : 'NO SURVIVORS',
+        mvpId: w ? w.id : mvp?.id ?? -1,
+      };
+    }
+    this.result = res;
+  }
+}

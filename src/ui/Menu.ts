@@ -1,0 +1,823 @@
+import { MODE_INFO, type GameMode, type MapId } from '../core/types';
+import {
+  buyMarketListing,
+  cancelPlayerListing,
+  ensureMarketListings,
+  getQuicksellQuote,
+  listPlayerSkin,
+  openContrabandCrate,
+  recordQuicksell,
+  simulateMarketSales,
+  type CrateDrop,
+} from '../data/contraband';
+import { KITS, getKit } from '../data/kits';
+import { RARITY_META, SKIN_ITEMS, getSkinById, type SkinCategory } from '../data/skins';
+import { CONTRABAND_CRATE_PRICE, type Profile } from '../data/storage';
+import { computePose, drawStickman } from '../entities/Stickman';
+import { drawWeaponIcon } from '../entities/Weapon';
+import { MAP_LIST } from '../maps/MapBase';
+import { isValidRoomCode } from '../net/NetAdapter';
+import type { NetworkClient } from '../network/NetworkClient';
+
+export interface MenuCallbacks {
+  onPlay: () => void;
+  onStartOnline: () => void;
+  onToggleMute: () => boolean;
+  onUiSound: () => void;
+  onCoinSound: () => void;
+}
+
+type MenuTab = 'kits' | 'crates' | 'collection' | 'market';
+type MarketSubTab = 'owned' | 'market' | 'listings' | 'history';
+
+/**
+ * Main Menu / Lobby overlay:
+ * - Logo, XP/Level bar, coins, mode & map selectors
+ * - Tabs: Loadout Kits, Contraband Crates, Skin Collection, Black Market ("Contrabando")
+ * - Private Room (Code) stub ready for Phase 2 Socket.io networking
+ */
+export class Menu {
+  private overlay: HTMLElement;
+  private profile: Profile;
+  private net: NetworkClient;
+  private cb: MenuCallbacks;
+  private root: HTMLElement | null = null;
+  private tab: MenuTab = 'kits';
+  private roomMsg = 'Create a room code or join a friend online.';
+  private roomCodeInput = '';
+  private roomBusy = false;
+  private previewRaf = 0;
+  private previewT = 0;
+
+  // Crate opening animation & reveal
+  private openingCrate = false;
+  private lastDrop: CrateDrop | null = null;
+
+  // Black Market state
+  private marketSubTab: MarketSubTab = 'market';
+  private marketMsg = '';
+  private marketSeed = 1;
+  private sellPriceDraft: Record<string, string> = {};
+
+  constructor(overlay: HTMLElement, profile: Profile, net: NetworkClient, cb: MenuCallbacks) {
+    this.overlay = overlay;
+    this.profile = profile;
+    this.net = net;
+    this.cb = cb;
+  }
+
+  setRoomMessage(msg: string): void {
+    this.roomMsg = msg;
+    if (this.visible) this.render();
+  }
+
+  refresh(): void {
+    if (this.visible) this.render();
+  }
+
+  get visible(): boolean {
+    return this.root !== null;
+  }
+
+  show(): void {
+    this.hide();
+    // Simulate occasional trader purchases when returning to lobby
+    const sale = simulateMarketSales(this.profile);
+    if (sale) {
+      this.marketMsg = `SOLD ${sale.soldSkin.name} on Black Market for +${sale.price} coins!`;
+      this.cb.onCoinSound();
+    }
+    this.marketSeed++;
+    ensureMarketListings(this.profile);
+    this.render();
+  }
+
+  hide(): void {
+    cancelAnimationFrame(this.previewRaf);
+    this.previewRaf = 0;
+    if (this.root) {
+      this.root.remove();
+      this.root = null;
+    }
+  }
+
+  private render(): void {
+    // Save scroll positions across re-renders so equipping skins never jumps to the top
+    const prevLeftScroll = this.root?.querySelector<HTMLElement>('.panel')?.scrollTop ?? 0;
+    const prevSkinScroll = this.root?.querySelector<HTMLElement>('.skin-lists')?.scrollTop ?? 0;
+    const prevMarketScroll = this.root?.querySelector<HTMLElement>('.market-wrap')?.scrollTop ?? 0;
+    const prevKitScroll = this.root?.querySelector<HTMLElement>('.kits-grid')?.scrollTop ?? 0;
+
+    if (!this.root) {
+      this.root = document.createElement('div');
+      this.root.className = 'menu-root';
+      this.overlay.appendChild(this.root);
+    }
+
+    const p = this.profile;
+    const room = this.net.room;
+    const isHost = this.net.isHost;
+    const mode = room ? room.mode : p.data.mode;
+    const curMap = room ? room.map : p.data.map ?? 'industrial';
+    const muted = p.data.muted;
+    const xpPct = Math.min(100, Math.round((p.xp / Math.max(1, p.xpNeeded)) * 100));
+
+    const modeButtons = (['tdm', 'ffa', 'lms'] as GameMode[])
+      .map((m) => {
+        const info = MODE_INFO[m];
+        return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}">
+          <div class="mode-btn-head" style="font-size:14.5px;">
+            <span>${info.name}</span>
+            <span class="mode-tag">${info.short}</span>
+          </div>
+          <div class="mode-desc" style="font-size:11.5px;">${info.desc}</div>
+        </button>`;
+      })
+      .join('');
+
+    const mapButtons = MAP_LIST.map((m) => {
+      return `<button class="mode-btn ${curMap === m.id ? 'active' : ''}" data-map="${m.id}" style="padding:6px 8px;">
+        <div class="mode-btn-head" style="font-size:12.5px;gap:4px;">
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.name}</span>
+        </div>
+        <span class="mode-tag" style="font-size:9.5px;padding:1px 5px;display:inline-block;margin-top:2px;">${m.tag}</span>
+      </button>`;
+    }).join('');
+
+    const centerContent =
+      this.tab === 'kits'
+        ? this.buildKitsHtml()
+        : this.tab === 'crates'
+          ? this.buildCratesHtml()
+          : this.tab === 'collection'
+            ? this.buildCollectionHtml()
+            : this.buildMarketHtml();
+
+    const s = p.data.stats;
+    const kd = (s.kills / Math.max(1, s.deaths)).toFixed(2);
+
+    const roomPanelHtml = room
+      ? `
+        <div class="panel-title"><span>Private Room</span><span class="mode-tag" style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'ONLINE'}</span></div>
+        <div class="room-code-bar">
+          <span class="room-code-val">${room.code}</span>
+          <div style="display:flex;gap:4px;">
+            <button class="mkt-btn" data-act="copy-code">Copy</button>
+            <button class="mkt-btn" data-act="leave-room" style="color:#f87171;">Leave</button>
+          </div>
+        </div>
+        <div class="room-players">
+          ${room.players
+            .map(
+              (m) => `<div class="room-player-row">
+                <span><span class="chat-lv">[Lv.${m.level}]</span> ${escapeAttr(m.name)}</span>
+                <span class="mode-tag" style="color:${m.isHost ? '#f5b942' : '#4ade80'}">${m.isHost ? 'HOST' : 'READY'}</span>
+              </div>`,
+            )
+            .join('')}
+        </div>
+        ${
+          isHost
+            ? `<label class="room-toggle" data-act="toggle-bots">
+                <span>Fill with Bots</span>
+                <span style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF (PvP)'}</span>
+              </label>`
+            : `<div class="room-status">Fill with Bots: <strong>${room.fillBots ? 'ON' : 'OFF'}</strong> • Waiting for host to start...</div>`
+        }
+      `
+      : `
+        <div class="panel-title"><span>Private Room (Code)</span><span class="mode-tag">ONLINE</span></div>
+        <div class="room-row">
+          <input id="roomCode" class="text-input" maxlength="8" value="${escapeAttr(this.roomCodeInput)}" placeholder="ROOM CODE" style="text-transform:uppercase;letter-spacing:0.1em;font-family:var(--font-mono)" />
+        </div>
+        <div class="room-row">
+          <button class="btn-secondary" data-act="create-room" ${this.roomBusy ? 'disabled' : ''}>Create Room</button>
+          <button class="btn-secondary" data-act="join-room" ${this.roomBusy ? 'disabled' : ''}>Join Room</button>
+        </div>
+        <div class="room-status">${this.roomMsg}</div>
+      `;
+
+    const playBtnHtml = room
+      ? isHost
+        ? `<button class="play-btn" data-act="start-online">Start Online Match</button>`
+        : `<button class="play-btn" disabled style="opacity:0.6;cursor:default;">Waiting for Host...</button>`
+      : `<button class="play-btn" data-act="play">Play Match</button>`;
+
+    this.root.innerHTML = `
+      <div class="menu-topbar">
+        <div>
+          <div class="brand-title">STRE<span>KA</span></div>
+          <div class="brand-sub">2D Tactical Stickman Shooter</div>
+        </div>
+        <div class="top-right-bar">
+          <div class="xp-pill">
+            <div class="xp-pill-head"><span>LV. ${p.level}</span><span>${p.xp}/${p.xpNeeded} XP</span></div>
+            <div class="xp-bar"><i style="width:${xpPct}%"></i></div>
+          </div>
+          <div class="coin-pill"><span class="coin-dot"></span><span>${p.coins}</span></div>
+          <button class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
+        </div>
+      </div>
+
+      <div class="menu-grid">
+        <div class="panel">
+          <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : '60s Rounds'}</span></div>
+          <div class="mode-list">${modeButtons}</div>
+          <div class="panel-title" style="margin-top:2px;"><span>Arena Map</span><span>4 Maps</span></div>
+          <div class="map-grid-compact">${mapButtons}</div>
+        </div>
+
+        <div class="panel">
+          <div class="center-tabs">
+            <button class="tab-btn ${this.tab === 'kits' ? 'active' : ''}" data-tab="kits">Kits</button>
+            <button class="tab-btn ${this.tab === 'crates' ? 'active' : ''}" data-tab="crates">Crates</button>
+            <button class="tab-btn ${this.tab === 'collection' ? 'active' : ''}" data-tab="collection">Collection</button>
+            <button class="tab-btn ${this.tab === 'market' ? 'active' : ''}" data-tab="market">Black Market</button>
+          </div>
+          ${centerContent}
+        </div>
+
+        <div class="panel">
+          <div class="panel-title"><span>Operator</span><span>Lv. ${p.level}</span></div>
+          <div>
+            <label class="field-label" for="callsign">Callsign</label>
+            <input id="callsign" class="text-input" maxlength="14" value="${escapeAttr(p.data.name)}" placeholder="Player_1" />
+          </div>
+
+          ${roomPanelHtml}
+
+          <div class="controls-mini">
+            <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
+            <kbd>Space</kbd><span>Jump / Wall-Jump</span>
+            <kbd>W / S</kbd><span>Climb / Crouch &amp; Drop</span>
+            <kbd>Shift</kbd><span>Dodge Roll</span>
+            <kbd>G / RMB</kbd><span>Throw Knife (Slot 3)</span>
+            <kbd>X / C</kbd><span>Drop Primary / Grenade</span>
+            <kbd>Enter / Y</kbd><span>In-Game Chat</span>
+            <kbd>Tab</kbd><span>Scoreboard</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="menu-bottom">
+        <div class="stat-strip">
+          <span>Matches <b>${s.matches}</b></span>
+          <span>Wins <b>${s.wins}</b></span>
+          <span>Kills <b>${s.kills}</b></span>
+          <span>HS <b>${s.headshots}</b></span>
+          <span>K/D <b>${kd}</b></span>
+        </div>
+        ${playBtnHtml}
+      </div>
+    `;
+
+    this.bindEvents();
+    this.paintKitIcons();
+
+    // Restore scroll positions
+    const leftEl = this.root.querySelector<HTMLElement>('.panel');
+    const skinEl = this.root.querySelector<HTMLElement>('.skin-lists');
+    const marketEl = this.root.querySelector<HTMLElement>('.market-wrap');
+    const kitEl = this.root.querySelector<HTMLElement>('.kits-grid');
+    if (leftEl) leftEl.scrollTop = prevLeftScroll;
+    if (skinEl) skinEl.scrollTop = prevSkinScroll;
+    if (marketEl) marketEl.scrollTop = prevMarketScroll;
+    if (kitEl) kitEl.scrollTop = prevKitScroll;
+
+    cancelAnimationFrame(this.previewRaf);
+    if (this.tab === 'collection') this.startSkinPreview();
+  }
+
+  private buildKitsHtml(): string {
+    const p = this.profile;
+    const cards = KITS.map((k) => {
+      const owned = p.hasKit(k.id);
+      const active = p.data.kit === k.id;
+      const canBuy = p.coins >= k.price;
+      const foot = active
+        ? `<span class="badge-equipped">Equipped</span>`
+        : owned
+          ? `<span class="badge-owned">Unlocked</span>`
+          : `<span class="badge-price ${canBuy ? '' : 'cant'}"><span class="coin-dot" style="width:11px;height:11px;"></span>${k.price}</span>`;
+      return `<div class="kit-card ${active ? 'active' : ''}" data-kit="${k.id}">
+        <div class="kit-card-head">
+          <span class="kit-name" style="color:${active ? '#ffd166' : '#eef1f5'}">${k.name}</span>
+          <span class="kit-role">${k.role}</span>
+        </div>
+        <canvas class="kit-weapon-canvas" data-weapon="${k.primary}" width="220" height="46"></canvas>
+        <div class="kit-desc">${k.desc}</div>
+        <div class="kit-foot">
+          <span style="color:#8b94a3;font-size:11px;">+ ${k.secondary.toUpperCase()}</span>
+          ${foot}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="kits-grid">${cards}</div>`;
+  }
+
+  private buildCratesHtml(): string {
+    const canAfford = this.profile.coins >= CONTRABAND_CRATE_PRICE;
+    let revealHtml = '';
+    if (this.lastDrop && !this.openingCrate) {
+      const meta = RARITY_META[this.lastDrop.rarity];
+      const nameClass = this.lastDrop.rarity === 'legendary' ? 'rarity-legendary-text' : '';
+      revealHtml = `<div class="crate-reveal" style="border-color:${meta.color};background:${meta.bg}">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.14em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${meta.label} Drop</div>
+        <div style="font-size:20px;font-weight:700;margin-top:4px;" class="${nameClass}">${escapeAttr(this.lastDrop.label)}</div>
+        ${this.lastDrop.kind === 'skin' && !this.lastDrop.isNew ? '<div style="font-size:11px;color:#cbd5e1;margin-top:2px;">Added duplicate — sell on Black Market!</div>' : ''}
+      </div>`;
+    }
+
+    return `<div class="crate-panel">
+      <div class="crate-chest ${this.openingCrate ? 'opening' : ''}">
+        <div style="font-family:var(--font-display);font-size:13px;letter-spacing:0.18em;color:#f5b942;font-weight:700;">CONTRABAND</div>
+        <div style="font-size:11px;color:#cbd5e1;letter-spacing:0.1em;">WAR SUPPLY CRATE</div>
+        <div style="width:120px;height:4px;background:#c9973e;border-radius:2px;margin-top:4px;"></div>
+      </div>
+      <div style="font-size:13px;color:var(--muted);max-width:380px;">
+        Drops Stickman &amp; Weapon Skins, Coins, XP Boosts, or a chance to unlock a locked Kit.
+      </div>
+      <div class="crate-odds">
+        <span style="color:#4ade80">Common 52%</span>
+        <span style="color:#3b82f6">Rare 28%</span>
+        <span style="color:#a855f7">Epic 14%</span>
+        <span class="rarity-legendary-text">Legendary 6%</span>
+      </div>
+      <button class="play-btn" data-act="open-crate" style="padding:10px 30px;font-size:15px;" ${!canAfford || this.openingCrate ? 'disabled' : ''}>
+        ${this.openingCrate ? 'UNLOCKING...' : `OPEN CRATE • ${CONTRABAND_CRATE_PRICE} COINS`}
+      </button>
+      ${revealHtml}
+    </div>`;
+  }
+
+  private buildCollectionHtml(): string {
+    const p = this.profile;
+    const section = (cat: SkinCategory, title: string) => {
+      const cards = SKIN_ITEMS.filter((s) => s.category === cat)
+        .map((item) => {
+          const owned = p.hasSkin(item.id);
+          const count = p.skinCount(item.id);
+          const active = p.isEquipped(item);
+          const meta = RARITY_META[item.rarity];
+          const isLeg = item.rarity === 'legendary';
+          const swatch =
+            cat === 'color' || cat === 'weapon' || item.value === 'rainbow_visor'
+              ? `<span class="swatch ${item.value === 'rainbow' || item.value === 'rainbow_visor' ? 'rainbow' : ''}" style="${item.value === 'rainbow' || item.value === 'rainbow_visor' ? '' : `background:${item.value === 'default' ? '#2c323b' : item.value}`}"></span>`
+              : '';
+          const tag = active ? '★' : owned ? (count > 1 ? `×${count}` : '') : '🔒';
+          return `<button class="collection-card ${owned ? '' : 'locked'} ${active ? 'active' : ''}" style="border-left-color:${meta.color}" data-equip="${item.id}" title="${meta.label}${owned ? '' : ' — Drop in Contraband Crate or buy on Black Market'}">
+            ${swatch}
+            <span class="${isLeg ? 'rarity-legendary-text' : ''}">${item.name}</span>
+            <span style="font-size:10px;color:${active ? '#f5b942' : '#94a3b8'};margin-left:2px;">${tag}</span>
+          </button>`;
+        })
+        .join('');
+      return `<div><div class="skin-cat-title">${title}</div><div class="skin-chips">${cards}</div></div>`;
+    };
+
+    const ownedTotal = SKIN_ITEMS.filter((s) => p.hasSkin(s.id)).length;
+    return `<div class="skin-layout">
+      <div class="skin-preview-box">
+        <canvas id="skinPreview" width="132" height="180"></canvas>
+        <div class="skin-preview-label">${ownedTotal} / ${SKIN_ITEMS.length} OWNED</div>
+      </div>
+      <div class="skin-lists">
+        ${section('color', 'Accent Color')}
+        ${section('head', 'Head Gear')}
+        ${section('visor', 'Optics / Visor')}
+        ${section('weapon', 'Weapon Finish')}
+      </div>
+    </div>`;
+  }
+
+  private buildMarketHtml(): string {
+    const p = this.profile;
+    const listings = p.data.marketListings;
+    const myListings = p.data.playerListings;
+    const history = p.data.marketHistory;
+    const sellable = SKIN_ITEMS.filter((s) => s.price > 0 && p.hasSkin(s.id));
+
+    let body = '';
+    if (this.marketSubTab === 'market') {
+      const buyRows = listings
+        .map((l) => {
+          const item = getSkinById(l.skinId);
+          if (!item) return '';
+          const meta = RARITY_META[item.rarity];
+          const canBuy = p.coins >= l.price;
+          return `<div class="market-row" style="border-left-color:${meta.color}">
+            <div class="market-row-info">
+              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="market-row-sub">Seller: ${escapeAttr(l.seller)} • ${meta.label}</span>
+            </div>
+            <div class="market-actions">
+              <span style="color:#f5b942;font-weight:700;font-family:var(--font-mono)">${l.price}</span>
+              <button class="mkt-btn buy" data-mkt-buy="${l.id}" ${canBuy ? '' : 'disabled'}>Buy</button>
+            </div>
+          </div>`;
+        })
+        .join('');
+      body = buyRows || '<div class="mode-desc">No trader listings right now. Click Refresh.</div>';
+    } else if (this.marketSubTab === 'owned') {
+      const sellRows = sellable
+        .map((item) => {
+          const meta = RARITY_META[item.rarity];
+          const q = getQuicksellQuote(item, this.marketSeed);
+          const draft = this.sellPriceDraft[item.id] ?? String(item.price);
+          return `<div class="market-row" style="border-left-color:${meta.color}">
+            <div class="market-row-info">
+              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name} <small style="color:#94a3b8">×${p.skinCount(item.id)}</small></span>
+              <span class="market-row-sub">Quicksell: ${q.price} <span class="trend-${q.trend}">${q.arrow}</span> • Base ${item.price}</span>
+            </div>
+            <div class="market-actions">
+              <input type="number" min="10" max="99999" class="text-input" data-price-for="${item.id}" value="${escapeAttr(draft)}" style="width:68px;padding:3px 6px;font-size:12px;font-family:var(--font-mono)" />
+              <button class="mkt-btn" data-mkt-list="${item.id}">List</button>
+              <button class="mkt-btn buy" data-mkt-qs="${item.id}">Quick ${q.price}</button>
+            </div>
+          </div>`;
+        })
+        .join('');
+      body = sellRows || '<div class="mode-desc">Open Contraband Crates to get tradable skins.</div>';
+    } else if (this.marketSubTab === 'listings') {
+      const activeRows = myListings
+        .map((l) => {
+          const item = getSkinById(l.skinId);
+          if (!item) return '';
+          const meta = RARITY_META[item.rarity];
+          return `<div class="market-row" style="border-left-color:${meta.color}">
+            <div class="market-row-info">
+              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="market-row-sub">Listed for ${l.price} coins • ${meta.label}</span>
+            </div>
+            <button class="mkt-btn" data-mkt-cancel="${l.id}">Cancel</button>
+          </div>`;
+        })
+        .join('');
+      body = activeRows || '<div class="mode-desc">No active listings. List a skin from the Owned tab.</div>';
+    } else {
+      const histRows = history
+        .map((h) => {
+          const item = getSkinById(h.skinId);
+          if (!item) return '';
+          const meta = RARITY_META[item.rarity];
+          const timeStr = new Date(h.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          const actLabel = h.action === 'buy' ? 'BOUGHT' : h.action === 'sale' ? 'SOLD' : h.action === 'quicksell' ? 'QUICKSELL' : 'LISTED';
+          const actCol = h.action === 'buy' ? '#60a5fa' : h.action === 'sale' || h.action === 'quicksell' ? '#4ade80' : '#f5b942';
+          return `<div class="market-row" style="border-left-color:${meta.color}">
+            <div class="market-row-info">
+              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="market-row-sub">${meta.label} • ${timeStr}</span>
+            </div>
+            <div class="market-actions">
+              <span style="font-size:10px;font-weight:700;color:${actCol};letter-spacing:0.06em;">${actLabel}</span>
+              <span style="color:#f5b942;font-weight:700;font-family:var(--font-mono)">${h.price}</span>
+            </div>
+          </div>`;
+        })
+        .join('');
+      body = histRows || '<div class="mode-desc">No Black Market transactions yet.</div>';
+    }
+
+    return `<div class="market-wrap">
+      <div class="market-banner">
+        <span>BLACK MARKET</span>
+        <button class="mkt-btn" data-act="refresh-market">Refresh</button>
+      </div>
+      <div class="mkt-subtabs">
+        <button class="mkt-subtab ${this.marketSubTab === 'owned' ? 'active' : ''}" data-mkt-sub="owned">Owned (${sellable.length})</button>
+        <button class="mkt-subtab ${this.marketSubTab === 'market' ? 'active' : ''}" data-mkt-sub="market">Market (${listings.length})</button>
+        <button class="mkt-subtab ${this.marketSubTab === 'listings' ? 'active' : ''}" data-mkt-sub="listings">My Listings (${myListings.length})</button>
+        <button class="mkt-subtab ${this.marketSubTab === 'history' ? 'active' : ''}" data-mkt-sub="history">History</button>
+      </div>
+      ${this.marketMsg ? `<div style="font-size:12px;color:#4ade80;font-weight:700;">${escapeAttr(this.marketMsg)}</div>` : ''}
+      <div style="display:flex;flex-direction:column;gap:5px;">${body}</div>
+    </div>`;
+  }
+
+  private bindEvents(): void {
+    const r = this.root;
+    if (!r) return;
+
+    r.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (this.net.inRoom && !this.net.isHost) return;
+        const m = el.dataset.mode as GameMode;
+        this.profile.data.mode = m;
+        this.profile.save();
+        if (this.net.isHost) this.net.updateRoomSettings({ mode: m });
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-map]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (this.net.inRoom && !this.net.isHost) return;
+        const mp = el.dataset.map as MapId;
+        this.profile.data.map = mp;
+        this.profile.save();
+        if (this.net.isHost) this.net.updateRoomSettings({ map: mp });
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.tab = el.dataset.tab as MenuTab;
+        if (this.tab === 'market') ensureMarketListings(this.profile);
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-kit]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = el.dataset.kit as (typeof KITS)[number]['id'];
+        if (this.profile.hasKit(id)) {
+          this.profile.selectKit(id);
+          if (this.net.inRoom) this.net.updateMember({ kit: id });
+          this.cb.onUiSound();
+        } else if (this.profile.buyKit(id)) {
+          if (this.net.inRoom) this.net.updateMember({ kit: id });
+          this.cb.onCoinSound();
+        } else {
+          this.cb.onUiSound();
+        }
+        this.render();
+      });
+    });
+
+    // Contraband Crate open with punchy animation
+    r.querySelector('[data-act="open-crate"]')?.addEventListener('click', () => {
+      if (this.openingCrate || this.profile.coins < CONTRABAND_CRATE_PRICE) return;
+      this.openingCrate = true;
+      this.lastDrop = null;
+      this.cb.onUiSound();
+      this.render();
+      window.setTimeout(() => {
+        const drop = openContrabandCrate(this.profile);
+        this.openingCrate = false;
+        this.lastDrop = drop;
+        this.cb.onCoinSound();
+        this.render();
+      }, 650);
+    });
+
+    // Collection equip (owned only)
+    r.querySelectorAll<HTMLElement>('[data-equip]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const item = SKIN_ITEMS.find((s) => s.id === el.dataset.equip);
+        if (!item) return;
+        if (this.profile.hasSkin(item.id)) {
+          this.profile.equip(item);
+          if (this.net.inRoom) this.net.updateMember({ skin: { ...this.profile.data.equipped } });
+          this.cb.onUiSound();
+          this.render();
+        }
+      });
+    });
+
+    // Black Market sub-tabs & handlers
+    r.querySelectorAll<HTMLElement>('[data-mkt-sub]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.marketSubTab = el.dataset.mktSub as MarketSubTab;
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelector('[data-act="refresh-market"]')?.addEventListener('click', () => {
+      this.marketSeed++;
+      ensureMarketListings(this.profile, true);
+      this.marketMsg = 'Market refreshed.';
+      this.cb.onUiSound();
+      this.render();
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-mkt-buy]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const ok = buyMarketListing(this.profile, el.dataset.mktBuy!);
+        this.marketMsg = ok ? 'Item purchased and added to Collection!' : 'Not enough coins.';
+        ok ? this.cb.onCoinSound() : this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-mkt-cancel]').forEach((el) => {
+      el.addEventListener('click', () => {
+        cancelPlayerListing(this.profile, el.dataset.mktCancel!);
+        this.marketMsg = 'Listing cancelled — item returned.';
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLInputElement>('[data-price-for]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        this.sellPriceDraft[inp.dataset.priceFor!] = inp.value;
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-mkt-list]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = el.dataset.mktList!;
+        const val = parseInt(this.sellPriceDraft[id] ?? '', 10);
+        const item = getSkinById(id);
+        const price = Number.isFinite(val) && val >= 10 ? val : item?.price ?? 100;
+        if (listPlayerSkin(this.profile, id, price)) {
+          this.marketMsg = `Listed ${item?.name ?? id} for ${price} coins.`;
+          this.cb.onUiSound();
+        }
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-mkt-qs]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = el.dataset.mktQs!;
+        const item = getSkinById(id);
+        if (!item) return;
+        const quote = getQuicksellQuote(item, this.marketSeed);
+        if (this.profile.removeSkinCopy(id)) {
+          this.profile.addCoins(quote.price);
+          recordQuicksell(this.profile, id, quote.price);
+          this.marketMsg = `Quicksold ${item.name} for +${quote.price} coins.`;
+          this.cb.onCoinSound();
+        }
+        this.render();
+      });
+    });
+
+    const nameInput = r.querySelector<HTMLInputElement>('#callsign');
+    nameInput?.addEventListener('input', () => {
+      const cleaned = nameInput.value.trim().slice(0, 14);
+      this.profile.data.name = cleaned || 'Player_1';
+      this.profile.save();
+      if (this.net.inRoom) this.net.updateMember({ name: this.profile.data.name });
+    });
+
+    const roomInput = r.querySelector<HTMLInputElement>('#roomCode');
+    roomInput?.addEventListener('input', () => {
+      this.roomCodeInput = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      roomInput.value = this.roomCodeInput;
+    });
+
+    r.querySelector('[data-act="create-room"]')?.addEventListener('click', async () => {
+      this.cb.onUiSound();
+      this.roomBusy = true;
+      this.roomMsg = 'Connecting to server...';
+      this.render();
+      try {
+        const room = await this.net.createRoom({
+          name: this.profile.data.name || 'Player_1',
+          level: this.profile.level,
+          kit: this.profile.data.kit,
+          skin: { ...this.profile.data.equipped },
+          mode: this.profile.data.mode,
+          map: this.profile.data.map ?? 'industrial',
+          fillBots: true,
+        });
+        this.roomCodeInput = room.code;
+        this.roomMsg = `Room <strong>${room.code}</strong> ready!`;
+      } catch (err) {
+        this.roomMsg = err instanceof Error ? err.message : 'Could not connect to server.';
+      } finally {
+        this.roomBusy = false;
+        this.render();
+      }
+    });
+
+    r.querySelector('[data-act="join-room"]')?.addEventListener('click', async () => {
+      this.cb.onUiSound();
+      if (!isValidRoomCode(this.roomCodeInput)) {
+        this.roomMsg = 'Enter a valid 4–8 character room code.';
+        this.render();
+        return;
+      }
+      this.roomBusy = true;
+      this.roomMsg = `Joining ${this.roomCodeInput}...`;
+      this.render();
+      try {
+        await this.net.joinRoom({
+          code: this.roomCodeInput,
+          name: this.profile.data.name || 'Player_1',
+          level: this.profile.level,
+          kit: this.profile.data.kit,
+          skin: { ...this.profile.data.equipped },
+        });
+      } catch (err) {
+        this.roomMsg = err instanceof Error ? err.message : 'Failed to join room.';
+      } finally {
+        this.roomBusy = false;
+        this.render();
+      }
+    });
+
+    r.querySelector('[data-act="copy-code"]')?.addEventListener('click', () => {
+      if (!this.net.room) return;
+      void navigator.clipboard?.writeText(this.net.room.code);
+      this.cb.onUiSound();
+    });
+
+    r.querySelector('[data-act="leave-room"]')?.addEventListener('click', () => {
+      this.net.leaveRoom();
+      this.roomMsg = 'Left room. Offline play ready.';
+      this.cb.onUiSound();
+      this.render();
+    });
+
+    r.querySelector('[data-act="toggle-bots"]')?.addEventListener('click', () => {
+      if (!this.net.room || !this.net.isHost) return;
+      this.net.updateRoomSettings({ fillBots: !this.net.room.fillBots });
+      this.cb.onUiSound();
+    });
+
+    r.querySelector('[data-act="start-online"]')?.addEventListener('click', () => {
+      this.cb.onUiSound();
+      this.cb.onStartOnline();
+    });
+
+    r.querySelector('[data-act="mute"]')?.addEventListener('click', () => {
+      const muted = this.cb.onToggleMute();
+      this.profile.data.muted = muted;
+      this.profile.save();
+      this.render();
+    });
+
+    r.querySelector('[data-act="play"]')?.addEventListener('click', () => {
+      this.cb.onUiSound();
+      this.cb.onPlay();
+    });
+  }
+
+  private paintKitIcons(): void {
+    const r = this.root;
+    if (!r) return;
+    r.querySelectorAll<HTMLCanvasElement>('.kit-weapon-canvas').forEach((c) => {
+      const ctx = c.getContext('2d');
+      const id = c.dataset.weapon as Parameters<typeof drawWeaponIcon>[1];
+      if (!ctx || !id) return;
+      ctx.clearRect(0, 0, c.width, c.height);
+      drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 24, c.height - 12, '#eef1f5');
+    });
+  }
+
+  private startSkinPreview(): void {
+    const c = this.root?.querySelector<HTMLCanvasElement>('#skinPreview');
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+
+    const tick = () => {
+      if (!this.root || this.tab !== 'collection') return;
+      this.previewT += 0.016;
+      ctx.clearRect(0, 0, c.width, c.height);
+
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.beginPath();
+      ctx.ellipse(c.width / 2, 152, 28, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const kit = getKit(this.profile.data.kit);
+      const pose = computePose({
+        x: 0,
+        y: 0,
+        facing: 1,
+        aim: Math.sin(this.previewT * 1.4) * 0.12 - 0.06,
+        crouch: false,
+        roll: -1,
+        rollDir: 1,
+        runPhase: 0,
+        speed: 0,
+        grounded: true,
+        vy: 0,
+        wall: 0,
+        ladder: false,
+        holster: false,
+        climbPhase: 0,
+        weapon: kit.primary,
+        slash: -1,
+        recoil: 0,
+        reload: -1,
+        switching: 0,
+        jumpsUsed: 0,
+        time: this.previewT,
+        vx: 0,
+      });
+
+      ctx.save();
+      ctx.translate(c.width / 2 - 4, 150);
+      ctx.scale(2.15, 2.15);
+      drawStickman(ctx, pose, { skin: this.profile.data.equipped, team: 0 });
+      ctx.restore();
+
+      this.previewRaf = requestAnimationFrame(tick);
+    };
+    this.previewRaf = requestAnimationFrame(tick);
+  }
+}
+
+function escapeAttr(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}

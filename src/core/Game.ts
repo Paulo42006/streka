@@ -1,0 +1,1307 @@
+import { BotController } from '../ai/BotController';
+import { KITS, getKit } from '../data/kits';
+import { BOT_NAMES, randomSkin } from '../data/skins';
+import { Profile } from '../data/storage';
+import { ParticleSystem } from '../entities/Particle';
+import { Ragdoll } from '../entities/Ragdoll';
+import { computePose, drawNameTag, drawStickman, drawStickmanGhost, type Stickman } from '../entities/Stickman';
+import { WEAPONS } from '../entities/Weapon';
+import { drawBreakableCrate, drawGrenade, drawPickup, drawThrownKnife } from '../entities/WorldObjects';
+import { createMap } from '../maps/ExtraMaps';
+import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
+import { NetworkClient, type MatchRosterEntry, type NetWorldSnapshot, type OnlineRoom } from '../network/NetworkClient';
+import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
+import { HUD, type CoinBreakdown } from '../ui/HUD';
+import { Menu } from '../ui/Menu';
+import { AudioSys } from './Audio';
+import { Camera } from './Camera';
+import { Input } from './Input';
+import { raycast } from './Physics';
+import { clamp, emptyCommand, pick, type GameEvent, type PlayerCommand, type TeamId } from './types';
+import { World } from './World';
+
+type AppState = 'menu' | 'playing' | 'paused';
+type NetRole = 'offline' | 'host' | 'client';
+
+const FIXED_DT = 1 / 60;
+const COIN_KILL = 22;
+const COIN_HS = 15;
+const COIN_WIN = 85;
+const COIN_MATCH = 35;
+const XP_KILL = 35;
+const XP_HS = 20;
+const XP_PICKUP = 15;
+const XP_WIN = 100;
+const XP_MATCH = 30;
+
+/**
+ * Top-level game runner: owns the canvas, fixed-timestep loop, FX/ragdolls,
+ * audio, menu, HUD, and bot controllers.
+ */
+export class Game {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private dpr = 1;
+  private cssW = 1280;
+  private cssH = 720;
+
+  private audio = new AudioSys();
+  private profile = new Profile();
+  private net = new NetworkClient();
+  private netRole: NetRole = 'offline';
+  private socketToPlayerId = new Map<string, number>();
+  private playerLevels = new Map<number, number>();
+  private remoteCmds = new Map<number, PlayerCommand>();
+  private netSnapTimer = 0;
+  private netInputTimer = 0;
+  private clientEdges: PlayerCommand = emptyCommand();
+  private clientFirstSnap = true;
+  private interpTargets = new Map<number, { x: number; y: number; aim: number }>();
+  private bgWorker: Worker | null = null;
+  private bgTimerActive = false;
+  private input: Input;
+  private camera = new Camera();
+  private map: GameMap;
+  private particles: ParticleSystem;
+  private ragdolls: Ragdoll[] = [];
+  private hud: HUD;
+  private menu: Menu;
+  private chat: Chat;
+  private pickupXp = 0;
+
+  private world: World;
+  private bots: BotController[] = [];
+  private localId = -1;
+  private state: AppState = 'menu';
+  private endedHandled = false;
+  private hitstop = 0;
+  private renderDirty = true;
+
+  private lastTime = 0;
+  private acc = 0;
+  private raf = 0;
+  private round = 1;
+
+  // Always-visible smoothed FPS counter (~3 updates/sec)
+  private fpsEl: HTMLDivElement;
+  private fpsAccum = 0;
+  private fpsFrames = 0;
+  private lastFpsShown = -1;
+
+  // Death camera spectating & hold-Tab scoreboard
+  private spectateId = -1;
+  private tabHeld = false;
+  private tabUpdateT = 0;
+
+  // Zero-lag GPU-composited DOM crosshair
+  private chEl: HTMLDivElement;
+  private chHitEl: SVGSVGElement;
+  private chActive = false;
+  private lastChGap = -1;
+  private lastChLocked = false;
+  private lastChHitAlpha = -1;
+  private lastChHitRed = false;
+
+  constructor(canvas: HTMLCanvasElement, overlay: HTMLElement) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d', { alpha: false })!;
+    this.map = createMap(this.profile.data.map ?? 'industrial');
+    this.particles = new ParticleSystem(this.map.solids);
+    this.audio.muted = this.profile.data.muted;
+
+    this.input = new Input(canvas);
+    this.input.onEscape = () => {
+      if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
+      else if (this.state === 'paused') this.resume();
+    };
+
+    this.hud = new HUD(overlay);
+    this.chat = new Chat(overlay, {
+      getPlayerName: () => this.profile.data.name || 'Player_1',
+      getPlayerLevel: () => this.profile.level,
+      onTypingChange: (typing) => {
+        if (this.state === 'playing') {
+          this.input.enabled = !typing;
+        }
+      },
+      onSend: (msg) => {
+        if (this.net.inRoom) {
+          this.net.sendChat(msg);
+          return true; // Server broadcasts to everyone including sender
+        }
+        return false;
+      },
+    });
+    this.menu = new Menu(overlay, this.profile, this.net, {
+      onPlay: () => this.startMatch(true),
+      onStartOnline: () => this.startOnlineAsHost(true),
+      onToggleMute: () => {
+        this.audio.unlock();
+        this.audio.muted = !this.audio.muted;
+        return this.audio.muted;
+      },
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onCoinSound: () => {
+        this.audio.unlock();
+        this.audio.coin();
+      },
+    });
+
+    this.net.setHandlers({
+      onRoomUpdate: () => this.menu.refresh(),
+      onMatchStarted: ({ room, resolvedMap, roster }) => {
+        if (!this.net.isHost) {
+          this.startOnlineAsClient(room, resolvedMap, roster);
+        }
+      },
+      onWorldState: (snap) => {
+        if (this.netRole === 'client' && this.state === 'playing') {
+          this.applyClientSnapshot(snap);
+        }
+      },
+      onWorldEvents: (events) => {
+        if (this.netRole === 'client' && this.state === 'playing') {
+          for (const e of events) this.handleEvent(e);
+        }
+      },
+      onRemoteInput: (socketId, cmd) => {
+        const pid = this.socketToPlayerId.get(socketId);
+        if (pid === undefined) return;
+        // Latch edge-triggered flags so a later 30 Hz packet never overwrites an unconsumed press!
+        const prev = this.remoteCmds.get(pid);
+        if (prev) {
+          cmd.jump = cmd.jump || prev.jump;
+          cmd.upPressed = cmd.upPressed || prev.upPressed;
+          cmd.roll = cmd.roll || prev.roll;
+          cmd.firePressed = cmd.firePressed || prev.firePressed;
+          cmd.reload = cmd.reload || prev.reload;
+          cmd.throwKnife = cmd.throwKnife || prev.throwKnife;
+          cmd.throwGrenade = cmd.throwGrenade || prev.throwGrenade;
+          cmd.dropWeapon = cmd.dropWeapon || prev.dropWeapon;
+          if (cmd.switchSlot < 0 && prev.switchSlot >= 0) cmd.switchSlot = prev.switchSlot;
+        }
+        this.remoteCmds.set(pid, cmd);
+      },
+      onChatMessage: (msg) => this.chat.push(msg),
+      onMatchAborted: (reason) => {
+        this.returnToLobbyWithMsg(reason);
+      },
+      onReturnToRoom: () => {
+        this.returnToLobbyWithMsg('Returned to room lobby.');
+      },
+      onPlayerLeft: (socketId) => {
+        const pid = this.socketToPlayerId.get(socketId);
+        if (pid !== undefined) {
+          this.socketToPlayerId.delete(socketId);
+          this.remoteCmds.delete(pid);
+          const pl = this.world.get(pid);
+          if (pl && pl.alive) this.world.kill(pl, -1, 'lava', false, 0, -1, 100);
+        }
+      },
+      onDisconnect: () => {
+        this.returnToLobbyWithMsg('Disconnected from server. Switched to offline lobby.');
+      },
+    });
+
+    this.world = this.createWorld('tdm', true);
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+
+    this.canvas.addEventListener('mousedown', (e) => {
+      this.audio.unlock();
+      // Left-click cycles spectated player while dead
+      const local = this.world.get(this.localId);
+      if (e.button === 0 && this.state === 'playing' && local && !local.alive && this.world.match.phase === 'live') {
+        this.cycleSpectate(1);
+      }
+    }, { passive: true });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Tab') {
+        this.tabHeld = false;
+        this.hud.setTabBoard(false);
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (this.tabHeld) {
+        this.tabHeld = false;
+        this.hud.setTabBoard(false);
+      }
+    });
+    window.addEventListener('keydown', (e) => {
+      this.audio.unlock();
+      if (e.code === 'Tab' && this.state === 'playing') {
+        e.preventDefault();
+        if (!this.tabHeld) {
+          this.tabHeld = true;
+          this.hud.setTabBoard(true, this.world, this.localId, this.profile.level);
+        }
+        return;
+      }
+      if (e.target instanceof HTMLInputElement || e.repeat) return;
+      if (this.state === 'playing' && (e.code === 'Enter' || e.code === 'KeyY')) {
+        e.preventDefault();
+        this.chat.openInput();
+        return;
+      }
+      // Left/Right arrows cycle spectated player while dead
+      const local = this.world.get(this.localId);
+      if (this.state === 'playing' && local && !local.alive && this.world.match.phase === 'live') {
+        if (e.code === 'ArrowRight') this.cycleSpectate(1);
+        else if (e.code === 'ArrowLeft') this.cycleSpectate(-1);
+      }
+      // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [N] respawn bots
+      if (this.state === 'playing' && this.map.id === 'sandbox') {
+        if (e.code === 'KeyB' && local && local.alive) {
+          this.world.spawnCrate(local.x + local.facing * 64 - 22, local.y - 44);
+          this.audio.ui();
+        } else if (e.code === 'KeyN') {
+          this.world.respawnAllBots();
+          this.audio.ui();
+        }
+      }
+    });
+
+    this.menu.show();
+
+    // Always-visible minimal FPS counter (top-left)
+    this.fpsEl = document.createElement('div');
+    this.fpsEl.className = 'fps-counter';
+    this.fpsEl.textContent = '-- FPS';
+    document.body.appendChild(this.fpsEl);
+
+    // Zero-lag GPU-composited crosshair positioned straight from mousemove
+    this.chEl = document.createElement('div');
+    this.chEl.className = 'dom-crosshair';
+    this.chEl.innerHTML =
+      '<div class="ch-tick ch-t"></div><div class="ch-tick ch-b"></div><div class="ch-tick ch-l"></div><div class="ch-tick ch-r"></div><div class="ch-dot"></div>' +
+      '<svg class="ch-hit" viewBox="0 0 24 24"><path d="M3 3l5 5M21 3l-5 5M3 21l5-5M21 21l-5-5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
+    this.chHitEl = this.chEl.querySelector('.ch-hit') as SVGSVGElement;
+    document.body.appendChild(this.chEl);
+    window.addEventListener(
+      'mousemove',
+      (e) => {
+        if (this.chActive) {
+          this.chEl.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
+        }
+      },
+      { passive: true },
+    );
+
+    this.lastTime = performance.now();
+    this.raf = requestAnimationFrame(this.loop);
+
+    // Keep host authoritative simulation ticking at 60 Hz even when the host tab is in the background
+    document.addEventListener('visibilitychange', () => {
+      this.syncBackgroundHostTick();
+    });
+  }
+
+  private syncBackgroundHostTick(): void {
+    const needBg = document.hidden && this.netRole === 'host' && this.state === 'playing';
+    if (needBg && !this.bgTimerActive) {
+      this.bgTimerActive = true;
+      if (!this.bgWorker) {
+        try {
+          const blob = new Blob(['setInterval(() => postMessage(0), 16);'], { type: 'application/javascript' });
+          this.bgWorker = new Worker(URL.createObjectURL(blob));
+          this.bgWorker.onmessage = () => {
+            if (this.bgTimerActive && this.netRole === 'host' && this.state === 'playing') {
+              this.fixedUpdate(FIXED_DT);
+            }
+          };
+        } catch {
+          this.bgWorker = null;
+        }
+      }
+    } else if (!needBg && this.bgTimerActive) {
+      this.bgTimerActive = false;
+      this.lastTime = performance.now();
+    }
+  }
+
+  destroy(): void {
+    cancelAnimationFrame(this.raf);
+    this.bgTimerActive = false;
+    this.bgWorker?.terminate();
+    this.bgWorker = null;
+    this.net.destroy();
+    this.fpsEl.remove();
+    this.chEl.remove();
+    this.chat.destroy();
+  }
+
+  private resize(): void {
+    // Lock DPR to 1.0 for crisp, locked 60 FPS on integrated laptop GPUs
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.0);
+    this.cssW = window.innerWidth;
+    this.cssH = window.innerHeight;
+    this.canvas.width = Math.round(this.cssW * this.dpr);
+    this.canvas.height = Math.round(this.cssH * this.dpr);
+    this.camera.resize(this.canvas.width, this.canvas.height);
+    this.renderDirty = true;
+  }
+
+  private createWorld(mode: World['mode'], attract: boolean): World {
+    const targetMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
+    this.map = createMap(targetMapId);
+    this.particles = new ParticleSystem(this.map.solids);
+    const world = new World(this.map, mode);
+    world.match.round = this.round;
+    this.bots = [];
+    this.ragdolls = [];
+    this.particles.clear();
+    this.hud.reset();
+    this.endedHandled = false;
+    this.localId = -1;
+
+    const names = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    const botKitPool = KITS;
+
+    if (attract) {
+      // Live bots-only skirmish behind the main menu
+      for (let i = 0; i < 6; i++) {
+        const team: TeamId = i < 3 ? 1 : 2;
+        const skin = randomSkin();
+        skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
+        const b = world.addPlayer(names[i], team, true, skin, pick(botKitPool));
+        this.bots.push(new BotController(b.id));
+      }
+      world.start();
+      world.match.countdown = 0;
+      world.match.phase = 'live';
+      return world;
+    }
+
+    const total = 6;
+    const pTeam: TeamId = mode === 'tdm' ? 1 : 0;
+    const localKit = getKit(this.profile.data.kit);
+    const local = world.addPlayer(this.profile.data.name || 'Player_1', pTeam, false, { ...this.profile.data.equipped }, localKit);
+    this.localId = local.id;
+
+    for (let i = 1; i < total; i++) {
+      let team: TeamId = 0;
+      if (mode === 'tdm') team = i < 3 ? 1 : 2;
+      const skin = randomSkin();
+      if (mode === 'tdm') skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
+      const b = world.addPlayer(names[i % names.length], team, true, skin, pick(botKitPool));
+      this.bots.push(new BotController(b.id));
+    }
+
+    world.start();
+    this.camera.x = local.x;
+    this.camera.y = local.y - 60;
+    this.world = world;
+    this.spectateId = -1;
+    this.hud.setDeathTint(false);
+    this.hud.setTabBoard(false);
+    this.tabHeld = false;
+    return world;
+  }
+
+  private startMatch(resetRound: boolean): void {
+    this.netRole = 'offline';
+    this.socketToPlayerId.clear();
+    this.remoteCmds.clear();
+    this.interpTargets.clear();
+    this.playerLevels.clear();
+    this.audio.unlock();
+    if (resetRound) this.round = 1;
+    else this.round++;
+    this.menu.hide();
+    this.hud.hideModal();
+    this.pickupXp = 0;
+    this.chat.clear();
+    this.chat.setVisible(true);
+    this.world = this.createWorld(this.profile.data.mode, false);
+    this.state = 'playing';
+    this.input.enabled = true;
+    this.canvas.classList.add('playing');
+  }
+
+  private startOnlineAsHost(resetRound: boolean): void {
+    const room = this.net.room;
+    if (!room || !this.net.isHost) return;
+    this.audio.unlock();
+    this.netRole = 'host';
+    if (resetRound) this.round = 1;
+    else this.round++;
+
+    const resolvedMap = room.map === 'random' ? pick(PLAYABLE_MAPS) : room.map;
+    this.map = createMap(resolvedMap);
+    this.particles = new ParticleSystem(this.map.solids);
+    const world = new World(this.map, room.mode);
+    world.match.round = this.round;
+    this.bots = [];
+    this.ragdolls = [];
+    this.particles.clear();
+    this.hud.reset();
+    this.endedHandled = false;
+    this.socketToPlayerId.clear();
+    this.remoteCmds.clear();
+    this.interpTargets.clear();
+    this.playerLevels.clear();
+
+    const roster: MatchRosterEntry[] = [];
+    const totalTarget = room.fillBots ? Math.max(6, room.players.length) : room.players.length;
+
+    // Add human players from the room
+    room.players.forEach((m, i) => {
+      const team: TeamId = room.mode === 'tdm' ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
+      const p = world.addPlayer(m.name, team, false, { ...m.skin }, getKit(m.kit));
+      this.socketToPlayerId.set(m.socketId, p.id);
+      this.playerLevels.set(p.id, m.level);
+      if (m.socketId === this.net.socketId) this.localId = p.id;
+      roster.push({ id: p.id, socketId: m.socketId, name: m.name, level: m.level, team, isBot: false, kit: m.kit, skin: { ...m.skin } });
+    });
+
+    // Optional Fill with Bots
+    const botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    for (let i = room.players.length; i < totalTarget; i++) {
+      const team: TeamId = room.mode === 'tdm' ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
+      const skin = randomSkin();
+      if (room.mode === 'tdm') skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
+      const kit = pick(KITS);
+      const bName = botNames[i % botNames.length];
+      const b = world.addPlayer(bName, team, true, skin, kit);
+      this.bots.push(new BotController(b.id));
+      const bLv = Math.max(1, ((b.id * 3) % 7) + 1);
+      this.playerLevels.set(b.id, bLv);
+      roster.push({ id: b.id, socketId: null, name: bName, level: bLv, team, isBot: true, kit: kit.id, skin });
+    }
+
+    world.start();
+    const local = world.get(this.localId);
+    if (local) {
+      this.camera.x = local.x;
+      this.camera.y = local.y - 60;
+    }
+    this.world = world;
+    this.spectateId = -1;
+    this.pickupXp = 0;
+    this.hud.setDeathTint(false);
+    this.hud.setTabBoard(false);
+    this.tabHeld = false;
+    this.menu.hide();
+    this.hud.hideModal();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    this.chat.setVisible(true);
+    this.state = 'playing';
+    this.input.enabled = true;
+    this.canvas.classList.add('playing');
+    this.syncBackgroundHostTick();
+
+    this.net.startMatch(resolvedMap, roster);
+    this.net.sendWorldState(world.serializeNet());
+  }
+
+  private startOnlineAsClient(room: OnlineRoom, resolvedMap: World['map']['id'], roster: MatchRosterEntry[]): void {
+    this.audio.unlock();
+    this.netRole = 'client';
+    this.clientFirstSnap = true;
+    this.clientEdges = emptyCommand();
+    this.map = createMap(resolvedMap);
+    this.particles = new ParticleSystem(this.map.solids);
+    const world = new World(this.map, room.mode);
+    this.bots = [];
+    this.ragdolls = [];
+    this.particles.clear();
+    this.hud.reset();
+    this.endedHandled = false;
+    this.interpTargets.clear();
+    this.playerLevels.clear();
+
+    for (const r of roster) {
+      const p = world.addPlayer(r.name, r.team, r.isBot, { ...r.skin }, getKit(r.kit));
+      p.id = r.id;
+      this.playerLevels.set(r.id, r.level);
+      if (r.socketId === this.net.socketId) this.localId = r.id;
+    }
+    world.start();
+    this.world = world;
+    this.spectateId = -1;
+    this.pickupXp = 0;
+    this.hud.setDeathTint(false);
+    this.hud.setTabBoard(false);
+    this.tabHeld = false;
+    this.menu.hide();
+    this.hud.hideModal();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    this.chat.setVisible(true);
+    this.state = 'playing';
+    this.input.enabled = true;
+    this.canvas.classList.add('playing');
+  }
+
+  private applyClientSnapshot(snap: NetWorldSnapshot): void {
+    const first = this.clientFirstSnap;
+    this.clientFirstSnap = false;
+    this.world.applyNetSnapshot(snap, this.localId, first);
+    for (const ps of snap.players) {
+      this.interpTargets.set(ps.id, { x: ps.x, y: ps.y, aim: ps.aim });
+    }
+    if (first) {
+      const local = this.world.get(this.localId);
+      if (local) {
+        this.camera.x = local.x;
+        this.camera.y = local.y - 60;
+      }
+    }
+  }
+
+  private returnToLobbyWithMsg(msg: string): void {
+    this.netRole = 'offline';
+    this.toLobby();
+    this.menu.setRoomMessage(msg);
+  }
+
+  private pause(): void {
+    this.state = 'paused';
+    this.input.enabled = false;
+    this.canvas.classList.remove('playing');
+    this.renderDirty = true;
+    this.hud.showPauseOverlay({
+      onResume: () => this.resume(),
+      onRestart: () => this.startMatch(false),
+      onLobby: () => this.toLobby(),
+    });
+  }
+
+  private resume(): void {
+    this.hud.hideModal();
+    this.state = 'playing';
+    this.input.enabled = true;
+    this.canvas.classList.add('playing');
+    this.renderDirty = true;
+  }
+
+  private cycleSpectate(dir: number): void {
+    const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
+    if (alive.length === 0) {
+      this.spectateId = -1;
+      return;
+    }
+    const idx = alive.findIndex((p) => p.id === this.spectateId);
+    const next = alive[(idx + dir + alive.length) % alive.length];
+    this.spectateId = next.id;
+  }
+
+  private toLobby(): void {
+    if (this.netRole === 'host' && this.net.inRoom) {
+      this.net.endMatchToLobby();
+    } else if (this.netRole === 'client' && this.net.inRoom) {
+      this.net.leaveRoom();
+    }
+    this.netRole = 'offline';
+    this.syncBackgroundHostTick();
+    this.state = 'menu';
+    this.input.enabled = false;
+    this.canvas.classList.remove('playing');
+    this.chat.setVisible(false);
+    this.hud.setDeathTint(false);
+    this.hud.setTabBoard(false);
+    this.tabHeld = false;
+    this.hud.hideModal();
+    this.round = 1;
+    this.world = this.createWorld('tdm', true);
+    this.menu.show();
+  }
+
+  // ================================================================ loop
+  private loop = (now: number): void => {
+    const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+
+    // Smoothed FPS readout updated ~3x per second
+    this.fpsAccum += rawDt;
+    this.fpsFrames++;
+    if (this.fpsAccum >= 0.33) {
+      const fps = Math.round(this.fpsFrames / this.fpsAccum);
+      if (fps !== this.lastFpsShown) {
+        this.lastFpsShown = fps;
+        this.fpsEl.textContent = `${fps} FPS`;
+      }
+      this.fpsAccum = 0;
+      this.fpsFrames = 0;
+    }
+
+    if (this.state === 'paused') {
+      this.syncCrosshair();
+      if (this.renderDirty) {
+        this.render();
+        this.renderDirty = false;
+      }
+      this.raf = requestAnimationFrame(this.loop);
+      return;
+    }
+
+    if (this.hitstop > 0) {
+      this.hitstop = Math.max(0, this.hitstop - rawDt);
+    } else {
+      this.acc += rawDt;
+      while (this.acc >= FIXED_DT) {
+        this.fixedUpdate(FIXED_DT);
+        this.acc -= FIXED_DT;
+      }
+    }
+
+    this.syncCrosshair();
+    this.render();
+    this.raf = requestAnimationFrame(this.loop);
+  };
+
+  private syncCrosshair(): void {
+    const local = this.world.get(this.localId);
+    const active = this.state === 'playing' && !!local && local.alive && this.world.match.phase !== 'ended';
+    if (active !== this.chActive) {
+      this.chActive = active;
+      this.chEl.classList.toggle('active', active);
+      if (active) {
+        this.chEl.style.transform = `translate3d(${this.input.mouseX}px, ${this.input.mouseY}px, 0)`;
+      }
+    }
+    if (!active || !local) return;
+
+    const r = this.hud.reticleState;
+    const gap = Math.round(r.spread);
+    if (gap !== this.lastChGap) {
+      this.lastChGap = gap;
+      this.chEl.style.setProperty('--ch-gap', `${gap}px`);
+    }
+    if (local.rolling !== this.lastChLocked) {
+      this.lastChLocked = local.rolling;
+      this.chEl.classList.toggle('locked', local.rolling);
+    }
+    const ha = Math.round(r.hitAlpha * 20) / 20;
+    if (ha !== this.lastChHitAlpha || r.hitRed !== this.lastChHitRed) {
+      this.lastChHitAlpha = ha;
+      this.lastChHitRed = r.hitRed;
+      this.chHitEl.style.opacity = String(ha);
+      this.chHitEl.style.color = r.hitRed ? '#ff3b47' : '#ffffff';
+    }
+  }
+
+  private fixedUpdate(dt: number): void {
+    const local = this.world.get(this.localId);
+
+    if (this.netRole === 'client' && this.state === 'playing') {
+      // Non-host online client: latch edges, flush immediately on edge or at 30 Hz, and keep local aim responsive
+      if (local && this.world.match.phase !== 'ended') {
+        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+
+        // Immediately update local stickman's aim & facing from shoulder pivot (zero offset / zero lag)
+        if (local.alive && !local.rolling) {
+          const sh = local.shoulder();
+          local.aim = Math.atan2(aim.y - sh.y, aim.x - sh.x);
+          local.facing = aim.x >= local.x ? 1 : -1;
+        }
+
+        // Latch edge-triggered actions until sent
+        const ce = this.clientEdges;
+        ce.jump = ce.jump || cmd.jump;
+        ce.upPressed = ce.upPressed || cmd.upPressed;
+        ce.roll = ce.roll || cmd.roll;
+        ce.firePressed = ce.firePressed || cmd.firePressed;
+        ce.reload = ce.reload || cmd.reload;
+        ce.throwKnife = ce.throwKnife || cmd.throwKnife;
+        ce.throwGrenade = ce.throwGrenade || cmd.throwGrenade;
+        ce.dropWeapon = ce.dropWeapon || cmd.dropWeapon;
+        if (cmd.switchSlot >= 0) ce.switchSlot = cmd.switchSlot;
+
+        const hasEdge =
+          ce.jump || ce.upPressed || ce.roll || ce.firePressed || ce.reload || ce.switchSlot >= 0 || ce.throwKnife || ce.throwGrenade || ce.dropWeapon;
+        this.netInputTimer -= dt;
+        if (hasEdge || this.netInputTimer <= 0) {
+          this.netInputTimer = 1 / 30;
+          const out: PlayerCommand = {
+            ...cmd,
+            jump: ce.jump,
+            upPressed: ce.upPressed,
+            roll: ce.roll,
+            firePressed: ce.firePressed,
+            reload: ce.reload,
+            switchSlot: ce.switchSlot,
+            throwKnife: ce.throwKnife,
+            throwGrenade: ce.throwGrenade,
+            dropWeapon: ce.dropWeapon,
+          };
+          this.clientEdges = emptyCommand();
+          this.net.sendInput(out);
+        }
+      } else {
+        this.input.clearEdges();
+      }
+
+      // Smooth 60 FPS position + shortest-angle aim interpolation toward latest 25 Hz snapshots
+      const k = 1 - Math.exp(-dt * 22);
+      for (const p of this.world.players) {
+        p.time += dt;
+        p.switchT = Math.max(0, p.switchT - dt);
+        p.recoil = Math.max(0, p.recoil - dt * 9);
+        if ((p.onWall !== 0 || p.onLadder) && Math.abs(p.vy) > 5) p.climbPhase += dt * 13;
+        const tgt = this.interpTargets.get(p.id);
+        if (tgt && p.alive) {
+          p.x += (tgt.x - p.x) * k;
+          p.y += (tgt.y - p.y) * k;
+          if (p.id !== this.localId) {
+            let da = tgt.aim - p.aim;
+            if (da > Math.PI) da -= Math.PI * 2;
+            if (da < -Math.PI) da += Math.PI * 2;
+            p.aim += da * k;
+          }
+          if (p.grounded && !p.crouching && !p.rolling) p.runPhase += Math.abs(p.vx) * dt * 0.052;
+        }
+      }
+    } else {
+      const commands = new Map<number, PlayerCommand>();
+
+      // Local player input (pure manual aiming using exact canvas rect ratio)
+      if (local && this.state === 'playing' && this.world.match.phase !== 'ended') {
+        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+        commands.set(local.id, cmd);
+      } else {
+        this.input.clearEdges();
+      }
+
+      // Remote human players' inputs (when hosting an online room)
+      if (this.netRole === 'host') {
+        for (const [pid, rcmd] of this.remoteCmds) {
+          commands.set(pid, { ...rcmd });
+          // Consume latched one-shot edges after physics consumes them
+          rcmd.jump = false;
+          rcmd.upPressed = false;
+          rcmd.roll = false;
+          rcmd.firePressed = false;
+          rcmd.reload = false;
+          rcmd.switchSlot = -1;
+          rcmd.throwKnife = false;
+          rcmd.throwGrenade = false;
+          rcmd.dropWeapon = false;
+        }
+      }
+
+      // Bots
+      for (const bot of this.bots) {
+        commands.set(bot.id, bot.update(this.world, dt));
+      }
+
+      this.world.step(dt, commands);
+      if (this.netRole === 'host' && this.world.events.length > 0) {
+        this.net.sendWorldEvents(this.world.events);
+      }
+      this.consumeEvents();
+
+      // Broadcast authoritative world snapshot at ~25 Hz when hosting
+      if (this.netRole === 'host') {
+        this.netSnapTimer -= dt;
+        if (this.netSnapTimer <= 0) {
+          this.netSnapTimer = 1 / 25;
+          this.net.sendWorldState(this.world.serializeNet());
+        }
+      }
+    }
+
+    // Update FX & ragdolls
+    if (this.map.hasLava) this.particles.lavaAmbient(this.map.lava, dt);
+    this.particles.motes({ x: this.camera.left, y: this.camera.top, w: this.camera.viewW, h: this.camera.viewH }, dt);
+    this.particles.update(dt);
+    for (const r of this.ragdolls) r.update(dt, this.map.solids, this.map.lava);
+    this.ragdolls = this.ragdolls.filter((r) => !r.dead);
+
+    // Camera tracking
+    if (this.state === 'menu') {
+      const target = this.world.players.find((p) => p.alive);
+      const tx = target ? target.x * 0.55 + this.map.width * 0.225 : this.map.width / 2;
+      const ty = target ? target.y * 0.55 + 760 * 0.45 : 780;
+      this.camera.update(dt, tx, ty, tx, ty, this.map.width, this.map.height, false);
+      // Restart attract skirmish if ended
+      if (this.world.match.phase === 'ended' && this.world.match.endT > 2) {
+        this.world = this.createWorld('tdm', true);
+      }
+    } else {
+      const isDead = !!local && !local.alive && this.world.match.phase === 'live';
+      this.hud.setDeathTint(isDead);
+      let focus: Stickman | undefined = local;
+      if (isDead) {
+        let spec = this.world.get(this.spectateId);
+        if (!spec || !spec.alive || spec.id === this.localId) {
+          const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
+          spec = alive.length > 0 ? pick(alive) : undefined;
+          this.spectateId = spec ? spec.id : -1;
+        }
+        focus = spec ?? local;
+      } else {
+        this.spectateId = -1;
+      }
+      if (focus) {
+        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const lookAhead = focus === local && focus.alive && this.world.match.phase !== 'ended';
+        this.camera.update(dt, focus.x, focus.y - 24, aim.x, aim.y, this.map.width, this.map.height, lookAhead);
+      }
+    }
+
+    this.hud.update(dt, local);
+    this.chat.update(dt);
+    if (this.tabHeld && this.state === 'playing') {
+      this.tabUpdateT -= dt;
+      if (this.tabUpdateT <= 0) {
+        this.tabUpdateT = 0.25;
+        this.hud.setTabBoard(
+          true,
+          this.world,
+          this.localId,
+          this.profile.level,
+          this.netRole === 'offline' ? 0 : this.net.pingMs,
+          this.playerLevels,
+        );
+      }
+    }
+
+    // Match end handling & coin payout
+    if (this.state === 'playing' && this.world.match.phase === 'ended' && !this.endedHandled && this.world.match.result) {
+      this.endedHandled = true;
+      this.input.enabled = false;
+      this.canvas.classList.remove('playing');
+      const res = this.world.match.result;
+      const breakdown = this.awardMatchRewards(local, res);
+      this.audio.coin();
+      this.hud.showEndOverlay(this.world, res, this.localId, breakdown, {
+        onPlayAgain: () => {
+          if (this.netRole === 'host') this.startOnlineAsHost(false);
+          else if (this.netRole === 'offline') this.startMatch(false);
+          else this.toLobby();
+        },
+        onLobby: () => this.toLobby(),
+      });
+    }
+  }
+
+  private awardMatchRewards(local: Stickman | undefined, res: NonNullable<World['match']['result']>): CoinBreakdown {
+    const kills = local?.kills ?? 0;
+    const headshots = local?.headshots ?? 0;
+    const deaths = local?.deaths ?? 0;
+    const won =
+      !!local &&
+      !res.draw &&
+      ((res.mode === 'tdm' && res.winnerTeam === local.team) || (res.mode !== 'tdm' && res.winnerId === local.id));
+    const killCoins = kills * COIN_KILL;
+    const headshotCoins = headshots * COIN_HS;
+    const winBonus = won ? COIN_WIN : 0;
+    const participation = COIN_MATCH;
+    const total = killCoins + headshotCoins + winBonus + participation;
+
+    const xpEarned = kills * XP_KILL + headshots * XP_HS + this.pickupXp + (won ? XP_WIN : 0) + XP_MATCH;
+    const xpRes = this.profile.addXp(xpEarned);
+
+    this.profile.data.stats.matches++;
+    this.profile.data.stats.kills += kills;
+    this.profile.data.stats.deaths += deaths;
+    this.profile.data.stats.headshots += headshots;
+    if (won) this.profile.data.stats.wins++;
+    this.profile.addCoins(total);
+
+    // Occasional bot GG message in chat at round end
+    const bot = this.world.players.find((p) => p.isBot);
+    if (bot) {
+      this.chat.push({
+        level: Math.max(1, this.profile.level + Math.floor(Math.random() * 4) - 1),
+        author: bot.name,
+        text: pick(BOT_GG_REACTIONS),
+        color: bot.team === 1 ? '#ff6b6d' : bot.team === 2 ? '#60a5fa' : '#cbd5e1',
+      });
+    }
+
+    return {
+      kills,
+      killCoins,
+      headshots,
+      headshotCoins,
+      winBonus,
+      participation,
+      total,
+      xpEarned,
+      newLevel: xpRes.newLevel,
+      levelsGained: xpRes.levelsGained,
+    };
+  }
+
+  private panAndVol(x: number, y: number): { vol: number; pan: number } {
+    const d = Math.hypot(x - this.camera.x, y - this.camera.y);
+    const vol = this.state === 'menu' ? 0 : clamp(1 - d / 1350, 0, 1);
+    const pan = clamp((x - this.camera.x) / 600, -1, 1);
+    return { vol, pan };
+  }
+
+  private consumeEvents(): void {
+    const events = this.world.events;
+    if (!events.length) return;
+    this.world.events = [];
+    for (const e of events) this.handleEvent(e);
+  }
+
+  private handleEvent(e: GameEvent): void {
+    switch (e.type) {
+      case 'shot': {
+        const def = WEAPONS[e.weaponId];
+        const shooter = this.world.get(e.shooterId);
+        this.particles.muzzle(e.x, e.y, e.angle, def.kind);
+        if (shooter) this.particles.shell(shooter.shoulder().x, shooter.shoulder().y, shooter.facing, def.kind);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.shot(e.weaponId, vol * 0.75, pan);
+        if (e.shooterId === this.localId) {
+          this.camera.kick(-Math.cos(e.angle), -Math.sin(e.angle), def.shake * 8);
+          this.camera.shake(def.shake * 0.35);
+        }
+        break;
+      }
+      case 'hit': {
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.particles.tracer(e.fromX, e.fromY, e.x, e.y, e.weaponId === 'sniper' || e.weaponId === 'revolver');
+        this.particles.blood(e.x, e.y, e.dirX, e.dirY, e.headshot ? 18 : 10);
+        this.audio.flesh(vol, pan);
+        if (e.attackerId === this.localId) {
+          this.hud.hitMarker(e.headshot, false);
+          this.audio.hit(e.headshot, 0.7);
+          if (e.weaponId === 'knife') this.hitstop = Math.max(this.hitstop, 0.045);
+          if (e.headshot) {
+            this.particles.text(e.x, e.y - 26, `+${COIN_HS} HEADSHOT!`, '#ffd166', true);
+          } else {
+            this.particles.text(e.x, e.y - 18, `-${e.damage}`, '#f8fafc', false);
+          }
+        }
+        if (e.victimId === this.localId) {
+          this.hud.onLocalDamaged(e.damage);
+          this.camera.shake(clamp(e.damage / 110, 0.14, 0.45));
+          this.camera.kick(e.dirX, e.dirY, 3);
+        }
+        break;
+      }
+      case 'impact': {
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.particles.tracer(e.fromX, e.fromY, e.x, e.y, e.weaponId === 'sniper' || e.weaponId === 'revolver');
+        this.particles.impact(e.x, e.y, e.nx, e.ny);
+        this.audio.impact(vol, pan);
+        break;
+      }
+      case 'kill': {
+        const victim = this.world.get(e.victimId);
+        const killer = e.killerId >= 0 ? this.world.get(e.killerId) : undefined;
+        if (victim) {
+          const pose = computePose(victim.poseInput());
+          this.ragdolls.push(
+            new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot),
+          );
+          if (e.cause !== 'lava') this.particles.blood(victim.x, victim.y - 30, e.dirX, e.dirY, e.headshot ? 26 : 16);
+          this.hud.pushKill({
+            killer: killer ? killer.name : 'LAVA',
+            killerTeam: killer ? killer.team : 0,
+            victim: victim.name,
+            victimTeam: victim.team,
+            cause: e.cause,
+            headshot: e.headshot,
+          });
+        }
+        if (e.victimId === this.localId) {
+          // Immediately jump death camera to the killer if alive
+          if (killer && killer.alive && killer.id !== this.localId) {
+            this.spectateId = killer.id;
+          } else {
+            const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
+            this.spectateId = alive.length > 0 ? pick(alive).id : -1;
+          }
+        }
+        if (e.killerId === this.localId && victim) {
+          this.hud.hitMarker(e.headshot, true);
+          this.hud.onLocalKill(victim.name, e.headshot);
+          this.audio.kill();
+          this.camera.shake(0.28);
+          this.hitstop = Math.max(this.hitstop, e.headshot ? 0.05 : 0.03);
+          this.particles.text(victim.x, victim.y - 58, e.headshot ? `+${COIN_KILL + COIN_HS} HEADSHOT!` : `+${COIN_KILL} KILL`, e.headshot ? '#ff4d4f' : '#f5b942', true);
+          if (victim.isBot && Math.random() < 0.28) {
+            this.chat.push({
+              level: Math.max(1, this.profile.level + Math.floor(Math.random() * 5) - 2),
+              author: victim.name,
+              text: pick(BOT_KILL_REACTIONS),
+              color: victim.team === 1 ? '#ff6b6d' : victim.team === 2 ? '#60a5fa' : '#cbd5e1',
+            });
+          }
+        }
+        break;
+      }
+      case 'reload':
+        if (e.id === this.localId) this.audio.reload();
+        break;
+      case 'dryfire':
+        if (e.id === this.localId) this.audio.dry();
+        break;
+      case 'roll': {
+        const p = this.world.get(e.id);
+        if (p) {
+          this.particles.dust(p.x, p.y, 6, -p.rollDir);
+          const { vol, pan } = this.panAndVol(p.x, p.y);
+          this.audio.whoosh(vol * 0.7, pan);
+        }
+        break;
+      }
+      case 'rollend': {
+        const p = this.world.get(e.id);
+        if (p && p.grounded) this.particles.dust(p.x, p.y, 4, p.rollDir * 0.5);
+        break;
+      }
+      case 'wallpush': {
+        const p = this.world.get(e.id);
+        if (p) {
+          // Spawn dust + boot sparks right at the wall foot contact point
+          this.particles.wallDust(p.x + e.wallDir * 10, p.y - 10, -e.wallDir, e.jump);
+          if (e.jump) {
+            const { vol, pan } = this.panAndVol(p.x, p.y);
+            this.audio.whoosh(vol * 0.45, pan);
+          }
+        }
+        break;
+      }
+      case 'jump': {
+        const p = this.world.get(e.id);
+        if (p) this.particles.dust(p.x, p.y, e.double ? 5 : 3);
+        break;
+      }
+      case 'land': {
+        const p = this.world.get(e.id);
+        if (p) {
+          this.particles.dust(p.x, p.y, 5);
+          const { vol, pan } = this.panAndVol(p.x, p.y);
+          this.audio.thud(vol * 0.6, pan);
+        }
+        break;
+      }
+      case 'slash': {
+        const p = this.world.get(e.id);
+        if (p) {
+          const { vol, pan } = this.panAndVol(p.x, p.y);
+          this.audio.whoosh(vol, pan);
+        }
+        break;
+      }
+      case 'lava': {
+        this.particles.lavaSplash(e.x, e.y);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.sizzle(vol * 0.85, pan);
+        break;
+      }
+      case 'cratebreak': {
+        this.particles.woodSplinters(e.x, e.y);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.woodBreak(vol, pan);
+        break;
+      }
+      case 'pickup': {
+        if (e.id === this.localId) {
+          this.pickupXp += XP_PICKUP;
+          this.particles.text(e.x, e.y, e.label, e.color, true);
+          this.audio.coin();
+        }
+        break;
+      }
+      case 'jetpack': {
+        const p = this.world.get(e.id);
+        if (p?.jetpackOverheated) {
+          this.particles.dust(e.x, e.y, 1, 0);
+        } else {
+          this.particles.jetpackExhaust(e.x, e.y);
+          const { vol, pan } = this.panAndVol(e.x, e.y);
+          this.audio.jetpack(vol, pan);
+        }
+        break;
+      }
+      case 'knifethrow': {
+        const p = this.world.get(e.id);
+        if (p) {
+          const { vol, pan } = this.panAndVol(p.x, p.y);
+          this.audio.whoosh(vol * 0.85, pan);
+        }
+        break;
+      }
+      case 'explosion': {
+        this.particles.explosion(e.x, e.y);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.explosion(vol, pan);
+        if (vol > 0.1) this.camera.shake(vol * 0.6);
+        break;
+      }
+      case 'switch':
+      case 'spawn':
+        break;
+    }
+  }
+
+  // ================================================================ render
+  private render(): void {
+    const ctx = this.ctx;
+    const t = this.world.time;
+
+    // 1. World space (viewport-cropped static map + zero per-frame composite-op switches)
+    this.camera.apply(ctx);
+
+    // Keep the local player's rendered aim & facing locked to the exact camera transform used this frame
+    const localForAim = this.world.get(this.localId);
+    if (localForAim && localForAim.alive && !localForAim.rolling && this.state === 'playing' && this.world.match.phase !== 'ended') {
+      const aimW = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+      const sh = localForAim.shoulder();
+      localForAim.aim = Math.atan2(aimW.y - sh.y, aimW.x - sh.x);
+      localForAim.facing = aimW.x >= localForAim.x ? 1 : -1;
+    }
+
+    this.map.renderBackground(ctx, this.camera);
+    this.map.renderGeometry(ctx, t, this.camera);
+    this.particles.renderDecals(ctx);
+
+    // Breakable crates & ground/airdrop pickups
+    for (const c of this.world.crates) drawBreakableCrate(ctx, c);
+    for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
+
+    // Ragdolls
+    for (const r of this.ragdolls) r.render(ctx);
+
+    // Sniper aiming lasers
+    this.renderLasers(ctx);
+
+    // Live projectiles, thrown knives & grenades
+    this.renderProjectiles(ctx);
+    for (const g of this.world.grenades) drawGrenade(ctx, g);
+
+    // Stickmen + lightweight dodge-roll afterimage ghosts
+    const local = this.world.get(this.localId);
+    const showTeam = this.world.mode === 'tdm';
+    for (const p of this.world.players) {
+      if (!p.alive) continue;
+      for (const g of p.rollGhosts) {
+        const a = (g.life / g.maxLife) * 0.18;
+        drawStickmanGhost(ctx, g.pose, p.skin.color, a);
+      }
+      const pose = computePose(p.poseInput());
+      const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
+      drawStickman(ctx, pose, {
+        skin: p.skin,
+        team: p.team,
+        alpha: protectAlpha,
+        flash: p.flash > 0 ? p.flash / 0.12 : 0,
+        hasJetpack: p.hasJetpack,
+        jetpacking: p.jetpacking,
+      });
+      if (this.state !== 'menu') {
+        const isLocal = p.id === this.localId;
+        const hostile = local ? this.world.hostile(local, p) : false;
+        drawNameTag(ctx, p, showTeam, isLocal, hostile);
+        if (isLocal && p.hasJetpack && p.jetpackHeat > 0.02) {
+          const bw = 28;
+          const bx = p.x - bw / 2;
+          const by = p.y - p.h - 24;
+          ctx.fillStyle = 'rgba(0,0,0,0.6)';
+          ctx.fillRect(bx, by, bw, 3);
+          ctx.fillStyle = p.jetpackOverheated ? '#ff4d4f' : p.jetpackHeat > 0.72 ? '#ff9f43' : '#22d3ee';
+          ctx.fillRect(bx, by, bw * p.jetpackHeat, 3);
+        }
+      }
+    }
+
+    // Thrown knives drawn after stickmen so blades stuck in bodies remain clearly visible
+    for (const k of this.world.knives) drawThrownKnife(ctx, k, t);
+
+    this.particles.render(ctx);
+    this.particles.renderGlow(ctx);
+    this.particles.renderText(ctx);
+
+    // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (this.state !== 'menu') {
+      const specTarget = local && !local.alive ? this.world.get(this.spectateId) : undefined;
+      this.hud.render(
+        ctx,
+        this.cssW,
+        this.cssH,
+        this.world,
+        local,
+        this.input.mouseX,
+        this.input.mouseY,
+        this.profile.coins,
+        false,
+        false,
+        specTarget?.alive ? specTarget.name : '',
+        this.netRole === 'offline' ? 0 : this.net.pingMs,
+      );
+      // Draw subtle reload arc directly in canvas only while reloading
+      if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {
+        const w = local.weapon;
+        const r = Math.round(this.hud.reticleState.spread) + 14;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(this.input.mouseX, this.input.mouseY, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = '#f5b942';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(this.input.mouseX, this.input.mouseY, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  private renderLasers(ctx: CanvasRenderingContext2D): void {
+    ctx.save();
+    for (const p of this.world.players) {
+      if (!p.alive || p.holstered || p.rolling || !p.weapon.def.laser) continue;
+      const m = p.muzzle();
+      const ex = m.x + Math.cos(p.aim) * 1600;
+      const ey = m.y + Math.sin(p.aim) * 1600;
+      const hit = raycast(this.map.solids, m.x, m.y, ex, ey);
+      const tx = hit ? hit.x : ex;
+      const ty = hit ? hit.y : ey;
+      const col = p.skin.color;
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.24;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(m.x, m.y);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.78;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(m.x, m.y);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(tx - 2, ty - 2, 4, 4);
+    }
+    ctx.restore();
+  }
+
+  private renderProjectiles(ctx: CanvasRenderingContext2D): void {
+    if (this.world.projectiles.length === 0) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const pr of this.world.projectiles) {
+      const sp = pr.speed || 1;
+      const len = pr.weaponId === 'sniper' ? 58 : pr.weaponId === 'shotgun' ? 22 : 34;
+      const tx = pr.x - (pr.vx / sp) * len;
+      const ty = pr.y - (pr.vy / sp) * len;
+      ctx.strokeStyle = pr.weaponId === 'sniper' ? 'rgba(220,248,255,0.95)' : 'rgba(255,220,130,0.92)';
+      ctx.lineWidth = pr.weaponId === 'sniper' ? 2.6 : 1.7;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(pr.x, pr.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}

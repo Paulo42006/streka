@@ -1,0 +1,95 @@
+import { clamp } from './types';
+
+/** Follow camera with mouse look-ahead, directional kick and trauma shake. */
+export class Camera {
+  x = 1200; // center in world units
+  y = 800;
+  viewW = 1050;
+  viewH = 590;
+  zoom = 1; // device px per world unit
+  private trauma = 0;
+  private kickX = 0;
+  private kickY = 0;
+  private kvx = 0;
+  private kvy = 0;
+  private t = 0;
+  offX = 0;
+  offY = 0;
+
+  resize(pxW: number, pxH: number): void {
+    this.zoom = pxW / this.viewW;
+    this.viewH = pxH / this.zoom;
+  }
+
+  update(dt: number, tx: number, ty: number, ax: number, ay: number, mapW: number, mapH: number, lookAhead = true): void {
+    this.t += dt;
+    let lx = 0;
+    let ly = 0;
+    if (lookAhead) {
+      lx = (ax - tx) * 0.22;
+      ly = (ay - ty) * 0.22;
+      const len = Math.hypot(lx, ly);
+      const max = 170;
+      if (len > max) {
+        lx *= max / len;
+        ly *= max / len;
+      }
+    }
+    const gx = tx + lx;
+    const gy = ty - 40 + ly;
+    const k = 1 - Math.exp(-dt * 8);
+    this.x += (gx - this.x) * k;
+    this.y += (gy - this.y) * k;
+    this.x = clamp(this.x, this.viewW / 2, Math.max(this.viewW / 2, mapW - this.viewW / 2));
+    this.y = clamp(this.y, this.viewH / 2, Math.max(this.viewH / 2, mapH - this.viewH / 2));
+
+    // spring back the directional kick
+    this.kvx += (-this.kickX * 260 - this.kvx * 22) * dt;
+    this.kvy += (-this.kickY * 260 - this.kvy * 22) * dt;
+    this.kickX += this.kvx * dt;
+    this.kickY += this.kvy * dt;
+
+    this.trauma = Math.max(0, this.trauma - dt * 1.8);
+    const s = this.trauma * this.trauma * 14;
+    this.offX = this.kickX + s * (Math.sin(this.t * 71) + Math.sin(this.t * 37.3)) * 0.5;
+    this.offY = this.kickY + s * (Math.sin(this.t * 63.1 + 1) + Math.sin(this.t * 29.7)) * 0.5;
+  }
+
+  /** Directional micro-shake: dir is the push direction. */
+  kick(dirX: number, dirY: number, amount: number): void {
+    this.kvx += dirX * amount * 60;
+    this.kvy += dirY * amount * 60;
+  }
+
+  shake(amount: number): void {
+    this.trauma = Math.min(1, this.trauma + amount);
+  }
+
+  get left(): number {
+    return this.x - this.viewW / 2 + this.offX;
+  }
+  get top(): number {
+    return this.y - this.viewH / 2 + this.offY;
+  }
+
+  /** CSS px -> world using exact canvas bounding-rect ratio (handles any browser zoom or split-screen). */
+  screenToWorld(sx: number, sy: number, dpr: number, canvas?: HTMLCanvasElement): { x: number; y: number } {
+    if (canvas) {
+      const r = canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        const px = (sx / r.width) * canvas.width;
+        const py = (sy / r.height) * canvas.height;
+        return { x: this.left + px / this.zoom, y: this.top + py / this.zoom };
+      }
+    }
+    return { x: this.left + (sx * dpr) / this.zoom, y: this.top + (sy * dpr) / this.zoom };
+  }
+
+  worldToScreen(wx: number, wy: number, dpr: number): { x: number; y: number } {
+    return { x: ((wx - this.left) * this.zoom) / dpr, y: ((wy - this.top) * this.zoom) / dpr };
+  }
+
+  apply(ctx: CanvasRenderingContext2D): void {
+    ctx.setTransform(this.zoom, 0, 0, this.zoom, -this.left * this.zoom, -this.top * this.zoom);
+  }
+}

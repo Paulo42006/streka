@@ -1,0 +1,1408 @@
+import {
+  GRAVITY,
+  MAX_FALL,
+  bodyRect,
+  moveBody,
+  probeWall,
+  rectFree,
+  type Body,
+  type Rect,
+  type Solid,
+} from '../core/Physics';
+import { TEAM_COLORS, clamp, type GameEvent, type PlayerCommand, type TeamId, type Vec2, type WeaponId } from '../core/types';
+import type { KitDef } from '../data/kits';
+import { resolveSkinColor, type SkinLoadout } from '../data/skins';
+import { WEAPONS, WeaponState, drawWeapon } from './Weapon';
+
+export const STAND_H = 60;
+export const CROUCH_H = 32;
+export const BODY_W = 20;
+export const RUN_SPEED = 330;
+const CROUCH_SPEED = 125;
+const JUMP_V = 830;
+const DJUMP_V = 770;
+const COYOTE = 0.09;
+const JUMP_BUFFER = 0.1;
+const ROLL_TIME = 0.38;
+const ROLL_RECOVER_TIME = 0.1;
+const ROLL_SPEED = 590;
+export const ROLL_CD = 1.0;
+const WALL_COYOTE = 0.12;
+const WALL_JUMP_LOCK = 0.15;
+const WALL_DETACH_JUMP_TIME = 0.22;
+const WALL_DETACH_DROP_TIME = 0.18;
+const CLIMB_SPEED = 210;
+const LADDER_SPEED = 230;
+const WALLJUMP_X = 480;
+const WALLJUMP_Y = 790;
+export const SLASH_TIME = 0.26;
+export const REGEN_DELAY = 4;
+const REGEN_RATE = 45;
+
+export interface CollisionMap {
+  solids: Solid[];
+  ladders: Rect[];
+}
+
+type Emit = (e: GameEvent) => void;
+
+export class Stickman implements Body {
+  id: number;
+  name: string;
+  team: TeamId;
+  isBot: boolean;
+  skin: SkinLoadout;
+  kit: KitDef;
+
+  x = 0;
+  y = 0;
+  w = BODY_W;
+  h = STAND_H;
+  vx = 0;
+  vy = 0;
+
+  alive = false;
+  hp = 100;
+  maxHp = 100;
+  lastHitTime = -99;
+  spawnProtect = 0;
+  respawnT = 0;
+  flash = 0;
+
+  grounded = false;
+  ground: Solid | null = null;
+  coyote = 0;
+  jumpBuf = 0;
+  jumpsUsed = 0;
+  jumpCut = true;
+  crouching = false;
+  rolling = false;
+  rollT = 0;
+  rollDir = 1;
+  rollCd = 0;
+  rollRecoverT = 0;
+  rollGhostCd = 0;
+  rollGhosts: { pose: Pose; life: number; maxLife: number }[] = [];
+  onWall = 0;
+  wallAnchorT = 0;
+  wallCoyote = 0;
+  lastWallDir = 0;
+  wallJumpLockDir = 0;
+  wallDetachT = 0;
+  wallDetachDur = WALL_DETACH_JUMP_TIME;
+  wallDetachDir = 0;
+  wallDetachJump = false;
+  onLadder = false;
+  dropT = 0;
+  wallJumpLock = 0;
+  climbPhase = 0;
+
+  hasJetpack = false;
+  jetpacking = false;
+  jetpackHeat = 0; // 0..1 continuous thrust heat
+  jetpackOverheated = false;
+  private jetpackEmitT = 0;
+  hasPrimary = true;
+  hasKnife = true;
+  grenades = 0;
+
+  facing = 1;
+  aim = 0;
+  aimX = 0;
+  aimY = 0;
+
+  weapons: WeaponState[];
+  slot = 0;
+  switchT = 0;
+  slashT = -1;
+  slashHitDone = true;
+  triggerBuf = 0;
+  recoil = 0;
+  bloom = 0;
+
+  runPhase = 0;
+  time = 0;
+
+  kills = 0;
+  deaths = 0;
+  headshots = 0;
+  damageDealt = 0;
+  lastAttacker = -1;
+  lastAttackerTime = -99;
+  killedBy = -1;
+
+  constructor(id: number, name: string, team: TeamId, isBot: boolean, skin: SkinLoadout, kit: KitDef) {
+    this.id = id;
+    this.name = name;
+    this.team = team;
+    this.isBot = isBot;
+    this.skin = skin;
+    this.kit = kit;
+    this.weapons = [new WeaponState(kit.primary), new WeaponState(kit.secondary), new WeaponState('knife')];
+  }
+
+  get weapon(): WeaponState {
+    return this.weapons[this.slot];
+  }
+
+  spawn(x: number, y: number): void {
+    this.x = x;
+    this.y = y;
+    this.vx = 0;
+    this.vy = 0;
+    this.alive = true;
+    this.hp = this.maxHp;
+    this.spawnProtect = 1.5;
+    this.h = STAND_H;
+    this.crouching = false;
+    this.rolling = false;
+    this.rollRecoverT = 0;
+    this.rollGhosts.length = 0;
+    this.onWall = 0;
+    this.wallCoyote = 0;
+    this.lastWallDir = 0;
+    this.wallJumpLockDir = 0;
+    this.wallDetachT = 0;
+    this.onLadder = false;
+    this.rollCd = 0;
+    this.slot = 0;
+    this.switchT = 0.2;
+    this.slashT = -1;
+    this.bloom = 0;
+    this.hasJetpack = false;
+    this.jetpacking = false;
+    this.jetpackHeat = 0;
+    this.jetpackOverheated = false;
+    this.hasPrimary = true;
+    this.hasKnife = true;
+    this.grenades = 0;
+    this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
+  }
+
+  // ------------------------------------------------------------- geometry
+  shoulder(): Vec2 {
+    if (this.rolling) return { x: this.x, y: this.y - 16 };
+    return { x: this.x, y: this.y - (this.crouching ? 16 : 41) };
+  }
+
+  /** Head hitbox (null while rolling – tucked). */
+  head(): { x: number; y: number; r: number } | null {
+    if (this.rolling) return null;
+    return { x: this.x + this.facing * (this.crouching ? 4 : 1), y: this.y - this.h + 8, r: 8.5 };
+  }
+
+  bodyHit(): Rect {
+    if (this.rolling) return { x: this.x - 10, y: this.y - 30, w: 20, h: 30 };
+    return { x: this.x - 9, y: this.y - this.h + 15, w: 18, h: this.h - 15 };
+  }
+
+  center(): Vec2 {
+    return { x: this.x, y: this.y - this.h / 2 };
+  }
+
+  muzzle(): Vec2 {
+    const s = this.shoulder();
+    const d = this.weapon.def;
+    const len = d.grip + d.muzzle;
+    return { x: s.x + Math.cos(this.aim) * len, y: s.y + Math.sin(this.aim) * len };
+  }
+
+  /** Weapon is holstered while climbing a wall/ladder unless anchored to shoot. */
+  get holstered(): boolean {
+    return (this.onWall !== 0 || this.onLadder) && this.wallAnchorT <= 0;
+  }
+
+  canFire(): boolean {
+    return this.alive && !this.rolling && this.switchT <= 0 && !this.holstered;
+  }
+
+  private canStand(solids: Solid[]): boolean {
+    return rectFree({ x: this.x - this.w / 2, y: this.y - STAND_H, w: this.w, h: STAND_H }, solids);
+  }
+
+  private findLadder(ladders: Rect[]): Rect | null {
+    for (const l of ladders) {
+      if (this.x >= l.x - 4 && this.x <= l.x + l.w + 4 && this.y >= l.y - 2 && this.y - this.h <= l.y + l.h) return l;
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------- movement
+  update(cmd: PlayerCommand, dt: number, map: CollisionMap, emit: Emit): void {
+    this.time += dt;
+    if (!this.alive) return;
+    const solids = map.solids;
+
+    this.coyote -= dt;
+    this.jumpBuf -= dt;
+    this.rollCd -= dt;
+    this.rollRecoverT = Math.max(0, this.rollRecoverT - dt);
+    this.wallDetachT = Math.max(0, this.wallDetachT - dt);
+    this.wallCoyote = Math.max(0, this.wallCoyote - dt);
+    this.dropT -= dt;
+    this.spawnProtect -= dt;
+    this.wallAnchorT -= dt;
+    this.wallJumpLock = Math.max(0, this.wallJumpLock - dt);
+    this.flash -= dt;
+
+    // Update lightweight dodge-roll afterimage ghosts
+    for (let i = this.rollGhosts.length - 1; i >= 0; i--) {
+      this.rollGhosts[i].life -= dt;
+      if (this.rollGhosts[i].life <= 0) this.rollGhosts.splice(i, 1);
+    }
+
+    // regen
+    if (this.hp < this.maxHp && this.time - this.lastHitTime > REGEN_DELAY) {
+      this.hp = Math.min(this.maxHp, this.hp + REGEN_RATE * dt);
+    }
+
+    // aim
+    this.aimX = cmd.aimX;
+    this.aimY = cmd.aimY;
+    const sh = this.shoulder();
+    this.aim = Math.atan2(cmd.aimY - sh.y, cmd.aimX - sh.x);
+    if (!this.rolling) this.facing = cmd.aimX >= this.x ? 1 : -1;
+
+    const ladder = this.findLadder(map.ladders);
+    const moveDir = Math.sign(cmd.moveX);
+    const wallSolid = moveDir !== 0 && !this.onLadder && !this.rolling ? probeWall(this, moveDir, solids, true) : null;
+    const ladderAbove = ladder !== null && this.y > ladder.y + 4;
+    const pushingAwayFromWall = (this.onWall !== 0 || this.wallCoyote > 0) && moveDir === -this.lastWallDir;
+    const jumpReq =
+      cmd.jump ||
+      (cmd.upPressed && !ladderAbove && !this.onLadder && ((!wallSolid && this.onWall === 0) || pushingAwayFromWall));
+    if (jumpReq) this.jumpBuf = JUMP_BUFFER;
+
+    // dodge roll
+    if (cmd.roll && this.rollCd <= 0 && !this.rolling && !this.onLadder) {
+      this.rolling = true;
+      this.rollT = ROLL_TIME;
+      this.rollDir = moveDir || this.facing;
+      this.facing = this.rollDir;
+      this.rollCd = ROLL_TIME + ROLL_CD;
+      this.rollRecoverT = 0;
+      this.rollGhostCd = 0.03;
+      this.onWall = 0;
+      this.wallDetachT = 0;
+      this.h = CROUCH_H;
+      this.slashT = -1;
+      emit({ type: 'roll', id: this.id });
+    }
+
+    let ignoreOneWay = this.dropT > 0;
+    const prevWall = this.onWall;
+
+    if (this.rolling) {
+      this.rollT -= dt;
+      this.rollGhostCd -= dt;
+      if (this.rollGhostCd <= 0 && this.rollT > 0.08) {
+        this.rollGhostCd = 0.095;
+        if (this.rollGhosts.length >= 2) this.rollGhosts.shift();
+        this.rollGhosts.push({ pose: computePose(this.poseInput()), life: 0.14, maxLife: 0.14 });
+      }
+      const p = 1 - this.rollT / ROLL_TIME;
+      this.vx = this.rollDir * ROLL_SPEED * (1 - 0.45 * p);
+      this.vy = Math.min(this.vy + GRAVITY * dt, MAX_FALL);
+      if (this.rollT <= 0) {
+        this.rolling = false;
+        this.rollRecoverT = ROLL_RECOVER_TIME;
+        this.vx *= 0.55;
+        if (this.canStand(solids) && !cmd.down) {
+          this.h = STAND_H;
+          this.crouching = false;
+        } else {
+          this.crouching = true;
+        }
+        emit({ type: 'rollend', id: this.id });
+      }
+    } else {
+      // ---- ladder transitions
+      if (this.onLadder && !ladder) this.onLadder = false;
+      if (!this.onLadder && ladder) {
+        if ((cmd.up && this.y > ladder.y + 4) || (cmd.down && this.grounded && ladder.y + ladder.h > this.y + 4)) {
+          this.onLadder = true;
+          if (this.crouching && this.canStand(solids)) {
+            this.crouching = false;
+            this.h = STAND_H;
+          }
+        }
+      }
+      if (this.onLadder) {
+        if (this.jumpBuf > 0 && cmd.jump) {
+          this.onLadder = false;
+        } else if (moveDir !== 0 && !cmd.up && !cmd.down) {
+          this.onLadder = false;
+        }
+      }
+
+      // ---- wall transitions
+      const canLatchWall = !this.onLadder && wallSolid && (!this.grounded || cmd.up) && (this.wallJumpLock <= 0 || moveDir !== this.wallJumpLockDir);
+      if (canLatchWall) {
+        if (this.onWall !== moveDir) {
+          this.onWall = moveDir;
+          this.wallDetachT = 0;
+          this.jumpsUsed = 0;
+          if (this.crouching && this.canStand(solids)) {
+            this.crouching = false;
+            this.h = STAND_H;
+          }
+        }
+        this.lastWallDir = this.onWall;
+        this.wallCoyote = WALL_COYOTE;
+      } else {
+        if (prevWall !== 0 && !this.grounded) {
+          // Keep wall-jump coyote grace window alive so pressing away then Jump still kicks off!
+          this.lastWallDir = prevWall;
+          this.wallCoyote = WALL_COYOTE;
+          if (this.jumpBuf <= 0) {
+            this.wallDetachDir = -prevWall;
+            this.wallDetachDur = WALL_DETACH_DROP_TIME;
+            this.wallDetachT = WALL_DETACH_DROP_TIME;
+            this.wallDetachJump = false;
+            this.vx = -prevWall * 145;
+            emit({ type: 'wallpush', id: this.id, wallDir: prevWall, jump: false });
+          }
+        }
+        this.onWall = 0;
+      }
+
+      // Execute crisp diagonal sideways wall-jump (from wall OR within 0.12s wall-coyote grace window)
+      const doWallJump = !this.onLadder && !this.grounded && this.jumpBuf > 0 && (this.onWall !== 0 || this.wallCoyote > 0);
+      if (doWallJump) {
+        const wDir = this.onWall !== 0 ? this.onWall : this.lastWallDir;
+        this.vx = -wDir * WALLJUMP_X;
+        this.vy = -WALLJUMP_Y;
+        this.onWall = 0;
+        this.wallCoyote = 0;
+        this.jumpsUsed = 1;
+        this.jumpBuf = 0;
+        this.jumpCut = false;
+        this.wallJumpLock = WALL_JUMP_LOCK;
+        this.wallJumpLockDir = wDir;
+        this.wallDetachDir = -wDir;
+        this.wallDetachDur = WALL_DETACH_JUMP_TIME;
+        this.wallDetachT = WALL_DETACH_JUMP_TIME;
+        this.wallDetachJump = true;
+        this.facing = -wDir;
+        emit({ type: 'wallpush', id: this.id, wallDir: wDir, jump: true });
+        emit({ type: 'jump', id: this.id, double: false });
+      } else if (this.onLadder && ladder) {
+        const cx = ladder.x + ladder.w / 2;
+        const anchored = this.wallAnchorT > 0;
+        this.vy = anchored ? 0 : cmd.up ? -LADDER_SPEED : cmd.down ? LADDER_SPEED : 0;
+        this.vx = moveDir === 0 ? (cx - this.x) * 12 : moveDir * 60;
+        if (this.vy !== 0) this.climbPhase += dt * 14;
+        this.jumpsUsed = 0;
+        this.jumpCut = true;
+        const bottom = ladder.y + ladder.h;
+        ignoreOneWay = this.y < bottom - 2;
+        if (this.y <= ladder.y + 1 && cmd.up) {
+          this.y = ladder.y;
+          this.vy = 0;
+          this.onLadder = false;
+        }
+      } else if (this.onWall !== 0) {
+        const dir = this.onWall;
+        const anchored = this.wallAnchorT > 0;
+        const upper = probeWall(this, dir, solids, false, 0, this.h - 14);
+        this.jumpCut = true;
+        if (cmd.up && !anchored && !upper) {
+          // mantle over the top of the wall
+          this.vy = -560;
+          this.vx = dir * 170;
+          this.onWall = 0;
+          this.wallCoyote = 0;
+          this.jumpsUsed = 1;
+          this.wallJumpLock = 0.14;
+          this.wallJumpLockDir = -dir;
+        } else {
+          this.vy = anchored ? 0 : cmd.up ? -CLIMB_SPEED : cmd.down ? CLIMB_SPEED * 1.4 : 0;
+          this.vx = dir * 40;
+          if (this.vy !== 0) this.climbPhase += dt * 12;
+        }
+      } else {
+        // ---- regular ground / air movement
+        if (cmd.down && this.grounded) {
+          if (!this.crouching) {
+            this.crouching = true;
+            this.h = CROUCH_H;
+          }
+        } else if (this.crouching && this.canStand(solids)) {
+          this.crouching = false;
+          this.h = STAND_H;
+        }
+
+        const speed = this.crouching ? CROUCH_SPEED : RUN_SPEED * this.weapon.def.moveMult;
+        // Briefly dampen air-control BACK toward the kicked wall so the wall-jump arc clears cleanly
+        const pushingBackToWall = this.wallJumpLock > 0 && moveDir === this.wallJumpLockDir;
+        const target = pushingBackToWall ? this.vx : cmd.moveX * speed;
+        let accel: number;
+        if (this.grounded) {
+          accel = target !== 0 && Math.sign(target) === Math.sign(this.vx) && Math.abs(target) >= Math.abs(this.vx) ? 3600 : 5600;
+        } else {
+          accel = pushingBackToWall ? 400 : target === 0 ? 900 : 2600;
+        }
+        const dv = target - this.vx;
+        const step = accel * dt;
+        this.vx += Math.abs(dv) <= step ? dv : Math.sign(dv) * step;
+
+        this.vy = Math.min(this.vy + GRAVITY * dt, MAX_FALL);
+
+        // Jetpack thrust: hold Space AFTER double jump (infinite fuel, with overheat)
+        if (this.hasJetpack) {
+          if (this.jetpackOverheated) {
+            this.jetpacking = false;
+            this.jetpackHeat = Math.max(0, this.jetpackHeat - dt * 0.56); // ~1.8s lockout cool
+            this.jetpackEmitT -= dt;
+            if (this.jetpackEmitT <= 0) {
+              this.jetpackEmitT = 0.14;
+              emit({ type: 'jetpack', id: this.id, x: this.x - this.facing * 6, y: this.y - 26 });
+            }
+            if (this.jetpackHeat <= 0) this.jetpackOverheated = false;
+          } else if (!this.grounded && this.jumpsUsed >= 2 && cmd.spaceHeld) {
+            this.jetpacking = true;
+            this.vy = Math.max(this.vy - 3100 * dt, -430);
+            this.jumpCut = true;
+            this.jetpackHeat = Math.min(1, this.jetpackHeat + dt * 0.37); // ~2.7s continuous thrust
+            if (this.jetpackHeat >= 1) this.jetpackOverheated = true;
+            this.jetpackEmitT -= dt;
+            if (this.jetpackEmitT <= 0) {
+              this.jetpackEmitT = 0.045;
+              emit({ type: 'jetpack', id: this.id, x: this.x - this.facing * 6, y: this.y - 24 });
+            }
+          } else {
+            this.jetpacking = false;
+            this.jetpackHeat = Math.max(0, this.jetpackHeat - dt * 0.38);
+          }
+        } else {
+          this.jetpacking = false;
+        }
+
+        if (this.vy < -200 && !cmd.jumpHeld && !this.jumpCut) {
+          this.vy *= 0.5;
+          this.jumpCut = true;
+        }
+
+        if (this.jumpBuf > 0) {
+          if (this.grounded && cmd.down && this.ground?.oneWay) {
+            this.dropT = 0.22;
+            this.jumpBuf = 0;
+            this.y += 1;
+            ignoreOneWay = true;
+            this.crouching = false;
+            this.h = STAND_H;
+          } else if (this.grounded || this.coyote > 0) {
+            if (this.crouching && this.canStand(solids)) {
+              this.crouching = false;
+              this.h = STAND_H;
+            }
+            this.vy = -JUMP_V;
+            this.jumpsUsed = 1;
+            this.coyote = 0;
+            this.jumpBuf = 0;
+            this.jumpCut = false;
+            this.grounded = false;
+            emit({ type: 'jump', id: this.id, double: false });
+          } else if (this.jumpsUsed < 2) {
+            this.vy = -DJUMP_V;
+            this.jumpsUsed = 2;
+            this.jumpBuf = 0;
+            this.jumpCut = false;
+            emit({ type: 'jump', id: this.id, double: true });
+          }
+        }
+      }
+    }
+
+    const wasGrounded = this.grounded;
+    const prevVy = this.vy;
+    const res = moveBody(this, dt, solids, ignoreOneWay);
+    this.grounded = res.grounded;
+    this.ground = res.ground;
+    if (this.grounded) {
+      this.coyote = COYOTE;
+      this.jumpsUsed = 0;
+      this.jetpacking = false;
+      this.wallDetachT = 0;
+      if (this.onLadder && cmd.down) this.onLadder = false;
+      if (!wasGrounded && prevVy > 500) emit({ type: 'land', id: this.id, speed: prevVy });
+    } else if (this.coyote <= 0 && this.jumpsUsed === 0 && !this.onLadder && this.onWall === 0) {
+      this.jumpsUsed = 1;
+    }
+    if (this.grounded && !this.crouching && !this.rolling) this.runPhase += Math.abs(this.vx) * dt * 0.052;
+  }
+
+  updateWeapons(dt: number, emit: Emit): void {
+    for (const w of this.weapons) w.cooldown -= dt;
+    this.switchT -= dt;
+    this.triggerBuf -= dt;
+    if (this.slashT >= 0) {
+      this.slashT += dt / SLASH_TIME;
+      if (this.slashT >= 1) this.slashT = -1;
+    }
+    this.recoil = Math.max(0, this.recoil - dt * 9);
+    this.bloom = Math.max(0, this.bloom - dt * 0.14);
+    const w = this.weapon;
+    if (w.reloading) {
+      w.reloadT -= dt;
+      if (w.reloadT <= 0) {
+        w.finishReload();
+        emit({ type: 'reload', id: this.id });
+      }
+    }
+  }
+
+  switchTo(slot: number, emit: Emit): void {
+    if (slot === this.slot || slot < 0 || slot > 2) return;
+    this.weapon.cancelReload();
+    this.slot = slot;
+    this.switchT = this.weapon.def.draw;
+    this.slashT = -1;
+    emit({ type: 'switch', id: this.id });
+  }
+
+  poseInput(): PoseInput {
+    const w = this.weapon;
+    return {
+      x: this.x,
+      y: this.y,
+      facing: this.facing,
+      aim: this.aim,
+      crouch: this.crouching,
+      roll: this.rolling ? 1 - this.rollT / ROLL_TIME : -1,
+      rollDir: this.rollDir,
+      rollRecover: this.rollRecoverT > 0 ? clamp(this.rollRecoverT / ROLL_RECOVER_TIME, 0, 1) : 0,
+      wallDetach: this.wallDetachT > 0 ? clamp(this.wallDetachT / this.wallDetachDur, 0, 1) : 0,
+      wallDetachDir: this.wallDetachDir,
+      wallDetachJump: this.wallDetachJump,
+      runPhase: this.runPhase,
+      speed: clamp(Math.abs(this.vx) / RUN_SPEED, 0, 1.3),
+      grounded: this.grounded,
+      vy: this.vy,
+      wall: this.onWall,
+      ladder: this.onLadder,
+      holster: this.holstered,
+      climbPhase: this.climbPhase,
+      weapon: w.def.id,
+      slash: this.slashT,
+      recoil: this.recoil,
+      reload: w.reloading ? w.reloadProgress : -1,
+      switching: this.switchT > 0 ? clamp(this.switchT / w.def.draw, 0, 1) : 0,
+      jumpsUsed: this.jumpsUsed,
+      time: this.time,
+      vx: this.vx,
+    };
+  }
+
+  rect(): Rect {
+    return bodyRect(this);
+  }
+}
+
+// ============================================================ pose & render
+
+export interface PoseInput {
+  x: number;
+  y: number;
+  facing: number;
+  aim: number;
+  crouch: boolean;
+  roll: number;
+  rollDir: number;
+  rollRecover?: number; // 1 -> 0 post-roll unfurl blend
+  wallDetach?: number; // 1 -> 0 post wall-jump / wall-detach blend
+  wallDetachDir?: number; // +1 pushing right, -1 pushing left
+  wallDetachJump?: boolean;
+  runPhase: number;
+  speed: number;
+  grounded: boolean;
+  vy: number;
+  wall: number;
+  ladder: boolean;
+  holster: boolean;
+  climbPhase: number;
+  weapon: WeaponId;
+  slash: number;
+  recoil: number;
+  reload: number;
+  switching: number;
+  jumpsUsed: number;
+  time: number;
+  vx: number;
+}
+
+export interface Pose {
+  head: Vec2;
+  neck: Vec2;
+  hip: Vec2;
+  shoulder: Vec2;
+  elbowF: Vec2;
+  handF: Vec2;
+  elbowB: Vec2;
+  handB: Vec2;
+  kneeL: Vec2;
+  footL: Vec2;
+  kneeR: Vec2;
+  footR: Vec2;
+  facing: number;
+  showGun: boolean;
+  gun: Vec2;
+  gunAngle: number;
+  weapon: WeaponId;
+  vx: number;
+  time: number;
+}
+
+const v = (x: number, y: number): Vec2 => ({ x, y });
+
+/** Two-bone IK; returns the middle joint. bend = +1/-1 picks the solution side. */
+export function ik(a: Vec2, b: Vec2, l1: number, l2: number, bend: number): Vec2 {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let d = Math.hypot(dx, dy);
+  d = clamp(d, 0.01, l1 + l2 - 0.01);
+  const ang = Math.atan2(dy, dx);
+  const c = clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1);
+  const t = ang + Math.acos(c) * bend;
+  return v(a.x + Math.cos(t) * l1, a.y + Math.sin(t) * l1);
+}
+
+function reach(a: Vec2, b: Vec2, max: number): Vec2 {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d = Math.hypot(dx, dy);
+  if (d <= max) return b;
+  return v(a.x + (dx / d) * max, a.y + (dy / d) * max);
+}
+
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function lerpV(a: Vec2, b: Vec2, t: number): Vec2 {
+  return v(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+}
+
+function lerpPose(a: Pose, b: Pose, t: number): Pose {
+  return {
+    head: lerpV(a.head, b.head, t),
+    neck: lerpV(a.neck, b.neck, t),
+    hip: lerpV(a.hip, b.hip, t),
+    shoulder: lerpV(a.shoulder, b.shoulder, t),
+    elbowF: lerpV(a.elbowF, b.elbowF, t),
+    handF: lerpV(a.handF, b.handF, t),
+    elbowB: lerpV(a.elbowB, b.elbowB, t),
+    handB: lerpV(a.handB, b.handB, t),
+    kneeL: lerpV(a.kneeL, b.kneeL, t),
+    footL: lerpV(a.footL, b.footL, t),
+    kneeR: lerpV(a.kneeR, b.kneeR, t),
+    footR: lerpV(a.footR, b.footR, t),
+    facing: t < 0.5 ? a.facing : b.facing,
+    showGun: b.showGun && t > 0.35,
+    gun: lerpV(a.gun, b.gun, t),
+    gunAngle: b.gunAngle,
+    weapon: b.weapon,
+    vx: b.vx,
+    time: b.time,
+  };
+}
+
+/** Full-size athletic parkour shoulder-roll pose rotated by `ang` around center `c`. */
+function buildRollCorePose(x: number, y: number, rd: number, ang: number, lift: number, p: PoseInput): Pose {
+  // Full consistent bone lengths & open, readable silhouette (no shrinking/scrunching):
+  // hip->neck = 19.5px, neck->head = 8.2px (head outside tuck center), legs & arms open around torso
+  const hipL = v(-9.5 * rd, 7);
+  const neckL = v(8.5 * rd, -2.5);
+  const headL = v(16.5 * rd, -0.5);
+  const shL = v(6.5 * rd, -1);
+
+  const footLL = v(-12.5 * rd, 20);
+  const footRL = v(-3.5 * rd, 21);
+  const kneeLL = ik(hipL, reach(hipL, footLL, 25.8), 13, 13.5, -rd);
+  const kneeRL = ik(hipL, reach(hipL, footRL, 25.8), 13, 13.5, -rd);
+
+  const handFL = v(15 * rd, 11.5);
+  const handBL = v(4 * rd, 13.5);
+  const elbowFL = ik(shL, reach(shL, handFL, 21.5), 11, 11, rd);
+  const elbowBL = ik(shL, reach(shL, handBL, 21.5), 11, 11, rd);
+
+  const c = v(x, y - 24 - lift);
+  const ca = Math.cos(ang);
+  const sa = Math.sin(ang);
+  const rot = (pt: Vec2): Vec2 => v(c.x + pt.x * ca - pt.y * sa, c.y + pt.x * sa + pt.y * ca);
+
+  const shoulder = rot(shL);
+  return {
+    head: rot(headL),
+    neck: rot(neckL),
+    hip: rot(hipL),
+    shoulder,
+    elbowF: rot(elbowFL),
+    handF: rot(handFL),
+    elbowB: rot(elbowBL),
+    handB: rot(handBL),
+    kneeL: rot(kneeLL),
+    footL: rot(footLL),
+    kneeR: rot(kneeRL),
+    footR: rot(footRL),
+    facing: rd,
+    showGun: false,
+    gun: shoulder,
+    gunAngle: 0,
+    weapon: p.weapon,
+    vx: p.vx,
+    time: p.time,
+  };
+}
+
+/** Athletic full-size dive-in / stand-up transition stance for seamless roll blending. */
+function buildRollEndStance(x: number, y: number, rd: number, isEntry: boolean, p: PoseInput): Pose {
+  // Full 19px torso, 8px head, full 26.5px legs
+  const hip = v(x - rd * 2, y - (isEntry ? 22 : 21));
+  const neck = v(x + rd * (isEntry ? 11 : 8), y - (isEntry ? 36 : 37));
+  const head = v(neck.x + rd * (isEntry ? 6 : 3.5), neck.y - (isEntry ? 5.5 : 7));
+  const shoulder = v(neck.x - rd * 1, neck.y + 3);
+  const footL = v(x + rd * (isEntry ? 11 : 12), y);
+  const footR = v(x - rd * (isEntry ? 12 : 10), y - (isEntry ? 2 : 0));
+  const handF = v(shoulder.x + rd * (isEntry ? 14 : 13), shoulder.y + (isEntry ? 10 : 5));
+  const handB = v(shoulder.x + rd * (isEntry ? 5 : -6), shoulder.y + (isEntry ? 13 : 8));
+  return {
+    head,
+    neck,
+    hip,
+    shoulder,
+    elbowF: ik(shoulder, reach(shoulder, handF, 21.5), 11, 11, rd),
+    handF: reach(shoulder, handF, 21.5),
+    elbowB: ik(shoulder, reach(shoulder, handB, 21.5), 11, 11, rd),
+    handB: reach(shoulder, handB, 21.5),
+    kneeL: ik(hip, footL, 13, 13.5, -rd),
+    footL,
+    kneeR: ik(hip, footR, 13, 13.5, -rd),
+    footR,
+    facing: rd,
+    showGun: false,
+    gun: shoulder,
+    gunAngle: 0,
+    weapon: p.weapon,
+    vx: p.vx,
+    time: p.time,
+  };
+}
+
+export function computePose(p: PoseInput): Pose {
+  const f = p.facing;
+  const { x, y } = p;
+  const dir = v(Math.cos(p.aim), Math.sin(p.aim));
+  const def = WEAPONS[p.weapon];
+
+  // ---- full-size parkour shoulder dodge roll (20% dive-in -> 360° open roll -> 25% smooth unroll)
+  if (p.roll >= 0) {
+    const rd = p.rollDir;
+    const t = clamp(p.roll, 0, 1);
+    const lift = Math.sin(t * Math.PI) * 4;
+    // Smooth ease-in-out full 360° arc
+    const spin = smoothstep(0.06, 0.94, t) * Math.PI * 2 * rd;
+    const core = buildRollCorePose(x, y, rd, spin, lift, p);
+
+    if (t < 0.2) {
+      const entry = buildRollEndStance(x, y, rd, true, p);
+      return lerpPose(entry, core, smoothstep(0, 0.2, t));
+    }
+    if (t > 0.75) {
+      const exit = buildRollEndStance(x, y, rd, false, p);
+      return lerpPose(core, exit, smoothstep(0.75, 1, t));
+    }
+    return core;
+  }
+
+  // ---- wall climb / ladder
+  if (p.wall !== 0 || p.ladder) {
+    const d = p.wall !== 0 ? p.wall : 0;
+    const side = d !== 0 ? d : f;
+    const c = Math.sin(p.climbPhase);
+    const hip = v(x - d * 1, y - 25);
+    const neck = v(x + d * 1.5, y - 44);
+    const head = v(x + d * 2 + (d === 0 ? f * 0.5 : 0), y - 52);
+    const shoulder = v(neck.x, neck.y + 3);
+    const reachX = d !== 0 ? d * 10 : 0;
+    const footL = v(x + reachX * 0.8 - (d === 0 ? 5 : 0), y - 4 - 7 * Math.max(0, c));
+    const footR = v(x + reachX * 0.8 + (d === 0 ? 5 : 0), y - 11 + 7 * Math.min(0, c));
+    const kneeBend = d !== 0 ? -d : 1;
+    let handF: Vec2;
+    let handB: Vec2;
+    let showGun = false;
+    let gun = shoulder;
+    let gunAngle = p.aim;
+    if (p.holster) {
+      handF = v(x + reachX - (d === 0 ? 6 : 0), y - 61 - 5 * c);
+      handB = v(x + reachX + (d === 0 ? 6 : 0), y - 55 + 5 * c);
+    } else {
+      handB = v(x + reachX - (d === 0 ? 6 : 0), y - 58);
+      gun = v(shoulder.x + dir.x * 16, shoulder.y + dir.y * 16);
+      handF = gun;
+      showGun = true;
+      gunAngle = p.aim - p.recoil * 0.12 * Math.sign(dir.x || 1);
+    }
+    const bendArm = Math.cos(p.aim) >= 0 ? 1 : -1;
+    return {
+      head,
+      neck,
+      hip,
+      shoulder,
+      elbowF: ik(shoulder, reach(shoulder, handF, 21.5), 11, 11, showGun ? bendArm : -side),
+      handF: reach(shoulder, handF, 21.5),
+      elbowB: ik(shoulder, reach(shoulder, handB, 21.5), 11, 11, -side),
+      handB: reach(shoulder, handB, 21.5),
+      kneeL: ik(hip, footL, 13, 13, kneeBend),
+      footL,
+      kneeR: ik(hip, footR, 13, 13, kneeBend),
+      footR,
+      facing: side,
+      showGun,
+      gun,
+      gunAngle,
+      weapon: p.weapon,
+      vx: p.vx,
+      time: p.time,
+    };
+  }
+
+  // ---- standing / crouching / airborne
+  let hip: Vec2;
+  let neck: Vec2;
+  let head: Vec2;
+  let footL: Vec2;
+  let footR: Vec2;
+  if (p.crouch) {
+    hip = v(x - f * 1, y - 9);
+    neck = v(x + f * 3, y - 18);
+    head = v(x + f * 4, y - 24);
+    footL = v(x + f * 9, y);
+    footR = v(x - f * 11, y);
+  } else {
+    const bob = p.grounded ? Math.abs(Math.sin(p.runPhase)) * 1.6 * Math.min(1, p.speed) : 0;
+    const lean = p.grounded ? Math.sign(p.vx) * Math.min(1, p.speed) * 3 : 0;
+    hip = v(x, y - 25 + bob * 0.5);
+    neck = v(x + lean, y - 44 + bob);
+    head = v(x + lean + f * 1, y - 52 + bob);
+    if (p.grounded) {
+      if (p.speed > 0.08) {
+        const m = Math.sign(p.vx) || f;
+        const amp = 12 * Math.min(1, p.speed * 1.3);
+        const ph = p.runPhase * 2;
+        footL = v(x + m * Math.sin(ph) * amp, y - Math.max(0, Math.cos(ph)) * 8 * Math.min(1, p.speed));
+        footR = v(x - m * Math.sin(ph) * amp, y - Math.max(0, -Math.cos(ph)) * 8 * Math.min(1, p.speed));
+      } else {
+        footL = v(x + f * 6, y);
+        footR = v(x - f * 5, y);
+      }
+    } else if (p.jumpsUsed >= 2 && p.vy < 100) {
+      footL = v(x + f * 8, y - 13);
+      footR = v(x - f * 1, y - 10);
+    } else if (p.vy < 0) {
+      footL = v(x + f * 8, y - 8);
+      footR = v(x - f * 6, y - 1);
+    } else {
+      footL = v(x + f * 5, y - 1);
+      footR = v(x - f * 5, y + 1);
+    }
+  }
+  const shoulder = v(neck.x, neck.y + 3);
+
+  let handF: Vec2;
+  let handB: Vec2;
+  let gun: Vec2;
+  let gunAngle = p.aim;
+  let showGun = true;
+  const armBend = Math.cos(p.aim) >= 0 ? 1 : -1;
+
+  if (def.kind === 'knife') {
+    if (p.slash >= 0) {
+      const e = 1 - Math.pow(1 - p.slash, 3);
+      const sa = p.aim + (-1.7 + 3.2 * e) * armBend;
+      handF = v(shoulder.x + Math.cos(sa) * 20, shoulder.y + Math.sin(sa) * 20);
+      gunAngle = sa;
+    } else {
+      handF = v(shoulder.x + dir.x * 14, shoulder.y + dir.y * 14 + 2);
+      gunAngle = p.aim - 0.5 * armBend;
+    }
+    gun = handF;
+    handB = v(hip.x - f * 5, hip.y - 3);
+  } else {
+    let grip = def.grip - p.recoil * 4;
+    let ang = p.aim - p.recoil * 0.14 * armBend;
+    if (p.reload >= 0) {
+      // tilt the weapon up while reloading
+      ang = p.aim - Math.sin(p.reload * Math.PI) * 0.6 * armBend;
+      grip = def.grip - 3;
+    }
+    if (p.switching > 0) ang = p.aim + p.switching * 1.2 * armBend;
+    gunAngle = ang;
+    const gd = v(Math.cos(ang), Math.sin(ang));
+    gun = v(shoulder.x + gd.x * grip, shoulder.y + gd.y * grip);
+    handB = gun;
+    if (def.fore > 0) {
+      handF = v(gun.x + gd.x * def.fore, gun.y + gd.y * def.fore);
+      if (p.reload >= 0) {
+        const r = Math.sin(p.reload * Math.PI * 2);
+        handF = v(gun.x + gd.x * 4 - gd.y * 6 * r, gun.y + 8 + gd.y * 4);
+      }
+    } else {
+      handF = v(gun.x + gd.x * 1 - gd.y * 1.5, gun.y + gd.y * 1 + 1.5);
+    }
+  }
+
+  const basePose: Pose = {
+    head,
+    neck,
+    hip,
+    shoulder,
+    elbowF: ik(shoulder, reach(shoulder, handF, 21.5), 11, 11, armBend),
+    handF: reach(shoulder, handF, 21.5),
+    elbowB: ik(shoulder, reach(shoulder, handB, 21.5), 11, 11, armBend),
+    handB: reach(shoulder, handB, 21.5),
+    kneeL: ik(hip, footL, 13, 13.5, -f),
+    footL,
+    kneeR: ik(hip, footR, 13, 13.5, -f),
+    footR,
+    facing: f,
+    showGun,
+    gun,
+    gunAngle,
+    weapon: p.weapon,
+    vx: p.vx,
+    time: p.time,
+  };
+
+  // ---- smooth post-roll unfurl into standing/running/aiming stance
+  if (p.rollRecover && p.rollRecover > 0) {
+    const exit = buildRollEndStance(x, y, p.rollDir, false, p);
+    const blend = smoothstep(0, 1, 1 - p.rollRecover);
+    const out = lerpPose(exit, basePose, blend);
+    out.showGun = basePose.showGun;
+    out.facing = basePose.facing;
+    return out;
+  }
+
+  // ---- unmistakable wall-detach / sideways wall-jump peel-off animation
+  if (!p.grounded && p.wallDetach && p.wallDetach > 0 && p.wallDetachDir) {
+    const d = p.wallDetachDir; // direction away from the wall
+    const u = 1 - p.wallDetach; // 0 -> 1 over ~0.18–0.22s
+    const strong = !!p.wallDetachJump;
+    const kick = strong ? 1 : 0.65;
+
+    // 0..0.16: brief braced contact push; 0.16..0.60: dramatic peel-off & leg extension; 0.60..1: smooth blend to airborne
+    const ext = smoothstep(0.06, 0.34, u);
+    const lean = d * (strong ? 11.5 : 7.5) * (1 - u * 0.4);
+    const wHip = v(x - d * 3 * (1 - u), y - 24);
+    const wNeck = v(wHip.x + lean, wHip.y - 16);
+    const wHead = v(wNeck.x + d * 3.5, wNeck.y - 7.5);
+    const wSh = v(wNeck.x, wNeck.y + 3);
+
+    // Back leg pushes off straight behind toward the wall; front knee drives high & forward
+    const backFootX = x - d * (12 + 7 * ext) * kick;
+    const backFootY = y - (strong ? 5 - 9 * ext : 3 - 5 * ext);
+    const leadFootX = x + d * (10 + 4 * ext) * kick;
+    const leadFootY = y - (strong ? 18 : 11);
+
+    // Back hand braced/pushing off wall, front arm swinging open for momentum
+    const pushHandB = v(wSh.x - d * (16 * kick), wSh.y + 4 + 4 * ext);
+    const swingHandF = v(wSh.x + d * (16 * kick), wSh.y - 7 * ext);
+
+    const pushPose: Pose = {
+      head: wHead,
+      neck: wNeck,
+      hip: wHip,
+      shoulder: wSh,
+      elbowF: ik(wSh, reach(wSh, swingHandF, 21.5), 11, 11, -d),
+      handF: reach(wSh, swingHandF, 21.5),
+      elbowB: ik(wSh, reach(wSh, pushHandB, 21.5), 11, 11, d),
+      handB: reach(wSh, pushHandB, 21.5),
+      kneeL: ik(wHip, reach(wHip, v(leadFootX, leadFootY), 26.2), 13, 13.5, -d),
+      footL: reach(wHip, v(leadFootX, leadFootY), 26.2),
+      kneeR: ik(wHip, reach(wHip, v(backFootX, backFootY), 26.2), 13, 13.5, -d),
+      footR: reach(wHip, v(backFootX, backFootY), 26.2),
+      facing: f,
+      showGun: basePose.showGun,
+      gun: basePose.gun,
+      gunAngle: basePose.gunAngle,
+      weapon: p.weapon,
+      vx: p.vx,
+      time: p.time,
+    };
+
+    const blend = smoothstep(0.45, 1.0, u);
+    const blended = lerpPose(pushPose, basePose, blend);
+    blended.showGun = basePose.showGun;
+    if (basePose.showGun && u > 0.2) {
+      const armT = smoothstep(0.2, 0.55, u);
+      blended.handF = lerpV(pushPose.handF, basePose.handF, armT);
+      blended.elbowF = lerpV(pushPose.elbowF, basePose.elbowF, armT);
+      blended.handB = lerpV(pushPose.handB, basePose.handB, armT);
+      blended.elbowB = lerpV(pushPose.elbowB, basePose.elbowB, armT);
+    }
+    return blended;
+  }
+
+  return basePose;
+}
+
+/** Ultra-lightweight silhouette afterimage for dodge roll motion blur (zero headgear/clips). */
+export function drawStickmanGhost(ctx: CanvasRenderingContext2D, pose: Pose, color: string, alpha: number): void {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4.6;
+  line(ctx, [pose.hip, pose.kneeR, pose.footR]);
+  line(ctx, [pose.hip, pose.kneeL, pose.footL]);
+  ctx.lineWidth = 4;
+  line(ctx, [pose.shoulder, pose.elbowB, pose.handB]);
+  line(ctx, [pose.shoulder, pose.elbowF, pose.handF]);
+  ctx.lineWidth = 5.6;
+  line(ctx, [pose.hip, pose.neck]);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(pose.head.x, pose.head.y, 7.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+export interface Look {
+  skin: SkinLoadout;
+  team: TeamId;
+  alpha?: number;
+  flash?: number; // 0..1 hit flash
+  body?: string;
+  charred?: number;
+  hasJetpack?: boolean;
+  jetpacking?: boolean;
+}
+
+const BODY = '#0b0c0f';
+
+function line(ctx: CanvasRenderingContext2D, pts: Vec2[]): void {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+}
+
+export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): void {
+  const isRainbowBody = look.skin.color === 'rainbow';
+  const accent = resolveSkinColor(look.skin.color, pose.time);
+  const wFill = look.skin.weapon && look.skin.weapon !== 'default' ? resolveSkinColor(look.skin.weapon, pose.time) : '#15171c';
+  // Legendary rainbow applies boldly to the entire stickman body (head, torso, arms, legs)
+  const baseBody = isRainbowBody ? accent : BODY;
+  const body = look.body ?? (look.flash && look.flash > 0 ? mixHex('#0b0c0f', '#ff5a5a', look.flash) : baseBody);
+  ctx.save();
+  ctx.globalAlpha = look.alpha ?? 1;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = body;
+
+  // legs
+  ctx.lineWidth = 5.2;
+  line(ctx, [pose.hip, pose.kneeR, pose.footR]);
+  line(ctx, [pose.hip, pose.kneeL, pose.footL]);
+  // back arm
+  ctx.lineWidth = 4.6;
+  line(ctx, [pose.shoulder, pose.elbowB, pose.handB]);
+  // torso
+  ctx.lineWidth = 6.4;
+  line(ctx, [pose.hip, pose.neck]);
+
+  // tactical jetpack silhouette on back when equipped
+  if (look.hasJetpack) {
+    const px = (pose.hip.x + pose.neck.x) * 0.5 - pose.facing * 6.5;
+    const py = (pose.hip.y + pose.neck.y) * 0.5;
+    ctx.fillStyle = '#2d3540';
+    ctx.fillRect(px - 3.5, py - 7, 7, 13);
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(px - 2.5, py - 3, 5, 2.5);
+    if (look.jetpacking) {
+      ctx.fillStyle = '#ff9838';
+      ctx.beginPath();
+      ctx.moveTo(px - 2.5, py + 6);
+      ctx.lineTo(px + 2.5, py + 6);
+      ctx.lineTo(px, py + 14 + Math.random() * 6);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+  // belt accent
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2;
+  const tx = pose.neck.x - pose.hip.x;
+  const ty = pose.neck.y - pose.hip.y;
+  const tl = Math.hypot(tx, ty) || 1;
+  const bx = pose.hip.x + (tx / tl) * 3;
+  const by = pose.hip.y + (ty / tl) * 3;
+  line(ctx, [v(bx - (ty / tl) * 3.4, by + (tx / tl) * 3.4), v(bx + (ty / tl) * 3.4, by - (tx / tl) * 3.4)]);
+
+  // weapon
+  if (pose.showGun) {
+    ctx.save();
+    ctx.translate(pose.gun.x, pose.gun.y);
+    ctx.rotate(pose.gunAngle);
+    if (Math.cos(pose.gunAngle) < 0) ctx.scale(1, -1);
+    drawWeapon(ctx, pose.weapon, wFill);
+    ctx.restore();
+  }
+
+  // front arm with accent armband
+  ctx.strokeStyle = body;
+  ctx.lineWidth = 4.8;
+  line(ctx, [pose.shoulder, pose.elbowF, pose.handF]);
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 5;
+  const ax = pose.elbowF.x - pose.shoulder.x;
+  const ay = pose.elbowF.y - pose.shoulder.y;
+  line(ctx, [v(pose.shoulder.x + ax * 0.35, pose.shoulder.y + ay * 0.35), v(pose.shoulder.x + ax * 0.7, pose.shoulder.y + ay * 0.7)]);
+
+  // gloves
+  ctx.fillStyle = accent.startsWith('#') ? mixHex(accent, '#000000', 0.35) : '#1f242c';
+  ctx.beginPath();
+  ctx.arc(pose.handF.x, pose.handF.y, 2.6, 0, Math.PI * 2);
+  ctx.arc(pose.handB.x, pose.handB.y, 2.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // head
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(pose.head.x, pose.head.y, 8, 0, Math.PI * 2);
+  ctx.fill();
+  drawHeadGear(ctx, pose, look);
+
+  ctx.restore();
+}
+
+function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): void {
+  const { head } = pose;
+  const f = pose.facing;
+  const r = 8;
+  const accent = resolveSkinColor(look.skin.color, pose.time);
+  const hx = head.x;
+  const hy = head.y;
+  const t = pose.time;
+
+  const clipHead = (fn: () => void) => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(hx, hy, r + 0.2, 0, Math.PI * 2);
+    ctx.clip();
+    fn();
+    ctx.restore();
+  };
+
+  // 1. Draw HEADGEAR FIRST so helmets/caps never completely hide the visor
+  switch (look.skin.head) {
+    case 'bandana': {
+      clipHead(() => {
+        ctx.fillStyle = accent;
+        ctx.fillRect(hx - r, hy - 6.8, r * 2, 3.2);
+      });
+      const wave = Math.sin(t * 14) * 1.6;
+      const sx = hx - f * (r - 1);
+      const sy = hy - 5;
+      const trail = -f * Math.min(6, Math.abs(pose.vx) / 60);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(sx - f * 5, sy + wave, sx - f * 9 + trail, sy + 2 + wave);
+      ctx.moveTo(sx, sy + 1);
+      ctx.quadraticCurveTo(sx - f * 4, sy + 4 - wave, sx - f * 8 + trail, sy + 6 - wave);
+      ctx.stroke();
+      break;
+    }
+    case 'cap':
+      clipHead(() => {
+        ctx.fillStyle = accent;
+        ctx.fillRect(hx - r, hy - r, r * 2, r * 0.62);
+      });
+      ctx.strokeStyle = accent.startsWith('#') ? mixHex(accent, '#000000', 0.3) : '#1f242c';
+      ctx.lineWidth = 2.2;
+      line(ctx, [v(hx + f * 2, hy - 3.6), v(hx + f * (r + 5), hy - 3.1)]);
+      break;
+    case 'beanie':
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(hx, hy - 2.6, r + 0.6, Math.PI, Math.PI * 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#1d222a';
+      ctx.fillRect(hx - r - 0.5, hy - 4.4, r * 2 + 1, 2);
+      break;
+    case 'beret':
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.ellipse(hx - f * 1.5, hy - 6.6, r + 1.8, 3.8, -f * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#14171d';
+      ctx.fillRect(hx - r, hy - 5.2, r * 2, 1.8);
+      break;
+    case 'crown':
+      ctx.fillStyle = '#ffd44d';
+      ctx.beginPath();
+      ctx.moveTo(hx - 6.5, hy - 5.5);
+      ctx.lineTo(hx - 7, hy - 12.5);
+      ctx.lineTo(hx - 3, hy - 8.5);
+      ctx.lineTo(hx, hy - 14);
+      ctx.lineTo(hx + 3, hy - 8.5);
+      ctx.lineTo(hx + 7, hy - 12.5);
+      ctx.lineTo(hx + 6.5, hy - 5.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#9b6b08';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      break;
+    case 'helmet':
+    case 'nvg':
+      // Raised rim so the visor slit underneath stays clearly readable
+      ctx.fillStyle = '#2a3038';
+      ctx.beginPath();
+      ctx.arc(hx, hy - 2.2, r + 1.9, Math.PI, Math.PI * 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#171b21';
+      ctx.lineWidth = 1.8;
+      line(ctx, [v(hx - r - 2.2, hy - 2.4), v(hx + r + 2.2, hy - 2.4)]);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy - 2.2, r - 1, Math.PI * 1.15, Math.PI * 1.55);
+      ctx.stroke();
+      if (look.skin.head === 'nvg') {
+        ctx.fillStyle = '#20252c';
+        ctx.fillRect(f > 0 ? hx + 4 : hx - 10, hy - 10.5, 6, 3.6);
+        ctx.fillStyle = accent;
+        ctx.fillRect(f > 0 ? hx + 9 : hx - 10.5, hy - 9.9, 1.5, 2.4);
+      }
+      break;
+    case 'headset':
+      ctx.strokeStyle = '#2a3038';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, r + 1.2, Math.PI * 1.08, Math.PI * 1.92);
+      ctx.stroke();
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(hx - f * 1.5, hy + 0.5, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#2a3038';
+      ctx.lineWidth = 1.2;
+      line(ctx, [v(hx - f * 1.5, hy + 2), v(hx + f * 5, hy + 4.5)]);
+      break;
+  }
+
+  // 2. Draw VISOR / OPTICS ON TOP of headgear front edge so both stay clearly distinguishable
+  const rainbowVisor = look.skin.visor === 'rainbow_visor' ? resolveSkinColor('rainbow', t + 0.2) : accent;
+  switch (look.skin.visor) {
+    case 'visor':
+    case 'rainbow_visor':
+      ctx.fillStyle = '#141820';
+      ctx.fillRect(f > 0 ? hx - 0.5 : hx - r - 0.5, hy - 3.6, r + 1.2, 4.4);
+      ctx.fillStyle = rainbowVisor;
+      ctx.fillRect(f > 0 ? hx + 0.6 : hx - r + 0.1, hy - 2.9, r - 0.3, 3.0);
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.fillRect(f > 0 ? hx + 2.5 : hx - 5.5, hy - 2.6, 3.2, 0.9);
+      break;
+    case 'cyclops':
+      ctx.fillStyle = '#141820';
+      ctx.fillRect(hx - r - 0.4, hy - 3.2, r * 2 + 0.8, 3.4);
+      ctx.fillStyle = accent;
+      ctx.fillRect(hx - r + 0.4, hy - 2.4, r * 2 - 0.8, 1.8);
+      break;
+    case 'mono':
+      ctx.fillStyle = '#1a1f26';
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.4, hy - 1.4, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.4, hy - 1.4, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case 'goggles':
+      ctx.strokeStyle = '#2b3038';
+      ctx.lineWidth = 1.6;
+      ctx.fillStyle = '#2b3038';
+      ctx.fillRect(hx - r, hy - 2.6, r * 2, 2);
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(hx + f * 5, hy - 1.5, 3.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.72)';
+      ctx.fillRect(hx + f * 5 - 1.2, hy - 3.1, 1.2, 1.2);
+      break;
+    case 'shades':
+      ctx.fillStyle = '#050506';
+      ctx.fillRect(f > 0 ? hx - 1 : hx - r, hy - 3.2, r + 1.2, 3.2);
+      ctx.fillStyle = 'rgba(255,255,255,0.58)';
+      ctx.fillRect(f > 0 ? hx + 3 : hx - 6, hy - 2.8, 2.6, 0.9);
+      break;
+    default: {
+      // simple white eye for facing readability (dark outline so it pops on rainbow head too)
+      ctx.fillStyle = '#0b0c0f';
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 4.3, hy - 1.2, 2.2, 2.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f4f4f4';
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 4.3, hy - 1.2, 1.5, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+/** Overhead tag: name, team chevron and a tiny HP bar when hurt. */
+export function drawNameTag(
+  ctx: CanvasRenderingContext2D,
+  s: Stickman,
+  showTeam: boolean,
+  isLocal: boolean,
+  hostile: boolean,
+): void {
+  const h = s.head();
+  const top = h ? h.y - 14 : s.y - 40;
+  const col = showTeam ? TEAM_COLORS[s.team] : isLocal ? '#ffd166' : '#e8eaee';
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = '700 10px Rajdhani, "Arial Narrow", sans-serif';
+  if (!isLocal) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillText(s.name, s.x + 0.8, top - 6.2);
+    ctx.fillStyle = col;
+    ctx.globalAlpha = hostile ? 0.9 : 0.75;
+    ctx.fillText(s.name, s.x, top - 7);
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.moveTo(s.x - 4, top - 3);
+  ctx.lineTo(s.x + 4, top - 3);
+  ctx.lineTo(s.x, top + 1.5);
+  ctx.closePath();
+  ctx.fill();
+  if (s.hp < s.maxHp && !isLocal) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(s.x - 13, top - 22, 26, 3);
+    ctx.fillStyle = s.hp > 50 ? '#4ade80' : s.hp > 25 ? '#ffb020' : '#ff4d4f';
+    ctx.fillRect(s.x - 13, top - 22, 26 * (s.hp / s.maxHp), 3);
+  }
+  ctx.restore();
+}
+
+export function mixHex(a: string, b: string, t: number): string {
+  const pa = parseInt(a.slice(1), 16);
+  const pb = parseInt(b.slice(1), 16);
+  const r = Math.round(((pa >> 16) & 255) * (1 - t) + ((pb >> 16) & 255) * t);
+  const g = Math.round(((pa >> 8) & 255) * (1 - t) + ((pb >> 8) & 255) * t);
+  const bl = Math.round((pa & 255) * (1 - t) + (pb & 255) * t);
+  return `rgb(${r},${g},${bl})`;
+}
