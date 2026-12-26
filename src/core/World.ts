@@ -7,9 +7,8 @@ import type { SkinLoadout } from '../data/skins';
 import type { GameMap } from '../maps/MapBase';
 import type { NetWorldSnapshot } from '../network/NetworkClient';
 import { Match } from './Match';
-import { GRAVITY, moveBody, pointInSolid, raycast, segCircle, segRect, type Body, type Solid } from './Physics';
+import { GRAVITY, pointInSolid, raycast, segCircle, segRect, type Solid } from './Physics';
 import {
-  clamp,
   emptyCommand,
   pick,
   rand,
@@ -20,6 +19,19 @@ import {
   type TeamId,
   type WeaponId,
 } from './types';
+
+interface PredictedInputFrame {
+  seq: number;
+  cmd: PlayerCommand;
+  dt: number;
+  x: number;
+  y: number;
+}
+
+const RECONCILE_DEADZONE_PX = 7;
+const RECONCILE_HARDSNAP_PX = 115;
+const MAX_INPUT_HISTORY = 150;
+const NOOP_EMIT = (_e: GameEvent): void => {};
 
 /** Plain-data snapshot of the authoritative state (for Phase 2 netcode). */
 export interface WorldSnapshot {
@@ -70,8 +82,12 @@ export class World {
   private activeSolids: Solid[] = [];
   private collisionMap: CollisionMap;
   private airdropT = 18;
-  private localCorrX = 0;
-  private localCorrY = 0;
+  private lastAckSeq = new Map<number, number>();
+  private inputHistory: PredictedInputFrame[] = [];
+  private highestAckSeq = 0;
+  /** Purely visual smoothing offset decayed each tick so physics reconciliation never micro-snaps on screen. */
+  localVisualOffX = 0;
+  localVisualOffY = 0;
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
   constructor(map: GameMap, mode: GameMode) {
@@ -176,6 +192,17 @@ export class World {
     this.match.spawnAll(this);
   }
 
+  setLastAckSeq(playerId: number, seq: number): void {
+    if (seq > 0) this.lastAckSeq.set(playerId, seq);
+  }
+
+  resetClientPrediction(): void {
+    this.inputHistory.length = 0;
+    this.highestAckSeq = 0;
+    this.localVisualOffX = 0;
+    this.localVisualOffY = 0;
+  }
+
   step(dt: number, commands: Map<number, PlayerCommand>): void {
     this.time += dt;
     this.tick++;
@@ -183,6 +210,10 @@ export class World {
     const live = this.match.phase === 'live';
     for (const p of this.players) {
       let cmd = commands.get(p.id) ?? emptyCommand();
+      if (cmd.seq && cmd.seq > 0) {
+        const prev = this.lastAckSeq.get(p.id) ?? 0;
+        if (cmd.seq > prev) this.lastAckSeq.set(p.id, cmd.seq);
+      }
       if (!live) {
         const c = emptyCommand();
         c.aimX = cmd.aimX;
@@ -217,19 +248,21 @@ export class World {
     }
 
     const live = this.match.phase === 'live';
-    if (local && local.alive) {
-      // Blend small reconciliation error smoothly before physics step so collisions remain valid
-      if (Math.abs(this.localCorrX) > 0.05 || Math.abs(this.localCorrY) > 0.05) {
-        const k = 1 - Math.exp(-dt * 14);
-        local.x += this.localCorrX * k;
-        local.y += this.localCorrY * k;
-        this.localCorrX *= 1 - k;
-        this.localCorrY *= 1 - k;
-      }
+    // Smoothly decay visual reconciliation offset without disturbing physics coordinates
+    if (Math.abs(this.localVisualOffX) > 0.02 || Math.abs(this.localVisualOffY) > 0.02) {
+      const decay = Math.exp(-dt * 15);
+      this.localVisualOffX *= decay;
+      this.localVisualOffY *= decay;
+    } else {
+      this.localVisualOffX = 0;
+      this.localVisualOffY = 0;
+    }
 
+    if (local && local.alive) {
       let cmd = rawCmd;
       if (!live) {
         const c = emptyCommand();
+        c.seq = rawCmd.seq;
         c.aimX = rawCmd.aimX;
         c.aimY = rawCmd.aimY;
         cmd = c;
@@ -238,6 +271,17 @@ export class World {
       local.update(cmd, dt, this.collisionMap, this.emit);
       local.updateWeapons(dt, this.emit);
       if (live) this.predictLocalCombat(local, cmd);
+
+      if (rawCmd.seq && rawCmd.seq > 0) {
+        if (this.inputHistory.length >= MAX_INPUT_HISTORY) this.inputHistory.shift();
+        this.inputHistory.push({
+          seq: rawCmd.seq,
+          cmd: { ...cmd },
+          dt,
+          x: local.x,
+          y: local.y,
+        });
+      }
     }
 
     this.advanceCosmeticProjectiles(dt);
@@ -983,6 +1027,7 @@ export class World {
       result: this.match.result,
       players: this.players.map((p) => ({
         id: p.id,
+        ackSeq: this.lastAckSeq.get(p.id) ?? 0,
         x: Math.round(p.x * 10) / 10,
         y: Math.round(p.y * 10) / 10,
         vx: Math.round(p.vx),
@@ -1006,6 +1051,14 @@ export class World {
         wallDetachJump: p.wallDetachJump,
         crouching: p.crouching,
         grounded: p.grounded,
+        jumpsUsed: p.jumpsUsed,
+        jumpCut: p.jumpCut,
+        coyote: Math.round(Math.max(0, p.coyote) * 1000) / 1000,
+        wallCoyote: Math.round(Math.max(0, p.wallCoyote) * 1000) / 1000,
+        lastWallDir: p.lastWallDir,
+        wallJumpLock: Math.round(Math.max(0, p.wallJumpLock) * 1000) / 1000,
+        wallJumpLockDir: p.wallJumpLockDir,
+        dropT: Math.round(Math.max(0, p.dropT) * 1000) / 1000,
         hasJetpack: p.hasJetpack,
         jetpacking: p.jetpacking,
         jetpackHeat: Math.round(p.jetpackHeat * 100) / 100,
@@ -1069,8 +1122,8 @@ export class World {
     };
   }
 
-  /** Applies an authoritative host snapshot on a non-host client (prediction reconciliation + remote interpolation). */
-  applyNetSnapshot(snap: NetWorldSnapshot, localId = -1, forceSnap = false, pingMs = 0): void {
+  /** Applies an authoritative host snapshot on a non-host client (seq-matched replay reconciliation + remote interpolation). */
+  applyNetSnapshot(snap: NetWorldSnapshot, localId = -1, forceSnap = false): void {
     this.time = snap.t;
     this.match.phase = snap.phase;
     this.match.countdown = snap.countdown;
@@ -1080,7 +1133,7 @@ export class World {
     this.match.teamScore[2] = snap.teamScore[1];
     this.match.result = snap.result;
 
-    // Sync breakable crates first so activeSolids is up to date for reconciliation
+    // Sync breakable crates first so activeSolids is up to date for replay reconciliation
     let solidsDirty = false;
     for (const cs of snap.crates) {
       let c = this.crates.find((x) => x.id === cs.id);
@@ -1103,7 +1156,7 @@ export class World {
       if (!p) continue;
 
       if (ps.id === localId) {
-        // --- Local predicted non-host player: authoritative stats/inventory + smooth reconciliation
+        // --- Local predicted non-host player: seq-matched history comparison & replay reconciliation
         const wasAlive = p.alive;
         p.hp = ps.hp;
         p.alive = ps.alive;
@@ -1141,34 +1194,14 @@ export class World {
             p.vx = ps.vx;
             p.vy = ps.vy;
           }
-          this.localCorrX = 0;
-          this.localCorrY = 0;
-        } else {
-          // Project host snapshot forward by ~half RTT against active solids so moving players don't rubber-band backward
-          const lead = clamp((pingMs * 0.5) / 1000, 0, 0.09);
-          let expX = ps.x;
-          let expY = ps.y;
-          if (lead > 0.004 && (Math.abs(ps.vx) > 4 || Math.abs(ps.vy) > 4)) {
-            const probe: Body = { x: ps.x, y: ps.y, w: p.w, h: p.h, vx: ps.vx, vy: ps.vy };
-            moveBody(probe, lead, this.activeSolids, false);
-            expX = probe.x;
-            expY = probe.y;
-          }
-          const err = Math.hypot(expX - p.x, expY - p.y);
-          if (err >= 56) {
-            // Large discrepancy (knockback, collision mismatch, teleport): snap cleanly
-            p.x = expX;
-            p.y = expY;
-            p.vx = ps.vx;
-            p.vy = ps.vy;
-            this.localCorrX = 0;
-            this.localCorrY = 0;
-          } else {
-            // Small discrepancy (< 56 px): reconcile smoothly over subsequent frames
-            this.localCorrX = expX - p.x;
-            this.localCorrY = expY - p.y;
-          }
+          this.inputHistory.length = 0;
+          this.highestAckSeq = Math.max(this.highestAckSeq, ps.ackSeq);
+          this.localVisualOffX = 0;
+          this.localVisualOffY = 0;
+          continue;
         }
+
+        this.reconcileLocalPlayer(p, ps);
         continue;
       }
 
@@ -1264,6 +1297,133 @@ export class World {
       team: 0,
       age: 0.2,
     }));
+  }
+
+  /**
+   * Reconciles local predicted player against host state at `ps.ackSeq`:
+   * 1. Drops acknowledged inputs (`seq <= ps.ackSeq`).
+   * 2. Compares host `(ps.x, ps.y)` against historical predicted `(hist.x, hist.y)` at the exact same `seq`.
+   * 3. Ignores tiny quantization diffs within `RECONCILE_DEADZONE_PX` (7 px).
+   * 4. On real desync, replays unacknowledged inputs from `ps` and absorbs the visual delta into `localVisualOffX/Y`
+   *    (hard-snapping only when `>= 115 px`).
+   */
+  private reconcileLocalPlayer(p: Stickman, ps: NetWorldSnapshot['players'][number]): void {
+    if (ps.ackSeq <= 0) return;
+
+    // Locate predicted frame matching `ps.ackSeq` before pruning `seq <= ps.ackSeq`
+    let matched: PredictedInputFrame | undefined;
+    if (ps.ackSeq > this.highestAckSeq) {
+      this.highestAckSeq = ps.ackSeq;
+      for (let i = 0; i < this.inputHistory.length; i++) {
+        if (this.inputHistory[i].seq === ps.ackSeq) {
+          matched = this.inputHistory[i];
+          break;
+        }
+      }
+      while (this.inputHistory.length > 0 && this.inputHistory[0].seq <= ps.ackSeq) {
+        this.inputHistory.shift();
+      }
+    } else if (this.inputHistory.length > 0) {
+      // Duplicate / older ackSeq while unacknowledged inputs are still in flight: skip redundant check
+      return;
+    }
+
+    // Fast path 1: matched exact seq in history and true desync is within deadzone -> touch nothing!
+    if (matched) {
+      const histErr = Math.hypot(ps.x - matched.x, ps.y - matched.y);
+      if (histErr <= RECONCILE_DEADZONE_PX) return;
+    } else if (this.inputHistory.length === 0) {
+      // Fast path 2: completely idle (all inputs acknowledged) and resting position is within deadzone
+      const idleErr = Math.hypot(ps.x - p.x, ps.y - p.y);
+      if (idleErr <= RECONCILE_DEADZONE_PX) return;
+    }
+
+    // True desync detected (e.g. knockback, broken crate collision, packet drop):
+    // preserve visual continuity, restore authoritative movement state at `ps.ackSeq`, and replay unacked frames.
+    const prevVisX = p.x + this.localVisualOffX;
+    const prevVisY = p.y + this.localVisualOffY;
+    const prevPredX = p.x;
+    const prevPredY = p.y;
+
+    // Save purely visual / local-only timers so replay doesn't perturb animations or cursor aim
+    const savedTime = p.time;
+    const savedRunPhase = p.runPhase;
+    const savedClimbPhase = p.climbPhase;
+    const savedRollGhosts = p.rollGhosts.slice();
+    const savedRollRecover = p.rollRecoverT;
+    const savedWallDetachT = p.wallDetachT;
+    const savedWallDetachDir = p.wallDetachDir;
+    const savedWallDetachJump = p.wallDetachJump;
+    const savedAim = p.aim;
+    const savedFacing = p.facing;
+    const savedHp = p.hp;
+    const savedFlash = p.flash;
+
+    // Load authoritative movement state at `ps.ackSeq`
+    p.x = ps.x;
+    p.y = ps.y;
+    p.vx = ps.vx;
+    p.vy = ps.vy;
+    p.grounded = ps.grounded;
+    p.crouching = ps.crouching;
+    p.rolling = ps.rollT > 0;
+    p.rollT = ps.rollT;
+    p.rollDir = ps.rollDir;
+    p.rollCd = ps.rollCd;
+    p.onWall = ps.onWall;
+    p.onLadder = ps.onLadder;
+    p.jumpsUsed = ps.jumpsUsed;
+    p.jumpCut = ps.jumpCut;
+    p.coyote = ps.coyote;
+    p.wallCoyote = ps.wallCoyote;
+    p.lastWallDir = ps.lastWallDir;
+    p.wallJumpLock = ps.wallJumpLock;
+    p.wallJumpLockDir = ps.wallJumpLockDir;
+    p.dropT = ps.dropT;
+    p.jetpacking = ps.jetpacking;
+    p.jetpackHeat = ps.jetpackHeat;
+    p.jetpackOverheated = ps.jetpackOverheated;
+    p.h = ps.crouching || ps.rollT > 0 ? 32 : 60;
+
+    // Replay unacknowledged frames (`seq > ps.ackSeq`) using exact fixed-step physics
+    for (const frame of this.inputHistory) {
+      p.update(frame.cmd, frame.dt, this.collisionMap, NOOP_EMIT);
+      frame.x = p.x;
+      frame.y = p.y;
+    }
+
+    // Restore visual/aim state
+    p.time = savedTime;
+    p.runPhase = savedRunPhase;
+    p.climbPhase = savedClimbPhase;
+    p.rollGhosts = savedRollGhosts;
+    p.rollRecoverT = savedRollRecover;
+    p.wallDetachT = savedWallDetachT;
+    p.wallDetachDir = savedWallDetachDir;
+    p.wallDetachJump = savedWallDetachJump;
+    p.aim = savedAim;
+    p.facing = savedFacing;
+    p.hp = savedHp;
+    p.flash = savedFlash;
+
+    const finalDiff = Math.hypot(p.x - prevPredX, p.y - prevPredY);
+    if (finalDiff <= RECONCILE_DEADZONE_PX) {
+      // Replayed trajectory converged back to predicted position (e.g. against same wall/floor)
+      p.x = prevPredX;
+      p.y = prevPredY;
+      return;
+    }
+
+    const visJump = Math.hypot(prevVisX - p.x, prevVisY - p.y);
+    if (visJump >= RECONCILE_HARDSNAP_PX) {
+      // Huge teleport / major knockback >= 115 px: snap cleanly
+      this.localVisualOffX = 0;
+      this.localVisualOffY = 0;
+    } else {
+      // Absorb delta into visual offset so the character shifts by 0.0 px on this frame and glides smoothly
+      this.localVisualOffX = prevVisX - p.x;
+      this.localVisualOffY = prevVisY - p.y;
+    }
   }
 
   snapshot(): WorldSnapshot {

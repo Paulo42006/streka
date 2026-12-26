@@ -28,6 +28,7 @@ export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher';
  * remote clients all produce these; the World only ever consumes commands.
  */
 export interface PlayerCommand {
+  seq?: number; // monotonically increasing client input sequence number
   moveX: number; // -1..1
   up: boolean; // held (climb / ladder)
   down: boolean; // held (crouch / descend)

@@ -40,6 +40,7 @@ export interface MatchRosterEntry {
 
 export interface NetPlayerSnap {
   id: number;
+  ackSeq: number;
   x: number;
   y: number;
   vx: number;
@@ -63,6 +64,14 @@ export interface NetPlayerSnap {
   wallDetachJump: boolean;
   crouching: boolean;
   grounded: boolean;
+  jumpsUsed: number;
+  jumpCut: boolean;
+  coyote: number;
+  wallCoyote: number;
+  lastWallDir: number;
+  wallJumpLock: number;
+  wallJumpLockDir: number;
+  dropT: number;
   hasJetpack: boolean;
   jetpacking: boolean;
   jetpackHeat: number;

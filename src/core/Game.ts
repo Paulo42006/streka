@@ -42,6 +42,41 @@ const XP_MATCH = 30;
  * Top-level game runner: owns the canvas, fixed-timestep loop, FX/ragdolls,
  * audio, menu, HUD, and bot controllers.
  */
+interface HostRemoteQueue {
+  queue: PlayerCommand[];
+  lastCmd: PlayerCommand;
+  pendingEdges: PlayerCommand;
+  lastProcessedSeq: number;
+  creditTicks: number;
+}
+
+function mergeCommandEdges(dst: PlayerCommand, src: PlayerCommand): void {
+  dst.jump = dst.jump || src.jump;
+  dst.upPressed = dst.upPressed || src.upPressed;
+  dst.roll = dst.roll || src.roll;
+  dst.firePressed = dst.firePressed || src.firePressed;
+  dst.reload = dst.reload || src.reload;
+  dst.throwKnife = dst.throwKnife || src.throwKnife;
+  dst.throwGrenade = dst.throwGrenade || src.throwGrenade;
+  dst.dropWeapon = dst.dropWeapon || src.dropWeapon;
+  if (src.switchSlot >= 0) dst.switchSlot = src.switchSlot;
+}
+
+function stripCommandEdges(c: PlayerCommand): PlayerCommand {
+  return {
+    ...c,
+    jump: false,
+    upPressed: false,
+    roll: false,
+    firePressed: false,
+    reload: false,
+    switchSlot: -1,
+    throwKnife: false,
+    throwGrenade: false,
+    dropWeapon: false,
+  };
+}
+
 export class Game {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -55,10 +90,11 @@ export class Game {
   private netRole: NetRole = 'offline';
   private socketToPlayerId = new Map<string, number>();
   private playerLevels = new Map<number, number>();
-  private remoteCmds = new Map<number, PlayerCommand>();
+  private remoteQueues = new Map<number, HostRemoteQueue>();
   private netSnapTimer = 0;
   private netInputTimer = 0;
   private netIdleTimer = 0;
+  private clientInputSeq = 0;
   private lastSentCmd: PlayerCommand | null = null;
   private clientEdges: PlayerCommand = emptyCommand();
   private clientFirstSnap = true;
@@ -196,20 +232,32 @@ export class Game {
       onRemoteInput: (socketId, cmd) => {
         const pid = this.socketToPlayerId.get(socketId);
         if (pid === undefined) return;
-        // Latch edge-triggered flags so a later 30 Hz packet never overwrites an unconsumed press!
-        const prev = this.remoteCmds.get(pid);
-        if (prev) {
-          cmd.jump = cmd.jump || prev.jump;
-          cmd.upPressed = cmd.upPressed || prev.upPressed;
-          cmd.roll = cmd.roll || prev.roll;
-          cmd.firePressed = cmd.firePressed || prev.firePressed;
-          cmd.reload = cmd.reload || prev.reload;
-          cmd.throwKnife = cmd.throwKnife || prev.throwKnife;
-          cmd.throwGrenade = cmd.throwGrenade || prev.throwGrenade;
-          cmd.dropWeapon = cmd.dropWeapon || prev.dropWeapon;
-          if (cmd.switchSlot < 0 && prev.switchSlot >= 0) cmd.switchSlot = prev.switchSlot;
+        let st = this.remoteQueues.get(pid);
+        if (!st) {
+          st = {
+            queue: [],
+            lastCmd: emptyCommand(),
+            pendingEdges: emptyCommand(),
+            lastProcessedSeq: 0,
+            creditTicks: 0,
+          };
+          this.remoteQueues.set(pid, st);
         }
-        this.remoteCmds.set(pid, cmd);
+        // If host already simulated 1 tick ahead on credit during brief TCP jitter, absorb this packet's tick
+        // while preserving any edge flags onto pendingEdges so zero jumps/rolls/shots are ever dropped!
+        if (st.creditTicks > 0 && st.queue.length === 0) {
+          st.creditTicks--;
+          if (cmd.seq && cmd.seq > st.lastProcessedSeq) st.lastProcessedSeq = cmd.seq;
+          mergeCommandEdges(st.pendingEdges, cmd);
+          st.lastCmd = stripCommandEdges(cmd);
+          return;
+        }
+        st.queue.push(cmd);
+        // Cap queue to prevent lag-spike buffer buildup, merging edges before dropping oldest
+        while (st.queue.length > 5) {
+          const dropped = st.queue.shift()!;
+          mergeCommandEdges(st.queue[0], dropped);
+        }
       },
       onChatMessage: (msg) => this.chat.push(msg),
       onMatchAborted: (reason) => {
@@ -222,7 +270,7 @@ export class Game {
         const pid = this.socketToPlayerId.get(socketId);
         if (pid !== undefined) {
           this.socketToPlayerId.delete(socketId);
-          this.remoteCmds.delete(pid);
+          this.remoteQueues.delete(pid);
           const pl = this.world.get(pid);
           if (pl && pl.alive) this.world.kill(pl, -1, 'lava', false, 0, -1, 100);
         }
@@ -430,7 +478,7 @@ export class Game {
   private startMatch(resetRound: boolean): void {
     this.netRole = 'offline';
     this.socketToPlayerId.clear();
-    this.remoteCmds.clear();
+    this.remoteQueues.clear();
     this.interpTargets.clear();
     this.playerLevels.clear();
     this.audio.unlock();
@@ -466,7 +514,7 @@ export class Game {
     this.hud.reset();
     this.endedHandled = false;
     this.socketToPlayerId.clear();
-    this.remoteCmds.clear();
+    this.remoteQueues.clear();
     this.interpTargets.clear();
     this.playerLevels.clear();
 
@@ -527,6 +575,7 @@ export class Game {
     this.audio.unlock();
     this.netRole = 'client';
     this.clientFirstSnap = true;
+    this.clientInputSeq = 0;
     this.clientEdges = emptyCommand();
     this.lastSentCmd = null;
     this.netInputTimer = 0;
@@ -534,6 +583,7 @@ export class Game {
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
     const world = new World(this.map, room.mode);
+    world.resetClientPrediction();
     this.bots = [];
     this.ragdolls = [];
     this.particles.clear();
@@ -567,7 +617,7 @@ export class Game {
   private applyClientSnapshot(snap: NetWorldSnapshot): void {
     const first = this.clientFirstSnap;
     this.clientFirstSnap = false;
-    this.world.applyNetSnapshot(snap, this.localId, first, this.net.pingMs);
+    this.world.applyNetSnapshot(snap, this.localId, first);
     for (const ps of snap.players) {
       if (ps.id !== this.localId) {
         this.interpTargets.set(ps.id, { x: ps.x, y: ps.y, aim: ps.aim });
@@ -719,23 +769,16 @@ export class Game {
     const local = this.world.get(this.localId);
 
     if (this.netRole === 'client' && this.state === 'playing') {
-      // Non-host online client: run instant client-side prediction + lightweight input send + remote interpolation
+      // Non-host online client: sequence-numbered prediction + 1-to-1 active input stream + remote interpolation
       let cmd = emptyCommand();
       if (local && this.world.match.phase !== 'ended') {
         const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
         cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+        cmd.seq = ++this.clientInputSeq;
 
         // Latch edge-triggered actions until sent over the wire
         const ce = this.clientEdges;
-        ce.jump = ce.jump || cmd.jump;
-        ce.upPressed = ce.upPressed || cmd.upPressed;
-        ce.roll = ce.roll || cmd.roll;
-        ce.firePressed = ce.firePressed || cmd.firePressed;
-        ce.reload = ce.reload || cmd.reload;
-        ce.throwKnife = ce.throwKnife || cmd.throwKnife;
-        ce.throwGrenade = ce.throwGrenade || cmd.throwGrenade;
-        ce.dropWeapon = ce.dropWeapon || cmd.dropWeapon;
-        if (cmd.switchSlot >= 0) ce.switchSlot = cmd.switchSlot;
+        mergeCommandEdges(ce, cmd);
 
         const hasEdge =
           ce.jump ||
@@ -757,15 +800,29 @@ export class Game {
           prev.fire !== cmd.fire ||
           prev.jumpHeld !== cmd.jumpHeld ||
           prev.spaceHeld !== cmd.spaceHeld;
+        const activeBody =
+          cmd.moveX !== 0 ||
+          cmd.up ||
+          cmd.down ||
+          cmd.fire ||
+          cmd.jumpHeld ||
+          cmd.spaceHeld ||
+          !local.grounded ||
+          local.rolling ||
+          Math.abs(local.vx) > 1.5 ||
+          Math.abs(local.vy) > 1.5;
         const aimChanged = !prev || Math.hypot(cmd.aimX - prev.aimX, cmd.aimY - prev.aimY) > 1.5;
 
         this.netInputTimer -= dt;
         this.netIdleTimer -= dt;
-        if (hasEdge || heldChanged || (aimChanged && this.netInputTimer <= 0) || this.netIdleTimer <= 0) {
+        // Stream every 60 Hz tick while actively moving/airborne so host `ackSeq` aligns tick-for-tick;
+        // throttle when completely stationary on the ground.
+        if (hasEdge || heldChanged || activeBody || (aimChanged && this.netInputTimer <= 0) || this.netIdleTimer <= 0) {
           this.netInputTimer = 1 / CLIENT_INPUT_HZ;
-          this.netIdleTimer = 0.2;
+          this.netIdleTimer = 0.16;
           const out: PlayerCommand = {
             ...cmd,
+            seq: cmd.seq,
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
             jump: ce.jump,
@@ -786,7 +843,7 @@ export class Game {
         this.input.clearEdges();
       }
 
-      // Predict local player movement & weapon feedback immediately at 60 FPS (zero perceived lag)
+      // Predict local player movement & weapon feedback immediately at 60 FPS (records `{ seq, cmd, dt, x, y }`)
       this.world.predictLocalClient(local, cmd, dt);
       this.consumeEvents();
 
@@ -821,20 +878,35 @@ export class Game {
         this.input.clearEdges();
       }
 
-      // Remote human players' inputs (when hosting an online room)
+      // Remote human players' inputs (tick-aligned FIFO queue when hosting an online room)
       if (this.netRole === 'host') {
-        for (const [pid, rcmd] of this.remoteCmds) {
-          commands.set(pid, { ...rcmd });
-          // Consume latched one-shot edges after physics consumes them
-          rcmd.jump = false;
-          rcmd.upPressed = false;
-          rcmd.roll = false;
-          rcmd.firePressed = false;
-          rcmd.reload = false;
-          rcmd.switchSlot = -1;
-          rcmd.throwKnife = false;
-          rcmd.throwGrenade = false;
-          rcmd.dropWeapon = false;
+        for (const [pid, st] of this.remoteQueues) {
+          let stepCmd: PlayerCommand;
+          if (st.queue.length > 0) {
+            stepCmd = { ...st.queue.shift()! };
+            mergeCommandEdges(stepCmd, st.pendingEdges);
+            st.pendingEdges = emptyCommand();
+            if (stepCmd.seq && stepCmd.seq > st.lastProcessedSeq) {
+              st.lastProcessedSeq = stepCmd.seq;
+            }
+            st.lastCmd = stripCommandEdges(stepCmd);
+          } else {
+            stepCmd = { ...st.lastCmd };
+            mergeCommandEdges(stepCmd, st.pendingEdges);
+            st.pendingEdges = emptyCommand();
+            const pl = this.world.get(pid);
+            const inMotion =
+              stepCmd.moveX !== 0 ||
+              stepCmd.up ||
+              stepCmd.down ||
+              stepCmd.jumpHeld ||
+              stepCmd.spaceHeld ||
+              (!!pl && pl.alive && (!pl.grounded || pl.rolling || Math.abs(pl.vx) > 1.5 || Math.abs(pl.vy) > 1.5));
+            if (inMotion) st.creditTicks = Math.min(3, st.creditTicks + 1);
+            else st.creditTicks = 0;
+          }
+          this.world.setLastAckSeq(pid, st.lastProcessedSeq);
+          commands.set(pid, stepCmd);
         }
       }
 
@@ -892,9 +964,12 @@ export class Game {
         this.spectateId = -1;
       }
       if (focus) {
+        const isLocalFocus = focus === local;
+        const ox = isLocalFocus && this.netRole === 'client' ? this.world.localVisualOffX : 0;
+        const oy = isLocalFocus && this.netRole === 'client' ? this.world.localVisualOffY : 0;
         const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
-        const lookAhead = focus === local && focus.alive && this.world.match.phase !== 'ended';
-        this.camera.update(dt, focus.x, focus.y - 24, aim.x, aim.y, this.map.width, this.map.height, lookAhead);
+        const lookAhead = isLocalFocus && focus.alive && this.world.match.phase !== 'ended';
+        this.camera.update(dt, focus.x + ox, focus.y + oy - 24, aim.x, aim.y, this.map.width, this.map.height, lookAhead);
       }
     }
 
@@ -1031,14 +1106,6 @@ export class Game {
           this.hud.onLocalDamaged(e.damage);
           this.camera.shake(clamp(e.damage / 110, 0.14, 0.45));
           this.camera.kick(e.dirX, e.dirY, 3);
-          if (this.netRole === 'client') {
-            const victim = this.world.get(this.localId);
-            if (victim && victim.alive && victim.onWall === 0 && !victim.onLadder) {
-              const kb = WEAPONS[e.weaponId].knockback;
-              victim.vx += e.dirX * kb;
-              victim.vy += e.dirY * kb * 0.4;
-            }
-          }
         }
         break;
       }
@@ -1205,112 +1272,128 @@ export class Game {
     const ctx = this.ctx;
     const t = this.world.time;
 
-    // 1. World space (viewport-cropped static map + zero per-frame composite-op switches)
-    this.camera.apply(ctx);
-
-    // Keep the local player's rendered aim & facing locked to the exact camera transform used this frame
-    const localForAim = this.world.get(this.localId);
-    if (localForAim && localForAim.alive && !localForAim.rolling && this.state === 'playing' && this.world.match.phase !== 'ended') {
-      const aimW = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
-      const sh = localForAim.shoulder();
-      localForAim.aim = Math.atan2(aimW.y - sh.y, aimW.x - sh.x);
-      localForAim.facing = aimW.x >= localForAim.x ? 1 : -1;
+    // Apply purely visual reconciliation offset around rendering on non-host client (never mutates physics state)
+    const localRef = this.netRole === 'client' ? this.world.get(this.localId) : undefined;
+    const vox = localRef && localRef.alive ? this.world.localVisualOffX : 0;
+    const voy = localRef && localRef.alive ? this.world.localVisualOffY : 0;
+    if (localRef && (vox !== 0 || voy !== 0)) {
+      localRef.x += vox;
+      localRef.y += voy;
     }
 
-    this.map.renderBackground(ctx, this.camera);
-    this.map.renderGeometry(ctx, t, this.camera);
-    this.particles.renderDecals(ctx);
+    try {
+      // 1. World space (viewport-cropped static map + zero per-frame composite-op switches)
+      this.camera.apply(ctx);
 
-    // Breakable crates & ground/airdrop pickups
-    for (const c of this.world.crates) drawBreakableCrate(ctx, c);
-    for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
-
-    // Ragdolls
-    for (const r of this.ragdolls) r.render(ctx);
-
-    // Sniper aiming lasers
-    this.renderLasers(ctx);
-
-    // Live projectiles, thrown knives & grenades
-    this.renderProjectiles(ctx);
-    for (const g of this.world.grenades) drawGrenade(ctx, g);
-
-    // Stickmen + lightweight dodge-roll afterimage ghosts
-    const local = this.world.get(this.localId);
-    const showTeam = this.world.mode === 'tdm';
-    for (const p of this.world.players) {
-      if (!p.alive) continue;
-      for (const g of p.rollGhosts) {
-        const a = (g.life / g.maxLife) * 0.18;
-        drawStickmanGhost(ctx, g.pose, p.skin.color, a);
+      // Keep the local player's rendered aim & facing locked to the exact camera transform used this frame
+      const localForAim = this.world.get(this.localId);
+      if (localForAim && localForAim.alive && !localForAim.rolling && this.state === 'playing' && this.world.match.phase !== 'ended') {
+        const aimW = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const sh = localForAim.shoulder();
+        localForAim.aim = Math.atan2(aimW.y - sh.y, aimW.x - sh.x);
+        localForAim.facing = aimW.x >= localForAim.x ? 1 : -1;
       }
-      const pose = computePose(p.poseInput());
-      const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
-      drawStickman(ctx, pose, {
-        skin: p.skin,
-        team: p.team,
-        alpha: protectAlpha,
-        flash: p.flash > 0 ? p.flash / 0.12 : 0,
-        hasJetpack: p.hasJetpack,
-        jetpacking: p.jetpacking,
-      });
-      if (this.state !== 'menu') {
-        const isLocal = p.id === this.localId;
-        const hostile = local ? this.world.hostile(local, p) : false;
-        drawNameTag(ctx, p, showTeam, isLocal, hostile);
-        if (isLocal && p.hasJetpack && p.jetpackHeat > 0.02) {
-          const bw = 28;
-          const bx = p.x - bw / 2;
-          const by = p.y - p.h - 24;
-          ctx.fillStyle = 'rgba(0,0,0,0.6)';
-          ctx.fillRect(bx, by, bw, 3);
-          ctx.fillStyle = p.jetpackOverheated ? '#ff4d4f' : p.jetpackHeat > 0.72 ? '#ff9f43' : '#22d3ee';
-          ctx.fillRect(bx, by, bw * p.jetpackHeat, 3);
+
+      this.map.renderBackground(ctx, this.camera);
+      this.map.renderGeometry(ctx, t, this.camera);
+      this.particles.renderDecals(ctx);
+
+      // Breakable crates & ground/airdrop pickups
+      for (const c of this.world.crates) drawBreakableCrate(ctx, c);
+      for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
+
+      // Ragdolls
+      for (const r of this.ragdolls) r.render(ctx);
+
+      // Sniper aiming lasers
+      this.renderLasers(ctx);
+
+      // Live projectiles, thrown knives & grenades
+      this.renderProjectiles(ctx);
+      for (const g of this.world.grenades) drawGrenade(ctx, g);
+
+      // Stickmen + lightweight dodge-roll afterimage ghosts
+      const local = this.world.get(this.localId);
+      const showTeam = this.world.mode === 'tdm';
+      for (const p of this.world.players) {
+        if (!p.alive) continue;
+        for (const g of p.rollGhosts) {
+          const a = (g.life / g.maxLife) * 0.18;
+          drawStickmanGhost(ctx, g.pose, p.skin.color, a);
+        }
+        const pose = computePose(p.poseInput());
+        const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
+        drawStickman(ctx, pose, {
+          skin: p.skin,
+          team: p.team,
+          alpha: protectAlpha,
+          flash: p.flash > 0 ? p.flash / 0.12 : 0,
+          hasJetpack: p.hasJetpack,
+          jetpacking: p.jetpacking,
+        });
+        if (this.state !== 'menu') {
+          const isLocal = p.id === this.localId;
+          const hostile = local ? this.world.hostile(local, p) : false;
+          drawNameTag(ctx, p, showTeam, isLocal, hostile);
+          if (isLocal && p.hasJetpack && p.jetpackHeat > 0.02) {
+            const bw = 28;
+            const bx = p.x - bw / 2;
+            const by = p.y - p.h - 24;
+            ctx.fillStyle = 'rgba(0,0,0,0.6)';
+            ctx.fillRect(bx, by, bw, 3);
+            ctx.fillStyle = p.jetpackOverheated ? '#ff4d4f' : p.jetpackHeat > 0.72 ? '#ff9f43' : '#22d3ee';
+            ctx.fillRect(bx, by, bw * p.jetpackHeat, 3);
+          }
         }
       }
-    }
 
-    // Thrown knives drawn after stickmen so blades stuck in bodies remain clearly visible
-    for (const k of this.world.knives) drawThrownKnife(ctx, k, t);
+      // Thrown knives drawn after stickmen so blades stuck in bodies remain clearly visible
+      for (const k of this.world.knives) drawThrownKnife(ctx, k, t);
 
-    this.particles.render(ctx);
-    this.particles.renderGlow(ctx);
-    this.particles.renderText(ctx);
+      this.particles.render(ctx);
+      this.particles.renderGlow(ctx);
+      this.particles.renderText(ctx);
 
-    // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    if (this.state !== 'menu') {
-      const specTarget = local && !local.alive ? this.world.get(this.spectateId) : undefined;
-      this.hud.render(
-        ctx,
-        this.cssW,
-        this.cssH,
-        this.world,
-        local,
-        this.input.mouseX,
-        this.input.mouseY,
-        this.profile.coins,
-        false,
-        false,
-        specTarget?.alive ? specTarget.name : '',
-        this.netRole === 'offline' ? 0 : this.net.pingMs,
-      );
-      // Draw subtle reload arc directly in canvas only while reloading
-      if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {
-        const w = local.weapon;
-        const r = Math.round(this.hud.reticleState.spread) + 14;
-        ctx.save();
-        ctx.strokeStyle = 'rgba(0,0,0,0.5)';
-        ctx.lineWidth = 3.5;
-        ctx.beginPath();
-        ctx.arc(this.input.mouseX, this.input.mouseY, r, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.strokeStyle = '#f5b942';
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.arc(this.input.mouseX, this.input.mouseY, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
-        ctx.stroke();
-        ctx.restore();
+      // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      if (this.state !== 'menu') {
+        const specTarget = local && !local.alive ? this.world.get(this.spectateId) : undefined;
+        this.hud.render(
+          ctx,
+          this.cssW,
+          this.cssH,
+          this.world,
+          local,
+          this.input.mouseX,
+          this.input.mouseY,
+          this.profile.coins,
+          false,
+          false,
+          specTarget?.alive ? specTarget.name : '',
+          this.netRole === 'offline' ? 0 : this.net.pingMs,
+        );
+        // Draw subtle reload arc directly in canvas only while reloading
+        if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {
+          const w = local.weapon;
+          const r = Math.round(this.hud.reticleState.spread) + 14;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.arc(this.input.mouseX, this.input.mouseY, r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = '#f5b942';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(this.input.mouseX, this.input.mouseY, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    } finally {
+      if (localRef && (vox !== 0 || voy !== 0)) {
+        localRef.x -= vox;
+        localRef.y -= voy;
       }
     }
   }
