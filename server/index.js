@@ -27,6 +27,7 @@ const io = new Server(httpServer, {
     methods: ['GET', 'POST'],
   },
   transports: ['websocket', 'polling'],
+  perMessageDeflate: false,
 });
 
 /**

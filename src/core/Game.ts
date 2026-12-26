@@ -24,6 +24,10 @@ type AppState = 'menu' | 'playing' | 'paused';
 type NetRole = 'offline' | 'host' | 'client';
 
 const FIXED_DT = 1 / 60;
+/** Host snapshot broadcast rate (24 Hz ≈ 41.7 ms) — light on Render relay while keeping interpolation smooth. */
+const HOST_SNAPSHOT_HZ = 24;
+/** Max upstream non-host continuous input send rate when aim/held keys are changing. */
+const CLIENT_INPUT_HZ = 45;
 const COIN_KILL = 22;
 const COIN_HS = 15;
 const COIN_WIN = 85;
@@ -54,6 +58,8 @@ export class Game {
   private remoteCmds = new Map<number, PlayerCommand>();
   private netSnapTimer = 0;
   private netInputTimer = 0;
+  private netIdleTimer = 0;
+  private lastSentCmd: PlayerCommand | null = null;
   private clientEdges: PlayerCommand = emptyCommand();
   private clientFirstSnap = true;
   private interpTargets = new Map<number, { x: number; y: number; aim: number }>();
@@ -164,7 +170,27 @@ export class Game {
       },
       onWorldEvents: (events) => {
         if (this.netRole === 'client' && this.state === 'playing') {
-          for (const e of events) this.handleEvent(e);
+          for (const e of events) {
+            // Skip local shooter's shot & movement events already predicted at 0ms on the non-host client
+            if (e.type === 'shot' && e.shooterId === this.localId) continue;
+            if (
+              (e.type === 'reload' ||
+                e.type === 'dryfire' ||
+                e.type === 'jump' ||
+                e.type === 'wallpush' ||
+                e.type === 'roll' ||
+                e.type === 'rollend' ||
+                e.type === 'land' ||
+                e.type === 'slash' ||
+                e.type === 'knifethrow' ||
+                e.type === 'switch' ||
+                e.type === 'jetpack') &&
+              e.id === this.localId
+            ) {
+              continue;
+            }
+            this.handleEvent(e);
+          }
         }
       },
       onRemoteInput: (socketId, cmd) => {
@@ -502,6 +528,9 @@ export class Game {
     this.netRole = 'client';
     this.clientFirstSnap = true;
     this.clientEdges = emptyCommand();
+    this.lastSentCmd = null;
+    this.netInputTimer = 0;
+    this.netIdleTimer = 0;
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
     const world = new World(this.map, room.mode);
@@ -538,13 +567,16 @@ export class Game {
   private applyClientSnapshot(snap: NetWorldSnapshot): void {
     const first = this.clientFirstSnap;
     this.clientFirstSnap = false;
-    this.world.applyNetSnapshot(snap, this.localId, first);
+    this.world.applyNetSnapshot(snap, this.localId, first, this.net.pingMs);
     for (const ps of snap.players) {
-      this.interpTargets.set(ps.id, { x: ps.x, y: ps.y, aim: ps.aim });
+      if (ps.id !== this.localId) {
+        this.interpTargets.set(ps.id, { x: ps.x, y: ps.y, aim: ps.aim });
+      }
     }
     if (first) {
       const local = this.world.get(this.localId);
       if (local) {
+        local.switchT = 0;
         this.camera.x = local.x;
         this.camera.y = local.y - 60;
       }
@@ -687,19 +719,13 @@ export class Game {
     const local = this.world.get(this.localId);
 
     if (this.netRole === 'client' && this.state === 'playing') {
-      // Non-host online client: latch edges, flush immediately on edge or at 30 Hz, and keep local aim responsive
+      // Non-host online client: run instant client-side prediction + lightweight input send + remote interpolation
+      let cmd = emptyCommand();
       if (local && this.world.match.phase !== 'ended') {
         const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
-        const cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+        cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
 
-        // Immediately update local stickman's aim & facing from shoulder pivot (zero offset / zero lag)
-        if (local.alive && !local.rolling) {
-          const sh = local.shoulder();
-          local.aim = Math.atan2(aim.y - sh.y, aim.x - sh.x);
-          local.facing = aim.x >= local.x ? 1 : -1;
-        }
-
-        // Latch edge-triggered actions until sent
+        // Latch edge-triggered actions until sent over the wire
         const ce = this.clientEdges;
         ce.jump = ce.jump || cmd.jump;
         ce.upPressed = ce.upPressed || cmd.upPressed;
@@ -712,12 +738,36 @@ export class Game {
         if (cmd.switchSlot >= 0) ce.switchSlot = cmd.switchSlot;
 
         const hasEdge =
-          ce.jump || ce.upPressed || ce.roll || ce.firePressed || ce.reload || ce.switchSlot >= 0 || ce.throwKnife || ce.throwGrenade || ce.dropWeapon;
+          ce.jump ||
+          ce.upPressed ||
+          ce.roll ||
+          ce.firePressed ||
+          ce.reload ||
+          ce.switchSlot >= 0 ||
+          ce.throwKnife ||
+          ce.throwGrenade ||
+          ce.dropWeapon;
+
+        const prev = this.lastSentCmd;
+        const heldChanged =
+          !prev ||
+          prev.moveX !== cmd.moveX ||
+          prev.up !== cmd.up ||
+          prev.down !== cmd.down ||
+          prev.fire !== cmd.fire ||
+          prev.jumpHeld !== cmd.jumpHeld ||
+          prev.spaceHeld !== cmd.spaceHeld;
+        const aimChanged = !prev || Math.hypot(cmd.aimX - prev.aimX, cmd.aimY - prev.aimY) > 1.5;
+
         this.netInputTimer -= dt;
-        if (hasEdge || this.netInputTimer <= 0) {
-          this.netInputTimer = 1 / 30;
+        this.netIdleTimer -= dt;
+        if (hasEdge || heldChanged || (aimChanged && this.netInputTimer <= 0) || this.netIdleTimer <= 0) {
+          this.netInputTimer = 1 / CLIENT_INPUT_HZ;
+          this.netIdleTimer = 0.2;
           const out: PlayerCommand = {
             ...cmd,
+            aimX: Math.round(cmd.aimX * 10) / 10,
+            aimY: Math.round(cmd.aimY * 10) / 10,
             jump: ce.jump,
             upPressed: ce.upPressed,
             roll: ce.roll,
@@ -728,6 +778,7 @@ export class Game {
             throwGrenade: ce.throwGrenade,
             dropWeapon: ce.dropWeapon,
           };
+          this.lastSentCmd = out;
           this.clientEdges = emptyCommand();
           this.net.sendInput(out);
         }
@@ -735,9 +786,14 @@ export class Game {
         this.input.clearEdges();
       }
 
-      // Smooth 60 FPS position + shortest-angle aim interpolation toward latest 25 Hz snapshots
-      const k = 1 - Math.exp(-dt * 22);
+      // Predict local player movement & weapon feedback immediately at 60 FPS (zero perceived lag)
+      this.world.predictLocalClient(local, cmd, dt);
+      this.consumeEvents();
+
+      // Smooth 60 FPS position + shortest-angle aim interpolation for remote players
+      const k = 1 - Math.exp(-dt * 20);
       for (const p of this.world.players) {
+        if (p.id === this.localId) continue;
         p.time += dt;
         p.switchT = Math.max(0, p.switchT - dt);
         p.recoil = Math.max(0, p.recoil - dt * 9);
@@ -746,12 +802,10 @@ export class Game {
         if (tgt && p.alive) {
           p.x += (tgt.x - p.x) * k;
           p.y += (tgt.y - p.y) * k;
-          if (p.id !== this.localId) {
-            let da = tgt.aim - p.aim;
-            if (da > Math.PI) da -= Math.PI * 2;
-            if (da < -Math.PI) da += Math.PI * 2;
-            p.aim += da * k;
-          }
+          let da = tgt.aim - p.aim;
+          if (da > Math.PI) da -= Math.PI * 2;
+          if (da < -Math.PI) da += Math.PI * 2;
+          p.aim += da * k;
           if (p.grounded && !p.crouching && !p.rolling) p.runPhase += Math.abs(p.vx) * dt * 0.052;
         }
       }
@@ -795,11 +849,11 @@ export class Game {
       }
       this.consumeEvents();
 
-      // Broadcast authoritative world snapshot at ~25 Hz when hosting
+      // Broadcast authoritative world snapshot at 24 Hz (~41.7 ms) when hosting
       if (this.netRole === 'host') {
         this.netSnapTimer -= dt;
         if (this.netSnapTimer <= 0) {
-          this.netSnapTimer = 1 / 25;
+          this.netSnapTimer = 1 / HOST_SNAPSHOT_HZ;
           this.net.sendWorldState(this.world.serializeNet());
         }
       }
@@ -977,6 +1031,14 @@ export class Game {
           this.hud.onLocalDamaged(e.damage);
           this.camera.shake(clamp(e.damage / 110, 0.14, 0.45));
           this.camera.kick(e.dirX, e.dirY, 3);
+          if (this.netRole === 'client') {
+            const victim = this.world.get(this.localId);
+            if (victim && victim.alive && victim.onWall === 0 && !victim.onLadder) {
+              const kb = WEAPONS[e.weaponId].knockback;
+              victim.vx += e.dirX * kb;
+              victim.vy += e.dirY * kb * 0.4;
+            }
+          }
         }
         break;
       }

@@ -7,8 +7,9 @@ import type { SkinLoadout } from '../data/skins';
 import type { GameMap } from '../maps/MapBase';
 import type { NetWorldSnapshot } from '../network/NetworkClient';
 import { Match } from './Match';
-import { GRAVITY, pointInSolid, raycast, segCircle, segRect, type Solid } from './Physics';
+import { GRAVITY, moveBody, pointInSolid, raycast, segCircle, segRect, type Body, type Solid } from './Physics';
 import {
+  clamp,
   emptyCommand,
   pick,
   rand,
@@ -69,6 +70,8 @@ export class World {
   private activeSolids: Solid[] = [];
   private collisionMap: CollisionMap;
   private airdropT = 18;
+  private localCorrX = 0;
+  private localCorrY = 0;
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
   constructor(map: GameMap, mode: GameMode) {
@@ -198,6 +201,169 @@ export class World {
     }
     this.updateProjectiles(dt);
     this.updateWorldObjects(dt, live);
+  }
+
+  /**
+   * Non-host client-side prediction: immediately runs local movement, smooth
+   * position reconciliation, weapon state timers, and cosmetic firing feedback
+   * without applying any damage/kills client-side (host stays authoritative).
+   */
+  predictLocalClient(local: Stickman | undefined, rawCmd: PlayerCommand, dt: number): void {
+    this.time += dt;
+    if (this.match.phase === 'countdown') {
+      this.match.countdown = Math.max(0, this.match.countdown - dt);
+    } else if (this.match.phase === 'live') {
+      this.match.timeLeft = Math.max(0, this.match.timeLeft - dt);
+    }
+
+    const live = this.match.phase === 'live';
+    if (local && local.alive) {
+      // Blend small reconciliation error smoothly before physics step so collisions remain valid
+      if (Math.abs(this.localCorrX) > 0.05 || Math.abs(this.localCorrY) > 0.05) {
+        const k = 1 - Math.exp(-dt * 14);
+        local.x += this.localCorrX * k;
+        local.y += this.localCorrY * k;
+        this.localCorrX *= 1 - k;
+        this.localCorrY *= 1 - k;
+      }
+
+      let cmd = rawCmd;
+      if (!live) {
+        const c = emptyCommand();
+        c.aimX = rawCmd.aimX;
+        c.aimY = rawCmd.aimY;
+        cmd = c;
+      }
+
+      local.update(cmd, dt, this.collisionMap, this.emit);
+      local.updateWeapons(dt, this.emit);
+      if (live) this.predictLocalCombat(local, cmd);
+    }
+
+    this.advanceCosmeticProjectiles(dt);
+  }
+
+  private predictLocalCombat(p: Stickman, cmd: PlayerCommand): void {
+    if (cmd.switchSlot >= 0) {
+      if (cmd.switchSlot === 0 && !p.hasPrimary) {
+        // Primary dropped
+      } else if (cmd.switchSlot === 2 && !p.hasKnife) {
+        // Knife thrown
+      } else {
+        p.switchTo(cmd.switchSlot, this.emit);
+      }
+    }
+
+    if (cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+      p.hasPrimary = false;
+      p.switchTo(1, this.emit);
+      return;
+    }
+
+    if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
+    if (cmd.firePressed) p.triggerBuf = 0.15;
+
+    if (cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+      p.hasKnife = false;
+      p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+      this.emit({ type: 'knifethrow', id: p.id });
+      return;
+    }
+
+    if (cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+      p.grenades--;
+      this.emit({ type: 'knifethrow', id: p.id });
+      return;
+    }
+
+    if ((cmd.fire || cmd.firePressed) && (p.onWall !== 0 || p.onLadder) && !p.rolling) {
+      if (p.holstered) p.switchT = Math.max(p.switchT, 0.12);
+      p.wallAnchorT = 0.45;
+    }
+    if (!p.canFire()) return;
+
+    const w = p.weapon;
+    if (w.isMelee) {
+      if (!p.hasKnife) {
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        return;
+      }
+      if ((cmd.firePressed || cmd.fire) && w.cooldown <= 0) {
+        w.cooldown = w.def.interval;
+        p.slashT = 0;
+        this.emit({ type: 'slash', id: p.id });
+      }
+      return;
+    }
+    if (w.reloading) return;
+    if (w.ammo <= 0) {
+      if (cmd.firePressed) this.emit({ type: 'dryfire', id: p.id });
+      if (w.startReload()) this.emit({ type: 'reload', id: p.id });
+      return;
+    }
+    const trigger = w.def.auto ? cmd.fire : p.triggerBuf > 0;
+    if (trigger && w.cooldown <= 0) {
+      p.triggerBuf = 0;
+      const d = w.def;
+      w.ammo--;
+      w.cooldown = d.interval;
+      p.spawnProtect = 0;
+      const sh = p.shoulder();
+      const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
+      let spread = d.spread + p.bloom + d.moveSpread * speedN;
+      if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
+      if (p.crouching) spread *= 0.5;
+      for (let i = 0; i < d.pellets; i++) {
+        const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
+        this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
+      }
+      p.bloom = Math.min(d.maxBloom, p.bloom + d.bloom);
+      p.recoil = 1;
+      if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
+      const m = p.muzzle();
+      this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
+      if (w.ammo === 0 && w.startReload()) this.emit({ type: 'reload', id: p.id });
+    }
+  }
+
+  private advanceCosmeticProjectiles(dt: number): void {
+    const solids = this.activeSolids;
+    for (const pr of this.projectiles) {
+      if (!pr.alive) continue;
+      const x0 = pr.x;
+      const y0 = pr.y;
+      const x1 = x0 + pr.vx * dt;
+      const y1 = y0 + pr.vy * dt;
+      if (raycast(solids, x0, y0, x1, y1)) {
+        pr.alive = false;
+        continue;
+      }
+      let hitBody = false;
+      for (const s of this.players) {
+        if (!s.alive || s.id === pr.ownerId) continue;
+        if (this.mode === 'tdm' && s.team === pr.team) continue;
+        const hd = s.head();
+        if (hd && segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r) >= 0) {
+          hitBody = true;
+          break;
+        }
+        if (segRect(x0, y0, x1, y1, s.bodyHit())) {
+          hitBody = true;
+          break;
+        }
+      }
+      if (hitBody) {
+        pr.alive = false;
+        continue;
+      }
+      pr.px = x0;
+      pr.py = y0;
+      pr.x = x1;
+      pr.y = y1;
+      pr.traveled += Math.hypot(x1 - x0, y1 - y0);
+      if (pr.traveled > pr.def.range) pr.alive = false;
+    }
+    this.projectiles = this.projectiles.filter((p) => p.alive);
   }
 
   // ------------------------------------------------------------ combat
@@ -903,8 +1069,8 @@ export class World {
     };
   }
 
-  /** Applies an authoritative host snapshot on a non-host client (position & aim interpolation handled per-frame). */
-  applyNetSnapshot(snap: NetWorldSnapshot, localId = -1, forceSnap = false): void {
+  /** Applies an authoritative host snapshot on a non-host client (prediction reconciliation + remote interpolation). */
+  applyNetSnapshot(snap: NetWorldSnapshot, localId = -1, forceSnap = false, pingMs = 0): void {
     this.time = snap.t;
     this.match.phase = snap.phase;
     this.match.countdown = snap.countdown;
@@ -914,22 +1080,109 @@ export class World {
     this.match.teamScore[2] = snap.teamScore[1];
     this.match.result = snap.result;
 
+    // Sync breakable crates first so activeSolids is up to date for reconciliation
+    let solidsDirty = false;
+    for (const cs of snap.crates) {
+      let c = this.crates.find((x) => x.id === cs.id);
+      if (!c) {
+        const solid: Solid = { x: cs.x, y: cs.y, w: 44, h: 44, kind: 'crate', oneWay: false, climbable: false };
+        c = { id: cs.id, x: cs.x, y: cs.y, w: 44, h: 44, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
+        this.crates.push(c);
+        solidsDirty = true;
+      } else {
+        if (c.alive !== cs.alive) solidsDirty = true;
+        c.hp = cs.hp;
+        c.alive = cs.alive;
+        c.flash = cs.flash;
+      }
+    }
+    if (solidsDirty) this.rebuildSolids();
+
     for (const ps of snap.players) {
       const p = this.get(ps.id);
       if (!p) continue;
-      // Snap immediately on first packet, respawn, or large teleport; otherwise client interpolates smoothly
+
+      if (ps.id === localId) {
+        // --- Local predicted non-host player: authoritative stats/inventory + smooth reconciliation
+        const wasAlive = p.alive;
+        p.hp = ps.hp;
+        p.alive = ps.alive;
+        p.kills = ps.kills;
+        p.deaths = ps.deaths;
+        p.headshots = ps.headshots;
+        p.respawnT = ps.respawnT;
+        p.spawnProtect = ps.spawnProtect;
+        if (ps.flash > p.flash) p.flash = ps.flash;
+
+        p.hasJetpack = ps.hasJetpack;
+        p.hasPrimary = ps.hasPrimary;
+        p.hasKnife = ps.hasKnife;
+        p.grenades = ps.grenades;
+        if (p.weapons[0].def.id !== ps.primaryWeaponId) {
+          p.weapons[0] = new WeaponState(ps.primaryWeaponId);
+          p.slot = ps.slot;
+        }
+        if ((!ps.hasPrimary && p.slot === 0) || (!ps.hasKnife && p.slot === 2)) {
+          p.slot = ps.slot;
+        }
+        p.weapon.reserve = ps.reserve;
+        if (!p.weapon.reloading && (ps.ammo > p.weapon.ammo + 3 || (ps.ammo === p.weapon.def.mag && p.weapon.ammo === 0))) {
+          p.weapon.ammo = ps.ammo;
+        }
+
+        if (forceSnap || !ps.alive || !wasAlive) {
+          if (!wasAlive && ps.alive) {
+            p.spawn(ps.x, ps.y);
+            p.spawnProtect = ps.spawnProtect;
+            p.switchT = 0;
+          } else {
+            p.x = ps.x;
+            p.y = ps.y;
+            p.vx = ps.vx;
+            p.vy = ps.vy;
+          }
+          this.localCorrX = 0;
+          this.localCorrY = 0;
+        } else {
+          // Project host snapshot forward by ~half RTT against active solids so moving players don't rubber-band backward
+          const lead = clamp((pingMs * 0.5) / 1000, 0, 0.09);
+          let expX = ps.x;
+          let expY = ps.y;
+          if (lead > 0.004 && (Math.abs(ps.vx) > 4 || Math.abs(ps.vy) > 4)) {
+            const probe: Body = { x: ps.x, y: ps.y, w: p.w, h: p.h, vx: ps.vx, vy: ps.vy };
+            moveBody(probe, lead, this.activeSolids, false);
+            expX = probe.x;
+            expY = probe.y;
+          }
+          const err = Math.hypot(expX - p.x, expY - p.y);
+          if (err >= 56) {
+            // Large discrepancy (knockback, collision mismatch, teleport): snap cleanly
+            p.x = expX;
+            p.y = expY;
+            p.vx = ps.vx;
+            p.vy = ps.vy;
+            this.localCorrX = 0;
+            this.localCorrY = 0;
+          } else {
+            // Small discrepancy (< 56 px): reconcile smoothly over subsequent frames
+            this.localCorrX = expX - p.x;
+            this.localCorrY = expY - p.y;
+          }
+        }
+        continue;
+      }
+
+      // --- Remote player / bot: snap only on respawn or huge teleport; otherwise interpolate smoothly
+      const wasAlive = p.alive;
       const dist = Math.hypot(ps.x - p.x, ps.y - p.y);
-      if (forceSnap || !p.alive || dist > 220) {
+      if (forceSnap || !ps.alive || !wasAlive || dist > 220) {
         p.x = ps.x;
         p.y = ps.y;
+        p.aim = ps.aim;
       }
       p.vx = ps.vx;
       p.vy = ps.vy;
-      // Keep local client's aim responsive to their own cursor; remote players interpolate aim smoothly
-      if (ps.id !== localId) {
-        if (forceSnap) p.aim = ps.aim;
-        p.facing = ps.facing;
-      }
+      p.facing = ps.facing;
       p.hp = ps.hp;
       p.alive = ps.alive;
       if (p.weapons[0].def.id !== ps.primaryWeaponId) {
@@ -970,31 +1223,17 @@ export class World {
       p.h = ps.crouching || ps.rollT > 0 ? 32 : 60;
     }
 
-    // Sync projectiles
-    this.projectiles = snap.projectiles.map((pr) => {
-      const proj = new Projectile(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
-      proj.vx = pr.vx;
-      proj.vy = pr.vy;
-      return proj;
-    });
-
-    // Sync breakable crates
-    let solidsDirty = false;
-    for (const cs of snap.crates) {
-      let c = this.crates.find((x) => x.id === cs.id);
-      if (!c) {
-        const solid: Solid = { x: cs.x, y: cs.y, w: 44, h: 44, kind: 'crate', oneWay: false, climbable: false };
-        c = { id: cs.id, x: cs.x, y: cs.y, w: 44, h: 44, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
-        this.crates.push(c);
-        solidsDirty = true;
-      } else {
-        if (c.alive !== cs.alive) solidsDirty = true;
-        c.hp = cs.hp;
-        c.alive = cs.alive;
-        c.flash = cs.flash;
-      }
-    }
-    if (solidsDirty) this.rebuildSolids();
+    // Keep local player's predicted cosmetic projectiles flying smoothly; sync remote projectiles from host
+    const localPredicted = localId >= 0 ? this.projectiles.filter((pr) => pr.ownerId === localId && pr.alive) : [];
+    const remoteProjs = snap.projectiles
+      .filter((pr) => pr.o !== localId)
+      .map((pr) => {
+        const proj = new Projectile(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
+        proj.vx = pr.vx;
+        proj.vy = pr.vy;
+        return proj;
+      });
+    this.projectiles = [...localPredicted, ...remoteProjs];
 
     // Sync pickups, knives & grenades
     this.pickups = snap.pickups.map((pk) => ({

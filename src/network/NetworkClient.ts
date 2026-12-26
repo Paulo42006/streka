@@ -157,7 +157,8 @@ export class NetworkClient {
       if (!this.socket) {
         this.socket = io(SERVER_URL, {
           autoConnect: false,
-          transports: ['websocket', 'polling'],
+          transports: ['websocket'],
+          upgrade: false,
           timeout: 6000,
           reconnection: false,
         });
