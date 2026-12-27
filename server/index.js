@@ -117,6 +117,7 @@ function serializeRoom(room) {
     hostId: room.hostId,
     mode: room.mode,
     map: room.map,
+    duration: room.duration || 60,
     fillBots: room.fillBots,
     inMatch: room.inMatch,
     players: room.members.map((m) => ({
@@ -285,12 +286,15 @@ io.on('connection', (socket) => {
       skin: payload?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: true,
     };
+    const rawDur = Number(payload?.duration);
+    const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
     /** @type {Room} */
     const room = {
       code,
       hostId: socket.id,
       mode: String(payload?.mode || 'tdm'),
       map: String(payload?.map || 'industrial'),
+      duration,
       fillBots: payload?.fillBots !== false,
       inMatch: false,
       members: [member],
@@ -365,6 +369,9 @@ io.on('connection', (socket) => {
     if (!room || room.hostId !== socket.id || room.inMatch) return;
     if (payload?.mode) room.mode = String(payload.mode);
     if (payload?.map) room.map = String(payload.map);
+    if (payload?.duration === 60 || payload?.duration === 90 || payload?.duration === 120) {
+      room.duration = payload.duration;
+    }
     if (typeof payload?.fillBots === 'boolean') room.fillBots = payload.fillBots;
     broadcastRoom(room);
   });

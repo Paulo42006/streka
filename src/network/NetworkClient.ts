@@ -6,6 +6,7 @@ import type {
   GrenadeKind,
   KitId,
   MapId,
+  MatchDuration,
   PlayableMapId,
   PlayerCommand,
   TeamId,
@@ -33,6 +34,7 @@ export interface OnlineRoom {
   hostId: string;
   mode: GameMode;
   map: MapId;
+  duration: MatchDuration;
   fillBots: boolean;
   inMatch: boolean;
   players: OnlineMember[];
@@ -94,6 +96,7 @@ export interface NetPlayerSnap {
   smokeGrenades: number;
   killStreak: number;
   hasNuke: boolean;
+  carryingFlag: 0 | 1 | 2;
   primaryWeaponId: WeaponId;
   kills: number;
   deaths: number;
@@ -133,6 +136,7 @@ export interface NetWorldSnapshot {
   grenades: { id: number; kind: GrenadeKind; x: number; y: number; rot: number; fuse: number }[];
   smokes: { id: number; x: number; y: number; r: number; life: number; maxLife: number }[];
   nukeBombs: { id: number; x: number; y: number; rot: number }[];
+  flags: { team: 1 | 2; homeX: number; homeY: number; x: number; y: number; carrierId: number; atBase: boolean; dropT: number }[];
 }
 
 export interface NetworkHandlers {
@@ -358,6 +362,7 @@ export class NetworkClient {
     skin: SkinLoadout;
     mode: GameMode;
     map: MapId;
+    duration: MatchDuration;
     fillBots: boolean;
   }): Promise<OnlineRoom> {
     const s = await this.ensureSocket();
@@ -399,7 +404,7 @@ export class NetworkClient {
     if (this.inRoom) this.socket?.emit('update_member', payload);
   }
 
-  updateRoomSettings(payload: Partial<{ mode: GameMode; map: MapId; fillBots: boolean }>): void {
+  updateRoomSettings(payload: Partial<{ mode: GameMode; map: MapId; duration: MatchDuration; fillBots: boolean }>): void {
     if (this.inRoom && this.isHost) this.socket?.emit('update_room_settings', payload);
   }
 

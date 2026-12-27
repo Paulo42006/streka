@@ -9,11 +9,13 @@ import { WEAPONS } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
   drawBreakableCrate,
+  drawFlagBase,
   drawGrenade,
   drawNukeBomb,
   drawPickup,
   drawSmokeCloud,
   drawThrownKnife,
+  drawWorldFlag,
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
@@ -454,10 +456,18 @@ export class Game {
   }
 
   private createWorld(mode: World['mode'], attract: boolean): World {
-    const targetMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
+    const rawMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
+    const ctfMaps: World['map']['id'][] = ['industrial', 'desert', 'meadow'];
+    const targetMapId =
+      mode === 'ctf' && (rawMapId === 'sandbox' || rawMapId === 'random')
+        ? rawMapId === 'random'
+          ? pick(ctfMaps)
+          : 'industrial'
+        : rawMapId;
     this.map = createMap(targetMapId);
     this.particles = new ParticleSystem(this.map.solids);
-    const world = new World(this.map, mode);
+    const dur = attract ? 60 : (this.profile.data.duration ?? 60);
+    const world = new World(this.map, mode, dur);
     world.match.round = this.round;
     this.bots = [];
     this.ragdolls = [];
@@ -485,16 +495,17 @@ export class Game {
     }
 
     const total = 6;
-    const pTeam: TeamId = mode === 'tdm' ? 1 : 0;
+    const isTeam = mode === 'tdm' || mode === 'ctf';
+    const pTeam: TeamId = isTeam ? 1 : 0;
     const localKit = getKit(this.profile.data.kit);
     const local = world.addPlayer(this.profile.data.name || 'Player_1', pTeam, false, { ...this.profile.data.equipped }, localKit);
     this.localId = local.id;
 
     for (let i = 1; i < total; i++) {
       let team: TeamId = 0;
-      if (mode === 'tdm') team = i < 3 ? 1 : 2;
+      if (isTeam) team = i < 3 ? 1 : 2;
       const skin = randomSkin();
-      if (mode === 'tdm') skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
+      if (isTeam) skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
       const b = world.addPlayer(names[i % names.length], team, true, skin, pick(botKitPool));
       this.bots.push(new BotController(b.id));
     }
@@ -542,10 +553,20 @@ export class Game {
     if (resetRound) this.round = 1;
     else this.round++;
 
-    const resolvedMap = room.map === 'random' ? pick(PLAYABLE_MAPS) : room.map;
+    const ctfMaps: World['map']['id'][] = ['industrial', 'desert', 'meadow'];
+    const resolvedMap =
+      room.mode === 'ctf'
+        ? room.map === 'random'
+          ? pick(ctfMaps)
+          : room.map === 'sandbox'
+            ? 'industrial'
+            : room.map
+        : room.map === 'random'
+          ? pick(PLAYABLE_MAPS)
+          : room.map;
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
-    const world = new World(this.map, room.mode);
+    const world = new World(this.map, room.mode, room.duration ?? 60);
     world.match.round = this.round;
     this.bots = [];
     this.ragdolls = [];
@@ -559,10 +580,11 @@ export class Game {
 
     const roster: MatchRosterEntry[] = [];
     const totalTarget = room.fillBots ? Math.max(6, room.players.length) : room.players.length;
+    const isTeam = room.mode === 'tdm' || room.mode === 'ctf';
 
     // Add human players from the room
     room.players.forEach((m, i) => {
-      const team: TeamId = room.mode === 'tdm' ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
+      const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const p = world.addPlayer(m.name, team, false, { ...m.skin }, getKit(m.kit));
       this.socketToPlayerId.set(m.socketId, p.id);
       this.playerLevels.set(p.id, m.level);
@@ -573,9 +595,9 @@ export class Game {
     // Optional Fill with Bots
     const botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
     for (let i = room.players.length; i < totalTarget; i++) {
-      const team: TeamId = room.mode === 'tdm' ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
+      const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const skin = randomSkin();
-      if (room.mode === 'tdm') skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
+      if (isTeam) skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
       const kit = pick(KITS);
       const bName = botNames[i % botNames.length];
       const b = world.addPlayer(bName, team, true, skin, kit);
@@ -626,7 +648,7 @@ export class Game {
     this.netIdleTimer = 0;
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
-    const world = new World(this.map, room.mode);
+    const world = new World(this.map, room.mode, room.duration ?? 60);
     world.resetClientPrediction();
     this.bots = [];
     this.ragdolls = [];
@@ -1080,7 +1102,8 @@ export class Game {
     const won =
       !!local &&
       !res.draw &&
-      ((res.mode === 'tdm' && res.winnerTeam === local.team) || (res.mode !== 'tdm' && res.winnerId === local.id));
+      (((res.mode === 'tdm' || res.mode === 'ctf') && res.winnerTeam === local.team) ||
+        (res.mode !== 'tdm' && res.mode !== 'ctf' && res.winnerId === local.id));
     const killCoins = kills * COIN_KILL;
     const headshotCoins = headshots * COIN_HS;
     const winBonus = won ? COIN_WIN : 0;
@@ -1390,6 +1413,25 @@ export class Game {
         }
         break;
       }
+      case 'flag': {
+        this.audio.flagEvent(e.action);
+        const flagName = e.team === 1 ? 'RED FLAG' : 'BLUE FLAG';
+        const col = e.team === 1 ? '#ff6b6d' : '#60a5fa';
+        if (e.action === 'capture') {
+          this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} CAPTURED THE ${flagName}! (+1)`, false);
+          this.particles.text(e.x, e.y - 60, 'FLAG CAPTURED! +1', '#ffd166', true);
+          this.camera.shake(0.24);
+        } else if (e.action === 'pickup') {
+          this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} STOLE THE ${flagName}!`, true);
+          this.particles.text(e.x, e.y - 54, `${flagName} TAKEN!`, col, true);
+        } else if (e.action === 'return') {
+          this.hud.announceNuke(`⚑ ${flagName} RETURNED TO BASE`, false);
+          this.particles.text(e.x, e.y - 54, `${flagName} RETURNED`, col, false);
+        } else {
+          this.particles.text(e.x, e.y - 44, `${flagName} DROPPED`, col, false);
+        }
+        break;
+      }
       case 'switch':
       case 'spawn':
         break;
@@ -1427,6 +1469,12 @@ export class Game {
       this.map.renderGeometry(ctx, t, this.camera);
       this.particles.renderDecals(ctx);
 
+      // CTF flag bases & planted/dropped flags
+      for (const fl of this.world.flags) {
+        drawFlagBase(ctx, fl, t);
+        drawWorldFlag(ctx, fl, t);
+      }
+
       // Breakable crates & ground/airdrop pickups
       for (const c of this.world.crates) drawBreakableCrate(ctx, c);
       for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
@@ -1452,7 +1500,7 @@ export class Game {
           this.renderDropThroughCue(ctx, local, t);
         }
       }
-      const showTeam = this.world.mode === 'tdm';
+      const showTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
       for (const p of this.world.players) {
         if (!p.alive) continue;
         for (const g of p.rollGhosts) {
@@ -1468,6 +1516,7 @@ export class Game {
           flash: p.flash > 0 ? p.flash / 0.12 : 0,
           hasJetpack: p.hasJetpack,
           jetpacking: p.jetpacking,
+          carryingFlag: p.carryingFlag,
         });
         if (this.state !== 'menu') {
           const isLocal = p.id === this.localId;

@@ -8,7 +8,8 @@ export interface Vec2 {
 
 /** 0 = no team (FFA), 1 = Red, 2 = Blue */
 export type TeamId = 0 | 1 | 2;
-export type GameMode = 'tdm' | 'ffa' | 'lms';
+export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf';
+export type MatchDuration = 60 | 90 | 120;
 export type MapId = 'industrial' | 'desert' | 'meadow' | 'sandbox' | 'random';
 export type PlayableMapId = Exclude<MapId, 'random'>;
 export type WeaponId =
@@ -21,7 +22,7 @@ export type WeaponId =
   | 'shotgun'
   | 'revolver'
   | 'knife';
-export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher';
+export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher' | 'vanguard' | 'recon' | 'demo';
 export type GrenadeKind = 'frag' | 'smoke';
 
 /**
@@ -126,7 +127,16 @@ export type GameEvent =
   | { type: 'explosion'; x: number; y: number; r: number }
   | { type: 'smokepop'; x: number; y: number; r: number }
   | { type: 'nukeready'; id: number }
-  | { type: 'nukecalled'; callerId: number; callerName: string };
+  | { type: 'nukecalled'; callerId: number; callerName: string }
+  | {
+      type: 'flag';
+      action: 'pickup' | 'capture' | 'drop' | 'return';
+      team: 1 | 2;
+      playerId: number;
+      playerName: string;
+      x: number;
+      y: number;
+    };
 
 export const TEAM_COLORS: Record<TeamId, string> = {
   0: '#e8eaee',
@@ -137,7 +147,8 @@ export const TEAM_COLORS: Record<TeamId, string> = {
 export const TEAM_NAMES: Record<TeamId, string> = { 0: 'FFA', 1: 'RED', 2: 'BLUE' };
 
 export const MODE_INFO: Record<GameMode, { name: string; short: string; desc: string }> = {
-  tdm: { name: 'Team Deathmatch', short: 'TDM', desc: 'Red vs Blue. Most team kills in 60s wins.' },
+  tdm: { name: 'Team Deathmatch', short: 'TDM', desc: 'Red vs Blue. Most team kills wins.' },
+  ctf: { name: 'Capture the Flag', short: 'CTF', desc: 'Steal the enemy flag & return it to base.' },
   ffa: { name: 'Deathmatch', short: 'FFA', desc: 'Free-for-all. Top fragger takes the round.' },
   lms: { name: 'Last Man Standing', short: 'LMS', desc: 'One life. Be the last one breathing.' },
 };

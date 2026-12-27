@@ -31,6 +31,7 @@ abstract class PrebakedMap implements GameMap {
   ladders: Rect[] = [];
   lava: Rect = { x: 0, y: 9999, w: 0, h: 0 };
   spawns: Vec2[] = [];
+  flagBases?: { 1: Vec2; 2: Vec2 };
   breakableSpawns: Vec2[] = [];
   pickupSpawns: PickupSpawn[] = [];
   nodes: NavNode[] = [];
@@ -189,6 +190,7 @@ export class DesertMap extends PrebakedMap {
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 480, kind: 'jetpack' }];
+    this.flagBases = { 1: { x: 155, y: F }, 2: { x: W - 155, y: F } };
 
     // Nav graph
     const g = [this.addNode(100, F), this.addNode(654, F), this.addNode(1200, F), this.addNode(W - 654, F), this.addNode(W - 100, F)];
@@ -528,6 +530,7 @@ export class MeadowMap extends PrebakedMap {
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 490, kind: 'jetpack' }];
+    this.flagBases = { 1: { x: 155, y: F }, 2: { x: W - 155, y: F } };
 
     const g = [this.addNode(100, F), this.addNode(574, F), this.addNode(1200, F), this.addNode(W - 574, F), this.addNode(W - 100, F)];
     const l1 = [this.addNode(140, 810), this.addNode(364, 810), this.addNode(574, 810)];

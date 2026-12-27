@@ -4,6 +4,7 @@ import { WEAPONS, WeaponState } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
   type BreakableCrate,
+  type FlagState,
   type Grenade,
   type NukeBomb,
   type Pickup,
@@ -26,6 +27,7 @@ import {
   type GameMode,
   type GrenadeKind,
   type KillCause,
+  type MatchDuration,
   type PlayerCommand,
   type TeamId,
   type WeaponId,
@@ -86,6 +88,7 @@ export class World {
   grenades: Grenade[] = [];
   smokes: SmokeCloud[] = [];
   nukeBombs: NukeBomb[] = [];
+  flags: FlagState[] = [];
   events: GameEvent[] = [];
   time = 0;
   tick = 0;
@@ -103,10 +106,10 @@ export class World {
   localVisualOffY = 0;
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
-  constructor(map: GameMap, mode: GameMode) {
+  constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 60) {
     this.map = map;
     this.mode = mode;
-    this.match = new Match(mode);
+    this.match = new Match(mode, duration);
     this.collisionMap = { solids: this.activeSolids, ladders: map.ladders };
     this.spawnInitialObjects();
   }
@@ -124,6 +127,17 @@ export class World {
     this.grenades.length = 0;
     this.smokes.length = 0;
     this.nukeBombs.length = 0;
+    this.flags.length = 0;
+    if (this.mode === 'ctf') {
+      const bases = this.map.flagBases ?? {
+        1: { x: 155, y: this.map.spawns[0]?.y ?? 1000 },
+        2: { x: this.map.width - 155, y: this.map.spawns[0]?.y ?? 1000 },
+      };
+      this.flags.push(
+        { team: 1, homeX: bases[1].x, homeY: bases[1].y, x: bases[1].x, y: bases[1].y, carrierId: -1, atBase: true, dropT: 0 },
+        { team: 2, homeX: bases[2].x, homeY: bases[2].y, x: bases[2].x, y: bases[2].y, carrierId: -1, atBase: true, dropT: 0 },
+      );
+    }
     for (const sp of this.map.breakableSpawns) {
       this.spawnCrate(sp.x, sp.y);
     }
@@ -196,7 +210,7 @@ export class World {
 
   hostile(a: Stickman, b: Stickman): boolean {
     if (a === b) return false;
-    return this.mode !== 'tdm' || a.team !== b.team;
+    return (this.mode !== 'tdm' && this.mode !== 'ctf') || a.team !== b.team;
   }
 
   lineOfSight(x0: number, y0: number, x1: number, y1: number): boolean {
@@ -268,6 +282,7 @@ export class World {
     }
     this.updateProjectiles(dt);
     this.updateWorldObjects(dt, live);
+    if (live && this.mode === 'ctf') this.updateFlags(dt);
   }
 
   /**
@@ -451,7 +466,7 @@ export class World {
       let hitBody = false;
       for (const s of this.players) {
         if (!s.alive || s.id === pr.ownerId) continue;
-        if (this.mode === 'tdm' && s.team === pr.team) continue;
+        if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
         const hd = s.head();
         if (hd) {
           const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
@@ -1113,7 +1128,7 @@ export class World {
     }
     for (const s of this.players) {
       if (!s.alive || s.spawnProtect > 0) continue;
-      if (this.mode === 'tdm' && s.id !== g.ownerId && s.team === g.team) continue;
+      if ((this.mode === 'tdm' || this.mode === 'ctf') && s.id !== g.ownerId && s.team === g.team) continue;
       const dx = s.x - g.x;
       const dy = s.y - 28 - g.y;
       const d = Math.hypot(dx, dy);
@@ -1174,7 +1189,7 @@ export class World {
       let head = false;
       for (const s of this.players) {
         if (!s.alive || s.id === pr.ownerId) continue;
-        if (this.mode === 'tdm' && s.team === pr.team) continue;
+        if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
         const hd = s.head();
         if (hd) {
           const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
@@ -1286,6 +1301,11 @@ export class World {
       victim.jetpacking = false;
       this.spawnPickup(victim.x, victim.y - 16, 'jetpack', true, false);
     }
+    if (victim.carryingFlag !== 0) {
+      const fl = this.flags.find((f) => f.carrierId === victim.id);
+      if (fl) this.dropFlag(fl, victim);
+      victim.carryingFlag = 0;
+    }
     const killer = killerId >= 0 ? this.get(killerId) : undefined;
     if (killer && killer !== victim) {
       killer.kills++;
@@ -1300,6 +1320,100 @@ export class World {
     }
     this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
     this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
+  }
+
+  private dropFlag(flag: FlagState, carrier: Stickman): void {
+    flag.carrierId = -1;
+    carrier.carryingFlag = 0;
+    if (this.map.isInLava(carrier.x, carrier.y + 10)) {
+      // Dropped over lava -> return straight to base so it never gets unreachable
+      flag.x = flag.homeX;
+      flag.y = flag.homeY;
+      flag.atBase = true;
+      flag.dropT = 0;
+      this.emit({ type: 'flag', action: 'return', team: flag.team, playerId: -1, playerName: '', x: flag.homeX, y: flag.homeY });
+      return;
+    }
+    const groundHit = raycast(this.activeSolids, carrier.x, carrier.y - 12, carrier.x, carrier.y + 420);
+    flag.x = clamp(carrier.x, 70, this.map.width - 70);
+    flag.y = groundHit ? groundHit.y : carrier.y;
+    flag.atBase = false;
+    flag.dropT = 14;
+    this.emit({ type: 'flag', action: 'drop', team: flag.team, playerId: carrier.id, playerName: carrier.name, x: flag.x, y: flag.y });
+  }
+
+  private updateFlags(dt: number): void {
+    if (this.flags.length < 2) return;
+    for (const flag of this.flags) {
+      if (flag.carrierId >= 0) {
+        const carrier = this.get(flag.carrierId);
+        if (!carrier || !carrier.alive) {
+          flag.carrierId = -1;
+          flag.atBase = false;
+          flag.dropT = 14;
+          continue;
+        }
+        carrier.carryingFlag = flag.team;
+        flag.x = carrier.x;
+        flag.y = carrier.y - 26;
+
+        // Check capture at carrier's own base (own flag must be safely at base)
+        const ownFlag = this.flags.find((f) => f.team === carrier.team);
+        if (ownFlag && ownFlag.atBase && Math.hypot(carrier.x - ownFlag.homeX, carrier.y - ownFlag.homeY) < 48) {
+          this.match.teamScore[carrier.team as 1 | 2]++;
+          carrier.carryingFlag = 0;
+          flag.carrierId = -1;
+          flag.x = flag.homeX;
+          flag.y = flag.homeY;
+          flag.atBase = true;
+          flag.dropT = 0;
+          this.emit({
+            type: 'flag',
+            action: 'capture',
+            team: flag.team,
+            playerId: carrier.id,
+            playerName: carrier.name,
+            x: ownFlag.homeX,
+            y: ownFlag.homeY,
+          });
+        }
+        continue;
+      }
+
+      // Auto-return timer when dropped away from base
+      if (!flag.atBase) {
+        flag.dropT -= dt;
+        if (flag.dropT <= 0 || this.map.isInLava(flag.x, flag.y + 6)) {
+          flag.x = flag.homeX;
+          flag.y = flag.homeY;
+          flag.atBase = true;
+          flag.dropT = 0;
+          this.emit({ type: 'flag', action: 'return', team: flag.team, playerId: -1, playerName: '', x: flag.homeX, y: flag.homeY });
+          continue;
+        }
+      }
+
+      // Check player touch for pickup (enemy) or instant return (friendly dropped flag)
+      for (const p of this.players) {
+        if (!p.alive || p.team === 0) continue;
+        if (Math.hypot(p.x - flag.x, p.y - 20 - (flag.y - 20)) > 40) continue;
+        if (p.team !== flag.team && p.carryingFlag === 0) {
+          flag.carrierId = p.id;
+          flag.atBase = false;
+          flag.dropT = 0;
+          p.carryingFlag = flag.team;
+          this.emit({ type: 'flag', action: 'pickup', team: flag.team, playerId: p.id, playerName: p.name, x: flag.x, y: flag.y });
+          break;
+        } else if (p.team === flag.team && !flag.atBase) {
+          flag.x = flag.homeX;
+          flag.y = flag.homeY;
+          flag.atBase = true;
+          flag.dropT = 0;
+          this.emit({ type: 'flag', action: 'return', team: flag.team, playerId: p.id, playerName: p.name, x: flag.homeX, y: flag.homeY });
+          break;
+        }
+      }
+    }
   }
 
   /** Compact authoritative snapshot broadcast at ~25 Hz in online rooms. */
@@ -1357,6 +1471,7 @@ export class World {
         smokeGrenades: p.smokeGrenades,
         killStreak: p.killStreak,
         hasNuke: p.hasNuke,
+        carryingFlag: p.carryingFlag,
         primaryWeaponId: p.weapons[0].def.id,
         kills: p.kills,
         deaths: p.deaths,
@@ -1427,6 +1542,16 @@ export class World {
           y: Math.round(b.y),
           rot: Math.round(b.rot * 100) / 100,
         })),
+      flags: this.flags.map((f) => ({
+        team: f.team,
+        homeX: f.homeX,
+        homeY: f.homeY,
+        x: Math.round(f.x),
+        y: Math.round(f.y),
+        carrierId: f.carrierId,
+        atBase: f.atBase,
+        dropT: Math.round(f.dropT * 10) / 10,
+      })),
     };
   }
 
@@ -1474,6 +1599,7 @@ export class World {
         p.headshots = ps.headshots;
         p.killStreak = ps.killStreak;
         p.hasNuke = ps.hasNuke;
+        p.carryingFlag = ps.carryingFlag;
         p.respawnT = ps.respawnT;
         p.spawnProtect = ps.spawnProtect;
         if (ps.flash > p.flash) p.flash = ps.flash;
@@ -1565,6 +1691,7 @@ export class World {
       p.smokeGrenades = ps.smokeGrenades;
       p.killStreak = ps.killStreak;
       p.hasNuke = ps.hasNuke;
+      p.carryingFlag = ps.carryingFlag;
       p.kills = ps.kills;
       p.deaths = ps.deaths;
       p.headshots = ps.headshots;
@@ -1627,6 +1754,7 @@ export class World {
       delay: 0,
       isFinal: false,
     }));
+    this.flags = (snap.flags ?? []).map((f) => ({ ...f }));
   }
 
   /**

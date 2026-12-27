@@ -38,6 +38,7 @@ export class IndustrialMap implements GameMap {
   ladders: Rect[] = [];
   lava: Rect = { x: 850, y: 1250, w: 700, h: 50 };
   spawns: Vec2[] = [];
+  flagBases = { 1: { x: 135, y: 1000 }, 2: { x: 2265, y: 1000 } };
   breakableSpawns: Vec2[] = [];
   pickupSpawns: PickupSpawn[] = [];
   nodes: NavNode[] = [];

@@ -120,7 +120,7 @@ export class HUD {
         const lv = p.id === localId ? localLevel : levelMap?.get(p.id) ?? Math.max(1, ((p.id * 3) % 7) + 1);
         const score = p.kills * 100 + p.headshots * 50;
         const dot =
-          world.mode === 'tdm'
+          world.mode === 'tdm' || world.mode === 'ctf'
             ? `<span class="team-dot" style="background:${TEAM_COLORS[p.team]}"></span>`
             : `<span class="team-dot" style="background:${p.skin.color === 'rainbow' ? '#ffd44d' : p.skin.color}"></span>`;
         const status = p.alive ? '<span style="color:#4ade80;font-size:11px;">ALIVE</span>' : '<span style="color:#f87171;font-size:11px;">DEAD</span>';
@@ -389,7 +389,7 @@ export class HUD {
     ctx.fillStyle = secs <= 10 ? '#ff5555' : '#f4f6f8';
     ctx.fillText(timeStr, cx, ty + th / 2 + 1);
 
-    if (world.mode === 'tdm') {
+    if (world.mode === 'tdm' || world.mode === 'ctf') {
       // Red slanted wing
       ctx.fillStyle = 'rgba(210,48,50,0.88)';
       ctx.beginPath();
@@ -428,6 +428,32 @@ export class HUD {
       ctx.textAlign = 'left';
       ctx.fillStyle = TEAM_COLORS[2];
       ctx.fillText(String(m.teamScore[2]), cx + 8, ty + th + 13);
+
+      // CTF Flag Status & Carrier Indicators beneath score
+      if (world.mode === 'ctf' && world.flags.length === 2) {
+        const fy = ty + th + 28;
+        ctx.font = '700 10.5px "Chakra Petch", sans-serif';
+        ctx.textBaseline = 'middle';
+        for (const fl of world.flags) {
+          const isRed = fl.team === 1;
+          const carrier = fl.carrierId >= 0 ? world.get(fl.carrierId) : undefined;
+          const status = carrier
+            ? `TAKEN: ${carrier.name.slice(0, 10)}`
+            : fl.atBase
+              ? 'AT BASE'
+              : `DROPPED ${Math.ceil(fl.dropT)}s`;
+          const label = `${isRed ? 'RED' : 'BLUE'} FLAG • ${status}`;
+          const pw = 148;
+          const px = isRed ? cx - pw - 6 : cx + 6;
+          ctx.fillStyle = 'rgba(10,12,16,0.78)';
+          ctx.fillRect(px, fy, pw, 18);
+          ctx.fillStyle = isRed ? '#ff4d4f' : '#3d8bff';
+          ctx.fillRect(isRed ? px : px + pw - 3, fy, 3, 18);
+          ctx.textAlign = 'center';
+          ctx.fillStyle = carrier ? '#fde68a' : fl.atBase ? '#cbd5e1' : '#fb923c';
+          ctx.fillText(label, px + pw / 2, fy + 9.5);
+        }
+      }
     } else if (world.mode === 'ffa') {
       const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
       const leader = sorted[0];
@@ -902,7 +928,7 @@ export class HUD {
       .map((p) => {
         const kd = (p.kills / Math.max(1, p.deaths)).toFixed(2);
         const dot =
-          world.mode === 'tdm'
+          world.mode === 'tdm' || world.mode === 'ctf'
             ? `<span class="team-dot" style="background:${TEAM_COLORS[p.team]}"></span>`
             : `<span class="team-dot" style="background:${p.skin.color}"></span>`;
         const isMe = p.id === localId;
@@ -918,8 +944,8 @@ export class HUD {
       .join('');
 
     const scoreSub =
-      world.mode === 'tdm'
-        ? `RED ${world.match.teamScore[1]} — ${world.match.teamScore[2]} BLUE`
+      world.mode === 'tdm' || world.mode === 'ctf'
+        ? `RED ${world.match.teamScore[1]} — ${world.match.teamScore[2]} BLUE${world.mode === 'ctf' ? ' • CAPTURE THE FLAG' : ''}`
         : world.mode === 'ffa'
           ? 'FREE-FOR-ALL'
           : 'LAST MAN STANDING';

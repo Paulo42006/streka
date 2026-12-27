@@ -1,4 +1,4 @@
-import { MODE_INFO, type GameMode, type KitId, type MapId } from '../core/types';
+import { MODE_INFO, type GameMode, type KitId, type MapId, type MatchDuration } from '../core/types';
 import {
   buyMarketListing,
   cancelPlayerListing,
@@ -161,29 +161,36 @@ export class Menu {
     const room = this.net.room;
     const isHost = this.net.isHost;
     const mode = room ? room.mode : p.data.mode;
-    const curMap = room ? room.map : p.data.map ?? 'industrial';
+    const curDur: MatchDuration = room ? room.duration : p.data.duration ?? 60;
+    const rawMap = room ? room.map : p.data.map ?? 'industrial';
+    const curMap: MapId = mode === 'ctf' && rawMap === 'sandbox' ? 'industrial' : rawMap;
     const muted = p.data.muted;
     const xpPct = Math.min(100, Math.round((p.xp / Math.max(1, p.xpNeeded)) * 100));
 
-    const modeButtons = (['tdm', 'ffa', 'lms'] as GameMode[])
+    const modeButtons = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
       .map((m) => {
         const info = MODE_INFO[m];
-        return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}">
-          <div class="mode-btn-head" style="font-size:14.5px;">
+        return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}" style="padding:6px 8px;">
+          <div class="mode-btn-head" style="font-size:13px;">
             <span>${info.name}</span>
             <span class="mode-tag">${info.short}</span>
           </div>
-          <div class="mode-desc" style="font-size:11.5px;">${info.desc}</div>
+          <div class="mode-desc" style="font-size:10.5px;">${info.desc}</div>
         </button>`;
       })
       .join('');
 
-    const mapButtons = MAP_LIST.map((m) => {
-      return `<button class="mode-btn ${curMap === m.id ? 'active' : ''}" data-map="${m.id}" style="padding:6px 8px;">
-        <div class="mode-btn-head" style="font-size:12.5px;gap:4px;">
+    const durButtons = ([60, 90, 120] as MatchDuration[])
+      .map((d) => `<button class="dur-btn ${curDur === d ? 'active' : ''}" data-dur="${d}">${d}s</button>`)
+      .join('');
+
+    const visibleMaps = mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
+    const mapButtons = visibleMaps.map((m) => {
+      return `<button class="mode-btn ${curMap === m.id ? 'active' : ''}" data-map="${m.id}" style="padding:5px 7px;">
+        <div class="mode-btn-head" style="font-size:12px;gap:4px;">
           <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.name}</span>
         </div>
-        <span class="mode-tag" style="font-size:9.5px;padding:1px 5px;display:inline-block;margin-top:2px;">${m.tag}</span>
+        <span class="mode-tag" style="font-size:9px;padding:1px 5px;display:inline-block;margin-top:2px;">${m.tag}</span>
       </button>`;
     }).join('');
 
@@ -269,9 +276,11 @@ export class Menu {
 
       <div class="menu-grid">
         <div class="panel">
-          <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : '60s Rounds'}</span></div>
+          <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : `${curDur}s Round`}</span></div>
           <div class="mode-list">${modeButtons}</div>
-          <div class="panel-title" style="margin-top:2px;"><span>Arena Map</span><span>4 Maps</span></div>
+          <div class="panel-title" style="margin-top:1px;"><span>Match Length</span><span>${curDur}s</span></div>
+          <div class="dur-row">${durButtons}</div>
+          <div class="panel-title" style="margin-top:1px;"><span>Arena Map</span><span>${mode === 'ctf' ? '3 CTF Maps' : '4 Maps'}</span></div>
           <div class="map-grid-compact">${mapButtons}</div>
         </div>
 
@@ -358,21 +367,22 @@ export class Menu {
       const owned = p.hasKit(k.id);
       const active = p.data.kit === k.id;
       const canBuy = p.coins >= k.price;
-      const foot = active
-        ? `<span class="badge-equipped">Equipped</span>`
+      const actionBtn = active
+        ? `<button type="button" class="kit-act-btn equipped" disabled>★ EQUIPPED</button>`
         : owned
-          ? `<span class="badge-owned">Unlocked</span>`
-          : `<span class="badge-price ${canBuy ? '' : 'cant'}">${strekasIconSvg(13)}${k.price}</span>`;
+          ? `<button type="button" class="kit-act-btn equip" data-kit-act="${k.id}">EQUIP</button>`
+          : `<button type="button" class="kit-act-btn buy ${canBuy ? '' : 'cant'}" data-kit-act="${k.id}">${strekasIconSvg(12)} BUY ${k.price}</button>`;
       return `<div class="kit-card ${active ? 'active' : ''}" data-kit="${k.id}">
         <div class="kit-card-head">
           <span class="kit-name" style="color:${active ? '#ffd166' : '#eef1f5'}">${k.name}</span>
           <span class="kit-role">${k.role}</span>
         </div>
-        <canvas class="kit-weapon-canvas" data-weapon="${k.primary}" width="220" height="46"></canvas>
+        <canvas class="kit-weapon-canvas" data-weapon="${k.primary}" width="220" height="44"></canvas>
         <div class="kit-desc">${k.desc}</div>
+        ${k.perkTag ? `<div class="kit-perk">${k.perkTag}</div>` : ''}
         <div class="kit-foot">
           <span style="color:#8b94a3;font-size:11px;">+ ${k.secondary.toUpperCase()}</span>
-          ${foot}
+          ${actionBtn}
         </div>
       </div>`;
     }).join('');
@@ -657,8 +667,30 @@ export class Menu {
         if (this.net.inRoom && !this.net.isHost) return;
         const m = el.dataset.mode as GameMode;
         this.profile.data.mode = m;
+        // Skip Open Sandbox cleanly when switching to CTF
+        if (m === 'ctf' && this.profile.data.map === 'sandbox') {
+          this.profile.data.map = 'industrial';
+        }
         this.profile.save();
-        if (this.net.isHost) this.net.updateRoomSettings({ mode: m });
+        if (this.net.isHost) {
+          this.net.updateRoomSettings({
+            mode: m,
+            ...(m === 'ctf' && this.net.room?.map === 'sandbox' ? { map: 'industrial' } : {}),
+          });
+        }
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-dur]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (this.net.inRoom && !this.net.isHost) return;
+        const d = Number(el.dataset.dur) as MatchDuration;
+        if (d !== 60 && d !== 90 && d !== 120) return;
+        this.profile.data.duration = d;
+        this.profile.save();
+        if (this.net.isHost) this.net.updateRoomSettings({ duration: d });
         this.cb.onUiSound();
         this.render();
       });
@@ -686,20 +718,32 @@ export class Menu {
       });
     });
 
+    const handleKitPick = (id: KitId) => {
+      if (this.profile.hasKit(id)) {
+        this.profile.selectKit(id);
+        void flushCloudProfileSync(this.profile);
+        if (this.net.inRoom) this.net.updateMember({ kit: id });
+        this.cb.onUiSound();
+      } else if (this.profile.buyKit(id)) {
+        void flushCloudProfileSync(this.profile);
+        if (this.net.inRoom) this.net.updateMember({ kit: id });
+        this.cb.onCoinSound();
+      } else {
+        this.cb.onUiSound();
+      }
+      this.render();
+    };
+
     r.querySelectorAll<HTMLElement>('[data-kit]').forEach((el) => {
       el.addEventListener('click', () => {
-        const id = el.dataset.kit as (typeof KITS)[number]['id'];
-        if (this.profile.hasKit(id)) {
-          this.profile.selectKit(id);
-          if (this.net.inRoom) this.net.updateMember({ kit: id });
-          this.cb.onUiSound();
-        } else if (this.profile.buyKit(id)) {
-          if (this.net.inRoom) this.net.updateMember({ kit: id });
-          this.cb.onCoinSound();
-        } else {
-          this.cb.onUiSound();
-        }
-        this.render();
+        handleKitPick(el.dataset.kit as KitId);
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-kit-act]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        handleKitPick(el.dataset.kitAct as KitId);
       });
     });
 
@@ -845,13 +889,18 @@ export class Menu {
       this.roomMsg = 'Connecting to server...';
       this.render();
       try {
+        const mapChoice =
+          this.profile.data.mode === 'ctf' && this.profile.data.map === 'sandbox'
+            ? 'industrial'
+            : (this.profile.data.map ?? 'industrial');
         const room = await this.net.createRoom({
           name: this.profile.data.name || 'Player_1',
           level: this.profile.level,
           kit: this.profile.data.kit,
           skin: { ...this.profile.data.equipped },
           mode: this.profile.data.mode,
-          map: this.profile.data.map ?? 'industrial',
+          map: mapChoice,
+          duration: this.profile.data.duration ?? 60,
           fillBots: true,
         });
         this.roomCodeInput = room.code;

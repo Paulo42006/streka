@@ -158,8 +158,11 @@ export class BotController {
     // 3. Weapon management (secondary swap under pressure, melee, reload)
     this.manageWeapons(bot, visible ? target : null, dist, cmd);
 
-    // 4. Movement & Navigation
-    if (this.state === 'cover' && this.coverSpot && target) {
+    // 4. Movement & Navigation (CTF bots prioritize flag objectives while fighting along the way)
+    const ctfGoal = world.mode === 'ctf' ? this.pickCtfObjective(world, bot) : null;
+    if (ctfGoal && (bot.carryingFlag !== 0 || !visible || dist > 380)) {
+      this.navigateTo(bot, map, ctfGoal.x, ctfGoal.y, dt, cmd);
+    } else if (this.state === 'cover' && this.coverSpot && target) {
       this.moveCover(bot, map, this.coverSpot, target, dt, cmd);
     } else if (this.state === 'engage' && target) {
       this.moveEngage(bot, map, target, dist, dt, cmd);
@@ -285,14 +288,48 @@ export class BotController {
     }
   }
 
+  private pickCtfObjective(world: World, bot: Stickman): Vec2 | null {
+    if (world.flags.length < 2 || bot.team === 0) return null;
+    const ownFlag = world.flags.find((f) => f.team === bot.team);
+    const enemyFlag = world.flags.find((f) => f.team !== bot.team);
+    if (!ownFlag || !enemyFlag) return null;
+
+    // 1. Carrying enemy flag -> sprint home to score!
+    if (bot.carryingFlag !== 0) {
+      return { x: ownFlag.homeX, y: ownFlag.homeY };
+    }
+    // 2. Own flag dropped away from base -> rush to return it
+    if (!ownFlag.atBase && ownFlag.carrierId < 0) {
+      return { x: ownFlag.x, y: ownFlag.y };
+    }
+    // 3. Own flag stolen by enemy -> chase & eliminate the carrier
+    if (ownFlag.carrierId >= 0) {
+      const carrier = world.get(ownFlag.carrierId);
+      if (carrier && carrier.alive) {
+        return { x: carrier.x, y: carrier.y };
+      }
+    }
+    // 4. Teammate carrying enemy flag -> escort them back to base
+    if (enemyFlag.carrierId >= 0) {
+      const mate = world.get(enemyFlag.carrierId);
+      if (mate && mate.alive && mate.id !== bot.id) {
+        return { x: mate.x + (bot.id % 2 === 0 ? 75 : -75), y: mate.y };
+      }
+    }
+    // 5. Default -> push to enemy flag to steal it!
+    return { x: enemyFlag.x, y: enemyFlag.y };
+  }
+
   // ============================================================ combat move
   private preferredRange(bot: Stickman): [number, number] {
     switch (bot.kit.id) {
       case 'sniper':
         return [480, 920];
       case 'breacher':
+      case 'demo':
         return [90, 260];
       case 'flanker':
+      case 'recon':
         return [160, 380];
       default:
         return [240, 520];

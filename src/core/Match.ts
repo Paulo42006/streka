@@ -1,6 +1,6 @@
 import type { GameMap } from '../maps/MapBase';
 import type { Stickman } from '../entities/Stickman';
-import { TEAM_NAMES, rand, type GameMode, type TeamId, type Vec2 } from './types';
+import { TEAM_NAMES, rand, type GameMode, type MatchDuration, type TeamId, type Vec2 } from './types';
 import type { World } from './World';
 
 export type MatchPhase = 'countdown' | 'live' | 'ended';
@@ -8,28 +8,35 @@ export type MatchPhase = 'countdown' | 'live' | 'ended';
 export interface MatchResult {
   mode: GameMode;
   draw: boolean;
-  winnerTeam: TeamId; // tdm only
+  winnerTeam: TeamId; // tdm / ctf
   winnerId: number; // ffa / lms (-1 if none)
   title: string;
   mvpId: number;
 }
 
-export const ROUND_TIME = 60;
+export const ROUND_TIME: MatchDuration = 60;
 const RESPAWN_TIME = 2.2;
 
 /** Round rules: timer, scoring, respawns, smart spawns, win conditions. */
 export class Match {
   mode: GameMode;
+  duration: MatchDuration;
   phase: MatchPhase = 'countdown';
   countdown = 2.5;
-  timeLeft = ROUND_TIME;
+  timeLeft: number;
   teamScore: Record<1 | 2, number> = { 1: 0, 2: 0 };
   result: MatchResult | null = null;
   endT = 0;
   round = 1;
 
-  constructor(mode: GameMode) {
+  constructor(mode: GameMode, duration: MatchDuration = ROUND_TIME) {
     this.mode = mode;
+    this.duration = duration;
+    this.timeLeft = duration;
+  }
+
+  get isTeamMode(): boolean {
+    return this.mode === 'tdm' || this.mode === 'ctf';
   }
 
   update(world: World, dt: number): void {
@@ -69,6 +76,7 @@ export class Match {
 
   onKill(killer: Stickman | undefined, victim: Stickman): void {
     victim.respawnT = RESPAWN_TIME;
+    // In CTF, only flag captures increment teamScore; in TDM, kills score
     if (this.mode === 'tdm' && killer && killer.team !== victim.team && killer.team !== 0) {
       this.teamScore[killer.team as 1 | 2]++;
     }
@@ -80,7 +88,7 @@ export class Match {
     const order = (pts: Vec2[]) => pts.map((p, i) => ({ p, i })).sort(() => Math.random() - 0.5);
     for (const pl of world.players) {
       let candidates = order(map.spawns);
-      if (this.mode === 'tdm') {
+      if (this.isTeamMode) {
         const side = candidates.filter(({ p }) => (pl.team === 1 ? p.x < map.width / 2 - 100 : p.x > map.width / 2 + 100));
         if (side.length) candidates = [...side, ...candidates];
       }
@@ -112,9 +120,9 @@ export class Match {
         if (h && d < 1400 && world.lineOfSight(h.x, h.y, s.x, s.y - 40)) seen = true;
       }
       let score = minD - (seen ? 800 : 0) - (crowded ? 450 : 0) - (tooClose ? 320 : 0) + rand(0, 120);
-      if (this.mode === 'tdm') {
+      if (this.isTeamMode) {
         const own = who.team === 1 ? s.x < map.width / 2 : s.x > map.width / 2;
-        if (own) score += 280;
+        if (own) score += 320;
       }
       if (score > bestScore) {
         bestScore = score;
@@ -131,17 +139,31 @@ export class Match {
     const byPerf = [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
     const mvp = byPerf[0];
     let res: MatchResult;
-    if (this.mode === 'tdm') {
+    if (this.isTeamMode) {
       const r = this.teamScore[1];
       const b = this.teamScore[2];
       const draw = r === b;
       const winnerTeam: TeamId = draw ? 0 : r > b ? 1 : 2;
-      res = { mode: this.mode, draw, winnerTeam, winnerId: -1, title: draw ? 'DRAW' : `${TEAM_NAMES[winnerTeam]} TEAM WINS`, mvpId: mvp?.id ?? -1 };
+      res = {
+        mode: this.mode,
+        draw,
+        winnerTeam,
+        winnerId: -1,
+        title: draw ? 'DRAW' : `${TEAM_NAMES[winnerTeam]} TEAM WINS`,
+        mvpId: mvp?.id ?? -1,
+      };
     } else if (this.mode === 'ffa') {
       const top = byPerf[0];
       const second = byPerf[1];
       const draw = !!second && top.kills === second.kills && top.deaths === second.deaths;
-      res = { mode: this.mode, draw, winnerTeam: 0, winnerId: draw ? -1 : top.id, title: draw ? 'DRAW' : `${top.name.toUpperCase()} WINS`, mvpId: mvp?.id ?? -1 };
+      res = {
+        mode: this.mode,
+        draw,
+        winnerTeam: 0,
+        winnerId: draw ? -1 : top.id,
+        title: draw ? 'DRAW' : `${top.name.toUpperCase()} WINS`,
+        mvpId: mvp?.id ?? -1,
+      };
     } else {
       const alive = players.filter((p) => p.alive).sort((a, b) => b.kills - a.kills || b.hp - a.hp);
       const w = alive[0];

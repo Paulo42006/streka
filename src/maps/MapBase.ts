@@ -82,6 +82,7 @@ export interface GameMap {
   ladders: Rect[];
   lava: Rect;
   spawns: Vec2[];
+  flagBases?: { 1: Vec2; 2: Vec2 };
   breakableSpawns: Vec2[];
   pickupSpawns: PickupSpawn[];
   nodes: NavNode[];

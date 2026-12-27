@@ -272,4 +272,21 @@ export class AudioSys {
     this.tone(d, 880, 460, 0.42, 0.3, 'sawtooth', 0.43);
     this.tone(d, 460, 920, 0.42, 0.34, 'sawtooth', 0.86);
   }
+
+  flagEvent(action: 'pickup' | 'capture' | 'drop' | 'return'): void {
+    const d = this.out(0.34, 0);
+    if (!d) return;
+    if (action === 'capture') {
+      this.tone(d, 523, 523, 0.09, 0.32, 'triangle', 0);
+      this.tone(d, 659, 659, 0.09, 0.32, 'triangle', 0.08);
+      this.tone(d, 784, 784, 0.12, 0.34, 'triangle', 0.16);
+      this.tone(d, 1046, 1046, 0.24, 0.36, 'triangle', 0.25);
+    } else if (action === 'pickup') {
+      this.tone(d, 660, 880, 0.12, 0.3, 'triangle', 0);
+    } else if (action === 'return') {
+      this.tone(d, 784, 988, 0.14, 0.28, 'sine', 0);
+    } else {
+      this.tone(d, 420, 260, 0.14, 0.28, 'triangle', 0);
+    }
+  }
 }

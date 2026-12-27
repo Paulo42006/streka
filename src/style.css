@@ -2173,3 +2173,94 @@ body,
     border-color: #ff4d4f;
   }
 }
+
+/* ==================== MATCH DURATION SELECTOR & KIT EQUIP BUTTONS ==================== */
+.dur-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.dur-btn {
+  padding: 5px 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.dur-btn:hover {
+  border-color: rgba(245, 185, 66, 0.45);
+  color: var(--text);
+}
+
+.dur-btn.active {
+  border-color: var(--gold);
+  background: rgba(245, 185, 66, 0.16);
+  color: var(--gold);
+}
+
+.kit-perk {
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--cyan);
+}
+
+.kit-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 0.12s, border-color 0.12s, transform 0.08s;
+}
+
+.kit-act-btn.equip {
+  background: rgba(74, 222, 128, 0.14);
+  border-color: rgba(74, 222, 128, 0.5);
+  color: #4ade80;
+}
+
+.kit-act-btn.equip:hover {
+  background: rgba(74, 222, 128, 0.24);
+  transform: translateY(-1px);
+}
+
+.kit-act-btn.equipped {
+  background: rgba(245, 185, 66, 0.18);
+  border-color: var(--gold);
+  color: var(--gold);
+  cursor: default;
+}
+
+.kit-act-btn.buy {
+  background: rgba(245, 185, 66, 0.16);
+  border-color: rgba(245, 185, 66, 0.55);
+  color: var(--gold);
+}
+
+.kit-act-btn.buy:hover {
+  background: rgba(245, 185, 66, 0.28);
+  transform: translateY(-1px);
+}
+
+.kit-act-btn.buy.cant {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--muted);
+  opacity: 0.72;
+}

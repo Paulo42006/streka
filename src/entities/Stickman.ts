@@ -22,6 +22,7 @@ import {
 import type { KitDef } from '../data/kits';
 import { isFullFaceMask, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
 import { WEAPONS, WeaponState, drawWeapon } from './Weapon';
+import { drawCarriedFlag } from './WorldObjects';
 
 export const STAND_H = 60;
 export const CROUCH_H = 32;
@@ -119,6 +120,7 @@ export class Stickman implements Body {
   smokeGrenades = 1;
   killStreak = 0;
   hasNuke = false;
+  carryingFlag: 0 | 1 | 2 = 0;
 
   facing = 1;
   aim = 0;
@@ -168,7 +170,10 @@ export class Stickman implements Body {
   }
 
   get moveSpeedMult(): number {
-    return this.isHoldingGrenade ? 1.08 : this.weapon.def.moveMult;
+    const base = this.isHoldingGrenade ? 1.08 : this.weapon.def.moveMult;
+    const kitBonus = this.kit.speedBonus ?? 1;
+    const flagPenalty = this.carryingFlag !== 0 ? 0.9 : 1;
+    return base * kitBonus * flagPenalty;
   }
 
   spawn(x: number, y: number): void {
@@ -178,7 +183,7 @@ export class Stickman implements Body {
     this.vy = 0;
     this.alive = true;
     this.hp = this.maxHp;
-    this.shield = 0;
+    this.shield = this.kit.startShield ?? 0;
     this.spawnProtect = 1.5;
     this.h = STAND_H;
     this.crouching = false;
@@ -202,9 +207,10 @@ export class Stickman implements Body {
     this.jetpackOverheated = false;
     this.hasPrimary = true;
     this.hasKnife = true;
-    this.grenades = 1;
-    this.smokeGrenades = 1;
+    this.grenades = this.kit.startFrags ?? 1;
+    this.smokeGrenades = this.kit.startSmokes ?? 1;
     this.killStreak = 0;
+    this.carryingFlag = 0;
     this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
   }
 
@@ -461,7 +467,8 @@ export class Stickman implements Body {
           this.h = STAND_H;
         }
 
-        const speed = (this.crouching ? CROUCH_SPEED : RUN_SPEED) * this.moveSpeedMult;
+        const crouchMult = this.kit.crouchSpeedBonus ?? 1;
+        const speed = (this.crouching ? CROUCH_SPEED * crouchMult : RUN_SPEED) * this.moveSpeedMult;
         // Briefly dampen air-control BACK toward the kicked wall so the wall-jump arc clears cleanly
         const pushingBackToWall = this.wallJumpLock > 0 && moveDir === this.wallJumpLockDir;
         const target = pushingBackToWall ? this.vx : cmd.moveX * speed;
@@ -583,7 +590,8 @@ export class Stickman implements Body {
     if (this.isHoldingGrenade) return;
     const w = this.weapon;
     if (w.reloading) {
-      w.reloadT -= dt;
+      const reloadRate = 1 / (this.kit.reloadMult ?? 1);
+      w.reloadT -= dt * reloadRate;
       if (w.reloadT <= 0) {
         w.finishReload();
         emit({ type: 'reload', id: this.id });
@@ -1136,6 +1144,7 @@ export interface Look {
   charred?: number;
   hasJetpack?: boolean;
   jetpacking?: boolean;
+  carryingFlag?: 0 | 1 | 2;
 }
 
 const BODY = '#0b0c0f';
@@ -1170,6 +1179,11 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   // torso
   ctx.lineWidth = 6.4;
   line(ctx, [pose.hip, pose.neck]);
+
+  // CTF carried flag mounted on the carrier stickman's back
+  if (look.carryingFlag) {
+    drawCarriedFlag(ctx, pose.neck, pose.hip, pose.facing, look.carryingFlag, pose.vx, pose.time);
+  }
 
   // tactical jetpack silhouette on back when equipped
   if (look.hasJetpack) {

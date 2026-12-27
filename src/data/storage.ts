@@ -1,4 +1,4 @@
-import type { GameMode, KitId, MapId } from '../core/types';
+import type { GameMode, KitId, MapId, MatchDuration } from '../core/types';
 import { KITS } from './kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadout } from './skins';
 
@@ -50,6 +50,7 @@ export interface SaveData {
   kit: KitId;
   mode: GameMode;
   map: MapId;
+  duration: MatchDuration;
   muted: boolean;
   marketListings: MarketListing[];
   playerListings: MarketListing[];
@@ -62,7 +63,7 @@ export function xpForLevel(level: number): number {
 }
 
 export function defaultKitUsage(): Record<KitId, number> {
-  return { assault: 0, flanker: 0, sniper: 0, breacher: 0 };
+  return { assault: 0, flanker: 0, sniper: 0, breacher: 0, vanguard: 0, recon: 0, demo: 0 };
 }
 
 export function computeFavoriteKit(usage: Partial<Record<KitId, number>>, fallback: KitId = 'assault'): KitId {
@@ -95,6 +96,7 @@ export function createGuestSaveData(): SaveData {
     kit: 'assault',
     mode: 'tdm',
     map: 'industrial',
+    duration: 60,
     muted: false,
     marketListings: [],
     playerListings: [],
@@ -170,6 +172,7 @@ export class Profile {
       if (!Array.isArray(merged.playerListings)) merged.playerListings = [];
       if (!Array.isArray(merged.marketHistory)) merged.marketHistory = [];
       if (!merged.unlockedKits.includes(merged.kit)) merged.kit = 'assault';
+      if (merged.duration !== 60 && merged.duration !== 90 && merged.duration !== 120) merged.duration = 60;
       return merged;
     } catch {
       return d;
@@ -205,6 +208,7 @@ export class Profile {
     const muted = this.data.muted;
     const mode = this.data.mode;
     const map = this.data.map;
+    const duration = this.data.duration;
     const d = defaults();
 
     this.isGuest = false;
@@ -239,6 +243,7 @@ export class Profile {
       kit: validKit,
       mode,
       map,
+      duration,
       muted,
       unlockedKits,
       unlockedSkins,

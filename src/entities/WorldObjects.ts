@@ -1,5 +1,5 @@
 import type { Solid } from '../core/Physics';
-import type { GrenadeKind, TeamId, WeaponId } from '../core/types';
+import type { GrenadeKind, TeamId, Vec2, WeaponId } from '../core/types';
 import { drawWeaponIcon } from './Weapon';
 
 export type PickupKind = 'jetpack' | 'medkit' | 'ammo' | 'grenade' | 'rare_weapon' | 'shield';
@@ -92,6 +92,17 @@ export interface NukeBomb {
   callerId: number;
   delay: number;
   isFinal: boolean;
+}
+
+export interface FlagState {
+  team: 1 | 2;
+  homeX: number;
+  homeY: number;
+  x: number;
+  y: number;
+  carrierId: number; // -1 when at base or dropped
+  atBase: boolean;
+  dropT: number; // countdown seconds until auto-return when dropped
 }
 
 // =============================================================== rendering
@@ -454,5 +465,149 @@ export function drawNukeBomb(ctx: CanvasRenderingContext2D, b: NukeBomb): void {
   ctx.fillStyle = '#f5b942';
   ctx.fillRect(4, -5, 4.5, 10);
 
+  ctx.restore();
+}
+
+/** Glowing CTF team base pad & vertical beacon (zero shadowBlur/per-frame gradients). */
+export function drawFlagBase(ctx: CanvasRenderingContext2D, flag: FlagState, time: number): void {
+  const col = flag.team === 1 ? '#ff4d4f' : '#3d8bff';
+  const soft = flag.team === 1 ? 'rgba(255,77,79,0.16)' : 'rgba(61,139,255,0.16)';
+  const pulse = 0.72 + 0.28 * Math.sin(time * 4.2 + flag.team);
+  const bx = flag.homeX;
+  const by = flag.homeY;
+
+  ctx.save();
+  // Soft vertical team beacon
+  ctx.globalAlpha = flag.atBase ? 0.85 * pulse : 0.42 * pulse;
+  ctx.fillStyle = soft;
+  ctx.fillRect(bx - 22, by - 72, 44, 72);
+  ctx.fillRect(bx - 12, by - 96, 24, 96);
+
+  // Base steel pad
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#181c24';
+  ctx.fillRect(bx - 26, by - 5, 52, 5);
+  ctx.fillStyle = col;
+  ctx.fillRect(bx - 22, by - 3, 44, 2.5);
+
+  // Base label
+  ctx.font = '700 9.5px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle = col;
+  ctx.fillText(flag.team === 1 ? 'RED BASE' : 'BLUE BASE', bx, by - 74);
+  ctx.restore();
+}
+
+/** Waving CTF flag in the world (either planted at base or dropped on the ground). */
+export function drawWorldFlag(ctx: CanvasRenderingContext2D, flag: FlagState, time: number): void {
+  if (flag.carrierId >= 0) return;
+  const col = flag.team === 1 ? '#ff4d4f' : '#3d8bff';
+  const hi = flag.team === 1 ? '#ff8587' : '#7ab8ff';
+  const x = flag.x;
+  const y = flag.y;
+  const wave1 = Math.sin(time * 8 + flag.team) * 3.2;
+  const wave2 = Math.cos(time * 9.5 + flag.team) * 4.4;
+  const dir = flag.team === 1 ? 1 : -1;
+
+  ctx.save();
+  // Pole
+  ctx.strokeStyle = '#d4dae4';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x, y - 54);
+  ctx.stroke();
+
+  // Gold finial orb
+  ctx.fillStyle = '#f5b942';
+  ctx.beginPath();
+  ctx.arc(x, y - 55.5, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Waving pennant cloth
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 52);
+  ctx.quadraticCurveTo(x + dir * 16, y - 54 + wave1, x + dir * 34, y - 48 + wave2);
+  ctx.lineTo(x + dir * 27, y - 40 + wave2 * 0.8);
+  ctx.lineTo(x + dir * 34, y - 32 + wave2);
+  ctx.quadraticCurveTo(x + dir * 16, y - 34 + wave1, x, y - 32);
+  ctx.closePath();
+  ctx.fill();
+
+  // Inner highlight stripe
+  ctx.strokeStyle = hi;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(x + dir * 2, y - 42);
+  ctx.quadraticCurveTo(x + dir * 14, y - 43 + wave1, x + dir * 25, y - 40 + wave2 * 0.8);
+  ctx.stroke();
+
+  // Auto-return ring & countdown if dropped away from base
+  if (!flag.atBase && flag.dropT > 0) {
+    const pct = Math.max(0, Math.min(1, flag.dropT / 14));
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y - 66, 9, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y - 66, 9, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** Enemy flag visually mounted on the carrier stickman's back, fluttering with movement. */
+export function drawCarriedFlag(
+  ctx: CanvasRenderingContext2D,
+  neck: Vec2,
+  hip: Vec2,
+  facing: number,
+  team: 1 | 2,
+  vx: number,
+  time: number,
+): void {
+  const col = team === 1 ? '#ff4d4f' : '#3d8bff';
+  const hi = team === 1 ? '#ff8e90' : '#80bcff';
+  const bx = (neck.x + hip.x) * 0.5 - facing * 4;
+  const by = (neck.y + hip.y) * 0.5 + 2;
+  const topX = bx - facing * 10;
+  const topY = by - 36;
+  const trail = -facing * (14 + Math.min(14, Math.abs(vx) / 22));
+  const wave = Math.sin(time * 12) * 3.5;
+
+  ctx.save();
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(bx, by + 4);
+  ctx.lineTo(topX, topY);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f5b942';
+  ctx.beginPath();
+  ctx.arc(topX, topY - 1.5, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.moveTo(topX, topY + 1);
+  ctx.quadraticCurveTo(topX + trail * 0.55, topY + wave, topX + trail, topY + 5 + wave);
+  ctx.lineTo(topX + trail * 0.8, topY + 11 + wave * 0.7);
+  ctx.lineTo(topX + trail, topY + 17 + wave);
+  ctx.quadraticCurveTo(topX + trail * 0.55, topY + 15 + wave, topX + facing * 1.5, topY + 16);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = hi;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(topX, topY + 9);
+  ctx.quadraticCurveTo(topX + trail * 0.5, topY + 8 + wave, topX + trail * 0.78, topY + 11 + wave * 0.7);
+  ctx.stroke();
   ctx.restore();
 }
