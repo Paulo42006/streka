@@ -41,6 +41,16 @@ export function getSupabase(): SupabaseClient | null {
 
 const USERNAME_RE = /^[A-Za-z0-9_-]{3,16}$/;
 
+/** Safely parses Postgres integer / bigint / numeric values (which PostgREST may return as strings). */
+function parseBalance(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.round(value));
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    if (Number.isFinite(n)) return Math.max(0, Math.round(n));
+  }
+  return null;
+}
+
 export function validateUsername(raw: string): string | null {
   const u = raw.trim();
   if (u.length < 3 || u.length > 16) return 'Username must be 3–16 characters.';
@@ -124,13 +134,24 @@ async function loadAndHydrateAccount(
     sb.from('player_inventory').select('*').eq('user_id', userId).maybeSingle(),
   ]);
 
+  if (profRes.error) {
+    console.error('[Streka Supabase] Failed to load profiles row:', profRes.error);
+    throw new Error(`Could not load profile from Supabase: ${profRes.error.message}`);
+  }
+  if (statsRes.error) {
+    console.warn('[Streka Supabase] Failed to load player_stats row:', statsRes.error);
+  }
+  if (invRes.error) {
+    console.warn('[Streka Supabase] Failed to load player_inventory row:', invRes.error);
+  }
+
   let prof = profRes.data as Record<string, unknown> | null;
   if (!prof) {
-    // Defensive provision in case trigger wasn't installed yet
+    // Only provision a new row when the SELECT succeeded and truly returned no row
     const cleanName = fallbackUsername.slice(0, 16) || `Op_${userId.slice(0, 6)}`;
     const ins = await sb
       .from('profiles')
-      .upsert({
+      .insert({
         id: userId,
         username: cleanName,
         level: 1,
@@ -141,6 +162,9 @@ async function loadAndHydrateAccount(
       })
       .select('*')
       .maybeSingle();
+    if (ins.error) {
+      console.error('[Streka Supabase] Failed to provision profiles row:', ins.error);
+    }
     prof = (ins.data as Record<string, unknown> | null) ?? {
       id: userId,
       username: cleanName,
@@ -154,28 +178,44 @@ async function loadAndHydrateAccount(
   }
 
   let statsRow = statsRes.data as Record<string, unknown> | null;
-  if (!statsRow) {
-    await sb.from('player_stats').upsert({ user_id: userId });
+  if (!statsRow && !statsRes.error) {
+    const sIns = await sb.from('player_stats').upsert({ user_id: userId }, { onConflict: 'user_id' });
+    if (sIns.error) console.warn('[Streka Supabase] Failed to provision player_stats row:', sIns.error);
+    statsRow = {};
+  } else if (!statsRow) {
     statsRow = {};
   }
 
   let invRow = invRes.data as Record<string, unknown> | null;
-  if (!invRow) {
+  const profCoins = parseBalance(prof.coins);
+  if (!invRow && !invRes.error) {
+    // Only create player_inventory when the SELECT succeeded and genuinely had no row
     const starterCounts: Record<string, number> = {};
     for (const id of FREE_SKIN_IDS) starterCounts[id] = 1;
-    await sb.from('player_inventory').upsert({
-      user_id: userId,
-      strekas: Number(prof.coins ?? STARTING_STREKAS),
-      unlocked_kits: ['assault', 'flanker'],
-      unlocked_skins: [...FREE_SKIN_IDS],
-      skin_counts: starterCounts,
-    });
-    invRow = {
-      strekas: Number(prof.coins ?? STARTING_STREKAS),
+    const initStrekas = profCoins ?? STARTING_STREKAS;
+    const iIns = await sb
+      .from('player_inventory')
+      .insert({
+        user_id: userId,
+        strekas: initStrekas,
+        unlocked_kits: ['assault', 'flanker'],
+        unlocked_skins: [...FREE_SKIN_IDS],
+        skin_counts: starterCounts,
+      })
+      .select('*')
+      .maybeSingle();
+    if (iIns.error) {
+      console.warn('[Streka Supabase] Failed to provision player_inventory row:', iIns.error);
+    }
+    invRow = (iIns.data as Record<string, unknown> | null) ?? {
+      strekas: initStrekas,
       unlocked_kits: ['assault', 'flanker'],
       unlocked_skins: [...FREE_SKIN_IDS],
       skin_counts: starterCounts,
     };
+  } else if (!invRow) {
+    // SELECT errored (e.g. RLS or missing table) — NEVER overwrite DB with STARTING_STREKAS!
+    invRow = {};
   }
 
   const username = String(prof.username || fallbackUsername || 'Operator');
@@ -187,12 +227,16 @@ async function loadAndHydrateAccount(
     ? (favRaw as KitId)
     : computeFavoriteKit(kitUsage, 'assault');
 
-  const coinsVal =
-    typeof invRow.strekas === 'number'
-      ? invRow.strekas
-      : typeof prof.coins === 'number'
-        ? prof.coins
-        : STARTING_STREKAS;
+  const invStrekas = parseBalance(invRow.strekas);
+  if (invStrekas !== null && profCoins !== null && invStrekas !== profCoins) {
+    console.warn(
+      `[Streka Supabase] Balance mismatch for ${username}: player_inventory.strekas=${invStrekas}, profiles.coins=${profCoins}. Using player_inventory.strekas.`,
+    );
+  }
+  const coinsVal = invStrekas ?? profCoins ?? STARTING_STREKAS;
+  console.info(
+    `[Streka Supabase] Hydrated ${username}: strekas=${coinsVal} (inventory=${invStrekas ?? 'null'}, profile=${profCoins ?? 'null'})`,
+  );
 
   profile.hydrateFromAccount({
     userId,
@@ -311,7 +355,8 @@ export async function restoreAccountSession(profile: Profile): Promise<AccountSu
     if (!session?.user) return null;
     const metaName = (session.user.user_metadata?.username as string | undefined) || 'Operator';
     return await loadAndHydrateAccount(sb, session.user.id, metaName, session.access_token, profile);
-  } catch {
+  } catch (err) {
+    console.warn('[Streka Supabase] Session restore failed:', err);
     return null;
   }
 }
@@ -337,13 +382,17 @@ export function scheduleCloudProfileSync(profile: Profile): void {
   }, 420);
 }
 
-export async function flushCloudProfileSync(profile: Profile): Promise<void> {
+export async function flushCloudProfileSync(profile: Profile): Promise<boolean> {
+  if (syncTimer) {
+    window.clearTimeout(syncTimer);
+    syncTimer = 0;
+  }
   const sb = getSupabase();
   const uid = profile.userId;
-  if (!sb || !uid || profile.isGuest) return;
+  if (!sb || !uid || profile.isGuest) return false;
 
   const d = profile.data;
-  await Promise.all([
+  const [profRes, invRes] = await Promise.all([
     sb
       .from('profiles')
       .update({
@@ -354,16 +403,30 @@ export async function flushCloudProfileSync(profile: Profile): Promise<void> {
         selected_kit: d.kit,
       })
       .eq('id', uid),
-    sb.from('player_inventory').upsert({
-      user_id: uid,
-      strekas: d.coins,
-      unlocked_kits: d.unlockedKits,
-      unlocked_skins: d.unlockedSkins,
-      skin_counts: d.skinCounts,
-      player_listings: d.playerListings,
-      market_history: d.marketHistory.slice(0, 40),
-    }),
+    sb.from('player_inventory').upsert(
+      {
+        user_id: uid,
+        strekas: d.coins,
+        unlocked_kits: d.unlockedKits,
+        unlocked_skins: d.unlockedSkins,
+        skin_counts: d.skinCounts,
+        player_listings: d.playerListings,
+        market_history: d.marketHistory.slice(0, 40),
+      },
+      { onConflict: 'user_id' },
+    ),
   ]);
+
+  let ok = true;
+  if (profRes.error) {
+    ok = false;
+    console.error('[Streka Supabase] Failed to sync profiles:', profRes.error);
+  }
+  if (invRes.error) {
+    ok = false;
+    console.error('[Streka Supabase] Failed to sync player_inventory:', invRes.error);
+  }
+  return ok;
 }
 
 /**

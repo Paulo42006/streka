@@ -29,6 +29,7 @@ import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient } from '../network/NetworkClient';
+import { flushCloudProfileSync } from '../services/supabase';
 import { SocialPanel } from './SocialPanel';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
@@ -708,6 +709,9 @@ export class Menu {
       const drop = openContrabandCrate(this.profile);
       if (!drop) return;
 
+      // Flush Strekas deduction + unlocked drop immediately (don't wait for debounce timer)
+      void flushCloudProfileSync(this.profile);
+
       this.openingCrate = true;
       this.lastDrop = drop;
       this.rouletteItems = [];
@@ -741,6 +745,7 @@ export class Menu {
         if (!item) return;
         if (this.profile.hasSkin(item.id)) {
           this.profile.equip(item);
+          void flushCloudProfileSync(this.profile);
           if (this.net.inRoom) this.net.updateMember({ skin: { ...this.profile.data.equipped } });
           this.cb.onUiSound();
           this.render();

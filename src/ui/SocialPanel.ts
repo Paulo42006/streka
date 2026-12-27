@@ -125,6 +125,9 @@ export class SocialPanel {
 
   async init(): Promise<void> {
     if (!isSupabaseConfigured()) {
+      console.warn(
+        '[Streka Supabase] VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are missing or placeholders. Entering Guest Mode (500 Strekas, no cloud save).',
+      );
       // Allow playing immediately; show Auth gate once so user sees Login / Play as Guest
       this.profile.enterGuestMode();
       this.authModalOpen = true;
