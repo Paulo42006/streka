@@ -3,6 +3,7 @@ import { TEAM_COLORS, clamp, type GameMode, type KillCause, type TeamId } from '
 import type { World } from '../core/World';
 import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
 import { drawWeaponIcon } from '../entities/Weapon';
+import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
 export interface KillFeedEntry {
   killer: string;
@@ -575,7 +576,7 @@ export class HUD {
     const y = cssH - 74;
     ctx.save();
 
-    // Coin pill above roll box
+    // Strekas pill above roll box (hexagonal badge with sliced tactical "S")
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.font = '700 18px "Chakra Petch", sans-serif';
@@ -583,13 +584,7 @@ export class HUD {
     const coinText = String(coins);
     const cw = ctx.measureText(coinText).width;
     ctx.fillText(coinText, xRight, y - 16);
-    ctx.beginPath();
-    ctx.arc(xRight - cw - 12, y - 16, 7, 0, Math.PI * 2);
-    ctx.fillStyle = '#f5b942';
-    ctx.fill();
-    ctx.strokeStyle = '#996206';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    drawStrekasBadge(ctx, xRight - cw - 13, y - 16.5, 8.5);
 
     // Dodge Roll indicator
     const boxW = 152;
@@ -804,7 +799,7 @@ export class HUD {
           ${coins.winBonus > 0 ? `<span>Win Bonus <b>+${coins.winBonus}</b></span>` : ''}
           <span>Match <b>+${coins.participation}</b></span>
           ${coins.xpEarned ? `<span>XP <b style="color:#60a5fa">+${coins.xpEarned}${coins.levelsGained ? ` (LV. ${coins.newLevel}!)` : ''}</b></span>` : ''}
-          <span class="total">TOTAL +${coins.total} COINS</span>
+          <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
         </div>
         <div class="modal-actions">
           <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">Lobby</button>

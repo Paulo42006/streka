@@ -9,8 +9,16 @@ export type CrateDrop =
   | { kind: 'xp'; amount: number; rarity: Rarity; label: string }
   | { kind: 'kit'; kitId: string; name: string; rarity: Rarity; label: string };
 
-function rollRarity(): Rarity {
-  const total = RARITY_META.common.weight + RARITY_META.rare.weight + RARITY_META.epic.weight + RARITY_META.legendary.weight;
+/**
+ * Strictly rolls rarity with exact weights:
+ * 60% Common, 25% Rare, 12% Epic, 3% Legendary.
+ */
+export function rollCrateRarity(): Rarity {
+  const total =
+    RARITY_META.common.weight +
+    RARITY_META.rare.weight +
+    RARITY_META.epic.weight +
+    RARITY_META.legendary.weight;
   let r = Math.random() * total;
   for (const rar of ['common', 'rare', 'epic', 'legendary'] as Rarity[]) {
     r -= RARITY_META[rar].weight;
@@ -19,42 +27,97 @@ function rollRarity(): Rarity {
   return 'common';
 }
 
+function strekaAmountForRarity(rar: Rarity): number {
+  return rar === 'legendary' ? 260 : rar === 'epic' ? 140 : rar === 'rare' ? 85 : 45;
+}
+
+function xpAmountForRarity(rar: Rarity): number {
+  return rar === 'legendary' ? 320 : rar === 'epic' ? 210 : rar === 'rare' ? 135 : 80;
+}
+
 /**
- * Rolls one Contraband Crate. Deducts coins and grants the reward immediately.
- * Drops: Skins (Common/Rare/Epic/Legendary), Coins, XP Boost, or a locked Kit.
+ * Generates a visual decoy item for the CS-style horizontal roulette strip
+ * following the exact same 60 / 25 / 12 / 3 rarity distribution (without mutating Profile).
+ */
+export function rollRouletteDecoyDrop(profile: Profile): CrateDrop {
+  const rarity = rollCrateRarity();
+  const sub = Math.random();
+  const lockedKits = KITS.filter((k) => !profile.hasKit(k.id));
+
+  if (rarity === 'epic' && lockedKits.length > 0 && sub < 0.16) {
+    const kit = pick(lockedKits);
+    return {
+      kind: 'kit',
+      kitId: kit.id,
+      name: kit.name,
+      rarity: 'epic',
+      label: `KIT: ${kit.name.toUpperCase()}`,
+    };
+  }
+
+  if (sub < 0.1) {
+    const amount = strekaAmountForRarity(rarity);
+    return { kind: 'coins', amount, rarity, label: `+${amount} STREKAS` };
+  }
+
+  if (sub < 0.17 && (rarity === 'common' || rarity === 'rare')) {
+    const amount = xpAmountForRarity(rarity);
+    return { kind: 'xp', amount, rarity, label: `+${amount} XP BOOST` };
+  }
+
+  let pool = SKIN_ITEMS.filter((s) => s.price > 0 && s.rarity === rarity);
+  if (pool.length === 0) pool = SKIN_ITEMS.filter((s) => s.price > 0);
+  const item = pick(pool);
+  return {
+    kind: 'skin',
+    item,
+    isNew: !profile.hasSkin(item.id),
+    rarity,
+    label: item.name,
+  };
+}
+
+/**
+ * Rolls one Contraband Crate (150 Strekas).
+ * Rarity is selected FIRST so overall odds are strictly 60% Common, 25% Rare, 12% Epic, 3% Legendary.
+ * Deducts Strekas and persists the unlocked reward immediately.
  */
 export function openContrabandCrate(profile: Profile): CrateDrop | null {
   if (profile.coins < CONTRABAND_CRATE_PRICE) return null;
   profile.addCoins(-CONTRABAND_CRATE_PRICE);
 
+  const rarity = rollCrateRarity();
+  const sub = Math.random();
   const lockedKits = KITS.filter((k) => !profile.hasKit(k.id));
-  const roll = Math.random();
 
-  // Small chance to unlock a locked kit
-  if (lockedKits.length > 0 && roll < 0.08) {
+  // Within Epic rolls (12%), chance to unlock a locked Kit
+  if (rarity === 'epic' && lockedKits.length > 0 && sub < 0.18) {
     const kit = pick(lockedKits);
     profile.unlockKit(kit.id);
-    return { kind: 'kit', kitId: kit.id, name: kit.name, rarity: 'epic', label: `UNLOCKED KIT: ${kit.name.toUpperCase()}` };
+    return {
+      kind: 'kit',
+      kitId: kit.id,
+      name: kit.name,
+      rarity: 'epic',
+      label: `UNLOCKED KIT: ${kit.name.toUpperCase()}`,
+    };
   }
 
-  // Coin pouch drop
-  if (roll < 0.2) {
-    const rar = rollRarity();
-    const amount = rar === 'legendary' ? 450 : rar === 'epic' ? 280 : rar === 'rare' ? 190 : 120;
+  // Strekas cache drop (matching the rolled rarity)
+  if (sub < 0.1) {
+    const amount = strekaAmountForRarity(rarity);
     profile.addCoins(amount);
-    return { kind: 'coins', amount, rarity: rar, label: `+${amount} COINS` };
+    return { kind: 'coins', amount, rarity, label: `+${amount} STREKAS` };
   }
 
-  // XP boost drop
-  if (roll < 0.3) {
-    const rar = Math.random() < 0.3 ? 'rare' : 'common';
-    const amount = rar === 'rare' ? 160 : 95;
+  // XP boost drop (Common / Rare tiers)
+  if (sub < 0.17 && (rarity === 'common' || rarity === 'rare')) {
+    const amount = xpAmountForRarity(rarity);
     profile.addXp(amount);
-    return { kind: 'xp', amount, rarity: rar, label: `+${amount} XP BOOST` };
+    return { kind: 'xp', amount, rarity, label: `+${amount} XP BOOST` };
   }
 
-  // Skin drop (weighted by rarity, prioritizing paid/collectible skins)
-  const rarity = rollRarity();
+  // Skin / Mask drop of the exact rolled rarity
   let pool = SKIN_ITEMS.filter((s) => s.price > 0 && s.rarity === rarity);
   if (pool.length === 0) pool = SKIN_ITEMS.filter((s) => s.price > 0);
   const item = pick(pool);
@@ -68,9 +131,7 @@ export function openContrabandCrate(profile: Profile): CrateDrop | null {
   };
 }
 
-// ============================================================ BLACK MARKET ("CONTRABANDO")
-// Structured cleanly so Phase 2 Socket.io can swap simulated bot listings
-// with live player listings over the same MarketListing shape.
+// ============================================================ BLACK MARKET
 
 export function ensureMarketListings(profile: Profile, forceRefresh = false): MarketListing[] {
   if (!forceRefresh && profile.data.marketListings.length >= 6) {
@@ -81,7 +142,6 @@ export function ensureMarketListings(profile: Profile, forceRefresh = false): Ma
   const usedNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
   for (let i = 0; i < 8; i++) {
     const skin = pick(paidSkins);
-    // Underground market spread: sometimes a bargain, sometimes marked up
     const mult = rand(0.78, 1.32);
     listings.push({
       id: `mkt_${Date.now()}_${i}_${randInt(100, 999)}`,

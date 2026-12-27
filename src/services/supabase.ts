@@ -3,6 +3,7 @@ import type { KitId } from '../core/types';
 import { KITS } from '../data/kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, type SkinLoadout } from '../data/skins';
 import {
+  STARTING_STREKAS,
   computeFavoriteKit,
   defaultKitUsage,
   type MarketHistoryEntry,
@@ -134,7 +135,7 @@ async function loadAndHydrateAccount(
         username: cleanName,
         level: 1,
         xp: 0,
-        coins: 250,
+        coins: STARTING_STREKAS,
         equipped: DEFAULT_SKIN,
         selected_kit: 'assault',
       })
@@ -145,7 +146,7 @@ async function loadAndHydrateAccount(
       username: cleanName,
       level: 1,
       xp: 0,
-      coins: 250,
+      coins: STARTING_STREKAS,
       equipped: DEFAULT_SKIN,
       selected_kit: 'assault',
       created_at: new Date().toISOString(),
@@ -164,13 +165,13 @@ async function loadAndHydrateAccount(
     for (const id of FREE_SKIN_IDS) starterCounts[id] = 1;
     await sb.from('player_inventory').upsert({
       user_id: userId,
-      strekas: Number(prof.coins ?? 250),
+      strekas: Number(prof.coins ?? STARTING_STREKAS),
       unlocked_kits: ['assault', 'flanker'],
       unlocked_skins: [...FREE_SKIN_IDS],
       skin_counts: starterCounts,
     });
     invRow = {
-      strekas: Number(prof.coins ?? 250),
+      strekas: Number(prof.coins ?? STARTING_STREKAS),
       unlocked_kits: ['assault', 'flanker'],
       unlocked_skins: [...FREE_SKIN_IDS],
       skin_counts: starterCounts,
@@ -191,7 +192,7 @@ async function loadAndHydrateAccount(
       ? invRow.strekas
       : typeof prof.coins === 'number'
         ? prof.coins
-        : 250;
+        : STARTING_STREKAS;
 
   profile.hydrateFromAccount({
     userId,

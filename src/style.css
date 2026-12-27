@@ -1893,3 +1893,230 @@ body,
   padding: 6px 9px;
   font-size: 13px;
 }
+
+/* ==================== STREKAS CURRENCY & CS-STYLE CRATE ROULETTE ==================== */
+.streka-unit {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: rgba(245, 185, 66, 0.78);
+  margin-left: 1px;
+}
+
+.streka-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--gold);
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.crate-panel.roulette-mode {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 6px 4px;
+  text-align: left;
+}
+
+.crate-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.crate-head-title {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--gold);
+}
+
+.crate-head-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.roulette-frame {
+  position: relative;
+  width: 100%;
+  height: 128px;
+  background: #0b0e14;
+  border: 1px solid rgba(245, 185, 66, 0.34);
+  border-radius: 8px;
+  overflow: hidden;
+  will-change: transform;
+}
+
+.roulette-frame.spinning {
+  border-color: rgba(245, 185, 66, 0.65);
+}
+
+.roulette-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.roulette-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  will-change: transform;
+}
+
+.roulette-card {
+  width: 114px;
+  height: 106px;
+  flex: 0 0 114px;
+  background: linear-gradient(180deg, rgba(20, 24, 34, 0.96) 0%, var(--rar-bg, rgba(255, 255, 255, 0.05)) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+  overflow: hidden;
+  position: relative;
+}
+
+.rcard-top {
+  width: 100%;
+  height: 4px;
+  flex-shrink: 0;
+}
+
+.rcard-top.rainbow-bar {
+  background: linear-gradient(90deg, #ff3b47, #f5b942, #4ade80, #22d3ee, #a855f7, #ff3ec8);
+}
+
+.rcard-canvas {
+  display: block;
+  margin-top: 2px;
+}
+
+.rcard-name {
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+  max-width: 104px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  line-height: 1.1;
+}
+
+.rcard-sub {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1;
+}
+
+.roulette-card.winner {
+  border-color: var(--rar-col, #f5b942);
+  transform: scale(1.035);
+  z-index: 2;
+  animation: rouletteWinnerPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes rouletteWinnerPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px var(--rar-col, #f5b942), 0 0 12px rgba(245, 185, 66, 0.22);
+  }
+  50% {
+    box-shadow: 0 0 0 1.5px var(--rar-col, #f5b942), 0 0 20px var(--rar-col, #f5b942);
+  }
+}
+
+.roulette-needle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  transform-origin: top center;
+  background: #ffd166;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.roulette-needle-top,
+.roulette-needle-bot {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.roulette-needle-top {
+  top: 0;
+  border-top: 8px solid #ffd166;
+}
+
+.roulette-needle-bot {
+  bottom: 0;
+  border-bottom: 8px solid #ffd166;
+}
+
+.roulette-edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 48px;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.roulette-edge.left {
+  left: 0;
+  background: linear-gradient(90deg, #0b0e14 0%, rgba(11, 14, 20, 0) 100%);
+}
+
+.roulette-edge.right {
+  right: 0;
+  background: linear-gradient(270deg, #0b0e14 0%, rgba(11, 14, 20, 0) 100%);
+}
+
+.crate-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.crate-spin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 26px;
+  font-size: 14.5px;
+}
+
+.crate-reveal-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}

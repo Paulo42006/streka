@@ -11,7 +11,7 @@ import {
 } from '../core/Physics';
 import { TEAM_COLORS, clamp, type GameEvent, type PlayerCommand, type TeamId, type Vec2, type WeaponId } from '../core/types';
 import type { KitDef } from '../data/kits';
-import { resolveSkinColor, type SkinLoadout } from '../data/skins';
+import { isFullFaceMask, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
 import { WEAPONS, WeaponState, drawWeapon } from './Weapon';
 
 export const STAND_H = 60;
@@ -650,6 +650,7 @@ export interface Pose {
   gunAngle: number;
   weapon: WeaponId;
   vx: number;
+  vy?: number;
   time: number;
 }
 
@@ -704,6 +705,7 @@ function lerpPose(a: Pose, b: Pose, t: number): Pose {
     gunAngle: b.gunAngle,
     weapon: b.weapon,
     vx: b.vx,
+    vy: b.vy,
     time: b.time,
   };
 }
@@ -972,6 +974,7 @@ export function computePose(p: PoseInput): Pose {
     gunAngle,
     weapon: p.weapon,
     vx: p.vx,
+    vy: p.vy,
     time: p.time,
   };
 
@@ -1029,6 +1032,7 @@ export function computePose(p: PoseInput): Pose {
       gunAngle: basePose.gunAngle,
       weapon: p.weapon,
       vx: p.vx,
+      vy: p.vy,
       time: p.time,
     };
 
@@ -1169,6 +1173,11 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   ctx.arc(pose.handB.x, pose.handB.y, 2.6, 0, Math.PI * 2);
   ctx.fill();
 
+  // Blonde Girl back-hair layer drapes naturally behind neck & shoulders before head circle draws
+  if (look.skin.head === 'blonde_girl') {
+    drawBlondeBackHair(ctx, pose.head.x, pose.head.y, pose.facing, pose.vx, pose.vy ?? 0, pose.time);
+  }
+
   // head
   ctx.fillStyle = body;
   ctx.beginPath();
@@ -1177,6 +1186,409 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   drawHeadGear(ctx, pose, look);
 
   ctx.restore();
+}
+
+/** Animated flowing golden-blonde back hair reacting to horizontal speed, air motion, and idle sway. */
+export function drawBlondeBackHair(
+  ctx: CanvasRenderingContext2D,
+  hx: number,
+  hy: number,
+  f: number,
+  vx: number,
+  vy: number,
+  t: number,
+): void {
+  const speedN = Math.min(1.5, Math.abs(vx) / 220);
+  const trail = clamp((-f * vx) / 210, -1.35, 1.65);
+  const lift = clamp(vy / 520, -0.8, 1.15);
+  const wave = Math.sin(t * 7.2 + speedN * 1.4) * (0.85 + speedN * 0.9);
+  const wave2 = Math.cos(t * 6.4) * (0.65 + speedN * 0.7);
+
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.scale(f, 1);
+
+  const tipX = -7.8 - trail * 6.8 + wave * 1.15;
+  const tipY = 17.5 - Math.abs(trail) * 2.4 - lift * 3.2;
+
+  // Deep golden under-lock
+  ctx.fillStyle = '#c8921c';
+  ctx.beginPath();
+  ctx.moveTo(-1.5, -7.8);
+  ctx.quadraticCurveTo(-9.6 - trail * 2.5, 1.5 - lift * 1.2, tipX + 2.4, tipY - 1.2);
+  ctx.quadraticCurveTo(-3.2 - trail * 2.2, 11.5, 1.6, 4.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Main rich blonde cascade
+  ctx.fillStyle = '#f2c649';
+  ctx.beginPath();
+  ctx.moveTo(1.2, -8.3);
+  ctx.bezierCurveTo(
+    -7.8 - trail * 1.8,
+    -6.4,
+    -10.6 - trail * 4.2 + wave2,
+    4.6 - lift * 1.8,
+    tipX,
+    tipY,
+  );
+  ctx.bezierCurveTo(
+    -4.6 - trail * 3.5 + wave,
+    14.6 - lift * 1.5,
+    -3.2 - trail * 1.6,
+    6.4,
+    0.8,
+    1.5,
+  );
+  ctx.closePath();
+  ctx.fill();
+
+  // Sunlit blonde highlight ribbon
+  ctx.strokeStyle = '#fde68a';
+  ctx.lineWidth = 1.35;
+  ctx.beginPath();
+  ctx.moveTo(-2.4, -5.8);
+  ctx.quadraticCurveTo(-8.2 - trail * 3.1 + wave * 0.7, 4.2 - lift * 1.4, tipX + 1.5, tipY - 2.4);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * Vector artwork for the 4 equippable full-face masks, fitted cleanly to the 8px-radius stickman head.
+ * Exported so the Crate Roulette cards and Collection preview can also render crisp mask thumbnails.
+ */
+export function drawStickmanMask(
+  ctx: CanvasRenderingContext2D,
+  mask: HeadGear,
+  hx: number,
+  hy: number,
+  f: number,
+  vx = 0,
+  vy = 0,
+  t = 0,
+): void {
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.scale(f, 1);
+
+  switch (mask) {
+    case 'trollface': {
+      // Crisp black-and-white vector Trollface with protruding smug chin & wide toothy grin
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#0b0c0f';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(-6.8, -6.2);
+      ctx.quadraticCurveTo(0.2, -8.8, 6.4, -5.8);
+      ctx.quadraticCurveTo(8.6, -3.2, 7.6, -0.6);
+      // Cheek bulge + protruding smug troll chin
+      ctx.quadraticCurveTo(9.4, 2.2, 7.4, 6.2);
+      ctx.quadraticCurveTo(4.0, 9.2, -1.6, 7.5);
+      ctx.quadraticCurveTo(-7.2, 5.4, -7.8, 0.2);
+      ctx.quadraticCurveTo(-8.2, -3.8, -6.8, -6.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Wide crescent toothy grin
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-4.8, 0.4);
+      ctx.quadraticCurveTo(1.4, 1.5, 6.8, 0.3);
+      ctx.quadraticCurveTo(5.6, 6.1, 0.6, 5.9);
+      ctx.quadraticCurveTo(-4.1, 5.5, -4.8, 0.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.lineWidth = 1.05;
+      ctx.stroke();
+
+      // Teeth grid lines (middle horizontal + vertical teeth)
+      ctx.lineWidth = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(-4.2, 3.1);
+      ctx.quadraticCurveTo(1.2, 3.8, 6.1, 2.8);
+      for (const tx of [-2.1, 0.1, 2.3, 4.3]) {
+        ctx.moveTo(tx, 1.0);
+        ctx.lineTo(tx - 0.2, 5.5);
+      }
+      ctx.stroke();
+
+      // Squinted mischievous eyes & smug brows
+      ctx.fillStyle = '#0b0c0f';
+      ctx.beginPath();
+      ctx.ellipse(-1.8, -2.5, 1.55, 0.9, -0.15, 0, Math.PI * 2);
+      ctx.ellipse(3.7, -2.6, 1.65, 0.95, 0.12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-1.5, -2.8, 0.8, 0.6);
+      ctx.fillRect(4.0, -2.9, 0.8, 0.6);
+
+      ctx.strokeStyle = '#0b0c0f';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-4.2, -4.1);
+      ctx.quadraticCurveTo(-1.8, -5.6, 0.2, -4.2);
+      ctx.moveTo(1.8, -4.3);
+      ctx.quadraticCurveTo(4.2, -5.8, 6.2, -4.0);
+      // Smug cheek/dimple wrinkle
+      ctx.moveTo(-5.8, -0.6);
+      ctx.quadraticCurveTo(-5.4, 1.0, -4.3, 1.8);
+      ctx.stroke();
+      break;
+    }
+
+    case 'ghostface': {
+      // Matte black reaper hood/shroud wrapping head & neck
+      ctx.fillStyle = '#090a0e';
+      ctx.beginPath();
+      ctx.moveTo(-8.8, 2.5);
+      ctx.quadraticCurveTo(-9.4, -8.8, 0.4, -9.4);
+      ctx.quadraticCurveTo(8.5, -9.0, 8.2, -0.5);
+      ctx.quadraticCurveTo(8.0, 6.8, 3.4, 10.6);
+      ctx.quadraticCurveTo(-4.6, 10.6, -8.2, 6.6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Elongated stark white peanut-shaped Ghostface mask
+      ctx.fillStyle = '#f4f6f9';
+      ctx.strokeStyle = '#090a0e';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(-4.4, -6.4);
+      ctx.quadraticCurveTo(1.2, -7.8, 5.8, -5.6);
+      ctx.quadraticCurveTo(7.4, -3.2, 5.8, -0.4);
+      // Pinched hollow cheek -> long drooping screaming chin
+      ctx.quadraticCurveTo(4.7, 1.8, 5.1, 5.6);
+      ctx.quadraticCurveTo(4.8, 9.9, 1.5, 10.1);
+      ctx.quadraticCurveTo(-1.8, 9.8, -2.5, 5.5);
+      ctx.quadraticCurveTo(-2.9, 1.8, -4.5, -0.6);
+      ctx.quadraticCurveTo(-6.0, -3.5, -4.4, -6.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Drooping dark hollow eyes
+      ctx.fillStyle = '#090a0e';
+      ctx.beginPath();
+      ctx.ellipse(-1.4, -2.2, 1.8, 2.4, 0.34, 0, Math.PI * 2);
+      ctx.ellipse(3.7, -2.1, 1.85, 2.45, -0.32, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Dark nasal slit
+      ctx.beginPath();
+      ctx.moveTo(1.2, -0.1);
+      ctx.lineTo(0.4, 1.6);
+      ctx.lineTo(2.0, 1.6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Iconic long vertical screaming "O" mouth
+      ctx.beginPath();
+      ctx.ellipse(1.3, 5.8, 1.55, 3.2, 0.03, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'blonde_girl': {
+      const trail = clamp((-f * vx) / 230, -1.1, 1.3);
+      const sway = Math.sin(t * 7.2) * 0.7 - liftClamp(vy) * 0.5;
+
+      // Soft warm peach face
+      ctx.fillStyle = '#fcd5b8';
+      ctx.strokeStyle = '#c88d6c';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.arc(0.3, 0, 7.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle rosy blush on cheek
+      ctx.fillStyle = 'rgba(244, 124, 146, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(2.6, 1.9, 1.8, 1.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Expressive blue eyes + dark upper eyelash wing
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(3.6, -1.1, 1.95, 1.75, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2ea8e6';
+      ctx.beginPath();
+      ctx.arc(4.0, -1.1, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(4.2, -1.1, 0.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(3.6, -1.8, 0.75, 0.75);
+
+      ctx.strokeStyle = '#18181b';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(1.5, -2.2);
+      ctx.quadraticCurveTo(3.6, -3.1, 5.7, -2.0);
+      ctx.stroke();
+
+      // Rose lips / gentle smile
+      ctx.strokeStyle = '#dc4c6e';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(2.4, 3.3);
+      ctx.quadraticCurveTo(4.0, 4.1, 5.3, 3.1);
+      ctx.stroke();
+
+      // Swept golden-blonde crown, side-parted bangs & animated front lock
+      ctx.fillStyle = '#f6cf55';
+      ctx.strokeStyle = '#b98318';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(-7.8, 1.2);
+      ctx.quadraticCurveTo(-8.4, -8.6, 0.6, -8.8);
+      ctx.quadraticCurveTo(7.4, -8.5, 8.2, -3.1);
+      // Parted bangs sweeping across forehead
+      ctx.quadraticCurveTo(4.0, -5.2, 0.2, -3.5);
+      ctx.quadraticCurveTo(-2.2, -1.2, -2.5 - trail * 2.2 + sway, 10.6);
+      ctx.quadraticCurveTo(-5.8 - trail * 1.8 + sway, 8.6, -6.2, 2.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Blonde highlight arc on crown
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-4.4, -6.4);
+      ctx.quadraticCurveTo(1.2, -7.7, 5.8, -5.0);
+      ctx.stroke();
+      break;
+    }
+
+    case 'trump': {
+      // Navy suit collar + signature red tie tip under chin
+      ctx.fillStyle = '#162138';
+      ctx.beginPath();
+      ctx.moveTo(-5.2, 6.4);
+      ctx.lineTo(4.8, 6.4);
+      ctx.lineTo(3.2, 9.8);
+      ctx.lineTo(-4.0, 9.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-0.4, 6.4);
+      ctx.lineTo(3.2, 6.4);
+      ctx.lineTo(1.6, 9.6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#e62439';
+      ctx.beginPath();
+      ctx.moveTo(0.8, 6.6);
+      ctx.lineTo(2.3, 6.6);
+      ctx.lineTo(1.8, 10.5);
+      ctx.lineTo(0.6, 9.7);
+      ctx.closePath();
+      ctx.fill();
+
+      // Bronzed orange-tan caricature face & full jowl
+      ctx.fillStyle = '#ee8b3e';
+      ctx.strokeStyle = '#b65816';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(-6.8, -4.6);
+      ctx.quadraticCurveTo(0.5, -7.2, 6.8, -4.5);
+      ctx.quadraticCurveTo(8.3, -0.6, 7.6, 3.6);
+      ctx.quadraticCurveTo(6.8, 7.8, 1.4, 8.0);
+      ctx.quadraticCurveTo(-5.8, 7.8, -7.2, 2.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Pale peach under-eye goggle rings
+      ctx.fillStyle = '#fbd6b6';
+      ctx.beginPath();
+      ctx.ellipse(-0.8, -1.6, 1.9, 1.25, 0, 0, Math.PI * 2);
+      ctx.ellipse(4.2, -1.6, 2.0, 1.25, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Narrow intense squinted eyes
+      ctx.strokeStyle = '#18181b';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(-2.2, -1.6);
+      ctx.lineTo(0.5, -1.5);
+      ctx.moveTo(2.8, -1.5);
+      ctx.lineTo(5.6, -1.6);
+      ctx.stroke();
+
+      // Angled blonde eyebrows
+      ctx.strokeStyle = '#f6d565';
+      ctx.lineWidth = 1.45;
+      ctx.beginPath();
+      ctx.moveTo(-2.6, -3.1);
+      ctx.lineTo(0.7, -2.5);
+      ctx.moveTo(2.5, -2.5);
+      ctx.lineTo(5.8, -3.2);
+      ctx.stroke();
+
+      // Pursed caricature "O" mouth & chin fold
+      ctx.fillStyle = '#b94e30';
+      ctx.beginPath();
+      ctx.ellipse(3.3, 3.3, 1.55, 1.15, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f8b49a';
+      ctx.beginPath();
+      ctx.ellipse(3.4, 3.3, 0.85, 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#c4621c';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.arc(2.6, 5.5, 1.7, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+
+      // Signature cantilevered golden-yellow swept pompadour hairpiece
+      ctx.fillStyle = '#f6d352';
+      ctx.strokeStyle = '#b88914';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(-8.4, 2.2);
+      ctx.quadraticCurveTo(-9.5, -3.5, -6.8, -7.6);
+      ctx.quadraticCurveTo(-1.2, -10.6, 6.6, -8.8);
+      // Dramatic forward overhang wave + swept fold back
+      ctx.quadraticCurveTo(10.8, -7.8, 9.8, -5.0);
+      ctx.quadraticCurveTo(6.2, -3.6, 0.4, -4.6);
+      ctx.quadraticCurveTo(-4.4, -5.0, -5.6, 1.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Feathered side-comb & bright top highlight
+      ctx.strokeStyle = '#fff3ad';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(-4.5, -7.2);
+      ctx.quadraticCurveTo(2.4, -8.9, 8.3, -6.7);
+      ctx.stroke();
+      ctx.strokeStyle = '#d39f1d';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(-7.2, -2.2);
+      ctx.quadraticCurveTo(-2.5, -5.8, 5.4, -5.2);
+      ctx.stroke();
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  ctx.restore();
+}
+
+function liftClamp(vy: number): number {
+  return clamp(vy / 500, -0.8, 0.8);
 }
 
 function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): void {
@@ -1297,6 +1709,12 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.lineWidth = 1.2;
       line(ctx, [v(hx - f * 1.5, hy + 2), v(hx + f * 5, hy + 4.5)]);
       break;
+    case 'trollface':
+    case 'ghostface':
+    case 'blonde_girl':
+    case 'trump':
+      drawStickmanMask(ctx, look.skin.head, hx, hy, f, pose.vx, pose.vy ?? 0, t);
+      break;
   }
 
   // 2. Draw VISOR / OPTICS ON TOP of headgear front edge so both stay clearly distinguishable
@@ -1347,6 +1765,8 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.fillRect(f > 0 ? hx + 3 : hx - 6, hy - 2.8, 2.6, 0.9);
       break;
     default: {
+      // Full-face masks have their own custom eyes/features unless a visor/shades optic is layered over them
+      if (isFullFaceMask(look.skin.head)) break;
       // simple white eye for facing readability (dark outline so it pops on rainbow head too)
       ctx.fillStyle = '#0b0c0f';
       ctx.beginPath();

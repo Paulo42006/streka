@@ -1,4 +1,4 @@
-import { MODE_INFO, type GameMode, type MapId } from '../core/types';
+import { MODE_INFO, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
   cancelPlayerListing,
@@ -7,18 +7,30 @@ import {
   listPlayerSkin,
   openContrabandCrate,
   recordQuicksell,
+  rollRouletteDecoyDrop,
   simulateMarketSales,
   type CrateDrop,
 } from '../data/contraband';
 import { KITS, getKit } from '../data/kits';
-import { RARITY_META, SKIN_ITEMS, getSkinById, type SkinCategory } from '../data/skins';
+import {
+  DEFAULT_SKIN,
+  RARITY_META,
+  SKIN_ITEMS,
+  getSkinById,
+  isFullFaceMask,
+  type HeadGear,
+  type Rarity,
+  type SkinCategory,
+  type VisorGear,
+} from '../data/skins';
 import { CONTRABAND_CRATE_PRICE, type Profile } from '../data/storage';
-import { computePose, drawStickman } from '../entities/Stickman';
+import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from '../entities/Stickman';
 import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient } from '../network/NetworkClient';
 import { SocialPanel } from './SocialPanel';
+import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
 export interface MenuCallbacks {
   onPlay: () => void;
@@ -26,7 +38,16 @@ export interface MenuCallbacks {
   onToggleMute: () => boolean;
   onUiSound: () => void;
   onCoinSound: () => void;
+  onRouletteTick: (progress: number) => void;
+  onCrateReveal: (rarity: Rarity) => void;
 }
+
+const ROULETTE_TOTAL_CARDS = 46;
+const ROULETTE_WIN_INDEX = 37;
+const ROULETTE_CARD_W = 114;
+const ROULETTE_CARD_GAP = 8;
+const ROULETTE_PITCH = ROULETTE_CARD_W + ROULETTE_CARD_GAP;
+const ROULETTE_DURATION_MS = 4050;
 
 type MenuTab = 'kits' | 'crates' | 'collection' | 'market' | 'profile' | 'friends';
 type MarketSubTab = 'owned' | 'market' | 'listings' | 'history';
@@ -50,9 +71,12 @@ export class Menu {
   private previewRaf = 0;
   private previewT = 0;
 
-  // Crate opening animation & reveal
+  // CS-style horizontal crate roulette & reveal state
   private openingCrate = false;
   private lastDrop: CrateDrop | null = null;
+  private rouletteItems: CrateDrop[] = [];
+  private rouletteJitter = 0;
+  private rouletteRaf = 0;
 
   // Black Market state
   private marketSubTab: MarketSubTab = 'market';
@@ -94,7 +118,7 @@ export class Menu {
     // Simulate occasional trader purchases when returning to lobby
     const sale = simulateMarketSales(this.profile);
     if (sale) {
-      this.marketMsg = `SOLD ${sale.soldSkin.name} on Black Market for +${sale.price} coins!`;
+      this.marketMsg = `SOLD ${sale.soldSkin.name} on Black Market for +${sale.price} Strekas!`;
       this.cb.onCoinSound();
     }
     this.marketSeed++;
@@ -105,6 +129,11 @@ export class Menu {
   hide(): void {
     cancelAnimationFrame(this.previewRaf);
     this.previewRaf = 0;
+    if (this.rouletteRaf) {
+      cancelAnimationFrame(this.rouletteRaf);
+      this.rouletteRaf = 0;
+      this.openingCrate = false;
+    }
     if (this.root) {
       this.root.remove();
       this.root = null;
@@ -232,7 +261,7 @@ export class Menu {
             <div class="xp-pill-head"><span>LV. ${p.level}</span><span>${p.xp}/${p.xpNeeded} XP</span></div>
             <div class="xp-bar"><i style="width:${xpPct}%"></i></div>
           </div>
-          <div class="coin-pill"><span class="coin-dot"></span><span>${p.coins}</span></div>
+          <div class="coin-pill" title="Strekas">${strekasIconSvg(18)}<span>${p.coins}</span><small class="streka-unit">STREKAS</small></div>
           <button class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
         </div>
       </div>
@@ -300,6 +329,7 @@ export class Menu {
       this.render();
     });
     this.paintKitIcons();
+    if (this.tab === 'crates') this.paintRouletteIcons();
 
     // Restore scroll positions
     const leftEl = this.root.querySelector<HTMLElement>('.panel');
@@ -331,7 +361,7 @@ export class Menu {
         ? `<span class="badge-equipped">Equipped</span>`
         : owned
           ? `<span class="badge-owned">Unlocked</span>`
-          : `<span class="badge-price ${canBuy ? '' : 'cant'}"><span class="coin-dot" style="width:11px;height:11px;"></span>${k.price}</span>`;
+          : `<span class="badge-price ${canBuy ? '' : 'cant'}">${strekasIconSvg(13)}${k.price}</span>`;
       return `<div class="kit-card ${active ? 'active' : ''}" data-kit="${k.id}">
         <div class="kit-card-head">
           <span class="kit-name" style="color:${active ? '#ffd166' : '#eef1f5'}">${k.name}</span>
@@ -348,37 +378,127 @@ export class Menu {
     return `<div class="kits-grid">${cards}</div>`;
   }
 
+  private ensureIdleRouletteItems(): void {
+    if (this.rouletteItems.length === ROULETTE_TOTAL_CARDS) return;
+    const showcaseIds = [
+      'h_trump',
+      'h_troll',
+      'h_blonde',
+      'h_ghostface',
+      'c_prism',
+      'w_prism',
+      'v_rainbow',
+      'h_crown',
+      'w_gold',
+      'c_violet',
+      'h_helmet',
+      'c_cyan',
+    ];
+    this.rouletteItems = [];
+    for (let i = 0; i < ROULETTE_TOTAL_CARDS; i++) {
+      if (i < showcaseIds.length) {
+        const s = getSkinById(showcaseIds[i]);
+        if (s) {
+          this.rouletteItems.push({
+            kind: 'skin',
+            item: s,
+            isNew: !this.profile.hasSkin(s.id),
+            rarity: s.rarity,
+            label: s.name,
+          });
+          continue;
+        }
+      }
+      this.rouletteItems.push(rollRouletteDecoyDrop(this.profile));
+    }
+  }
+
   private buildCratesHtml(): string {
+    this.ensureIdleRouletteItems();
     const canAfford = this.profile.coins >= CONTRABAND_CRATE_PRICE;
+    const settledWinner = !this.openingCrate && this.lastDrop !== null;
+
+    const cardsHtml = this.rouletteItems
+      .map((drop, idx) => {
+        const meta = RARITY_META[drop.rarity];
+        const isLeg = drop.rarity === 'legendary';
+        const isWin = settledWinner && idx === ROULETTE_WIN_INDEX;
+        const subTag =
+          drop.kind === 'skin'
+            ? drop.item.category === 'head' && isFullFaceMask(drop.item.value)
+              ? 'MASK'
+              : drop.item.category.toUpperCase()
+            : drop.kind === 'coins'
+              ? 'STREKAS'
+              : drop.kind.toUpperCase();
+        return `<div class="roulette-card rarity-${drop.rarity} ${isWin ? 'winner' : ''}" data-ridx="${idx}" style="--rar-col:${meta.color};--rar-bg:${meta.bg};">
+          <div class="rcard-top ${isLeg ? 'rainbow-bar' : ''}" style="${isLeg ? '' : `background:${meta.color}`}"></div>
+          <canvas class="rcard-canvas" data-rcanvas="${idx}" width="88" height="56"></canvas>
+          <div class="rcard-name ${isLeg ? 'rarity-legendary-text' : ''}">${escapeAttr(drop.kind === 'skin' ? drop.item.name : drop.label)}</div>
+          <div class="rcard-sub" style="color:${meta.color}">${meta.label} • ${subTag}</div>
+        </div>`;
+      })
+      .join('');
+
     let revealHtml = '';
     if (this.lastDrop && !this.openingCrate) {
       const meta = RARITY_META[this.lastDrop.rarity];
       const nameClass = this.lastDrop.rarity === 'legendary' ? 'rarity-legendary-text' : '';
-      revealHtml = `<div class="crate-reveal" style="border-color:${meta.color};background:${meta.bg}">
-        <div style="font-size:11px;font-weight:700;letter-spacing:0.14em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${meta.label} Drop</div>
-        <div style="font-size:20px;font-weight:700;margin-top:4px;" class="${nameClass}">${escapeAttr(this.lastDrop.label)}</div>
-        ${this.lastDrop.kind === 'skin' && !this.lastDrop.isNew ? '<div style="font-size:11px;color:#cbd5e1;margin-top:2px;">Added duplicate — sell on Black Market!</div>' : ''}
+      const equipBtn =
+        this.lastDrop.kind === 'skin'
+          ? `<button class="mkt-btn buy" data-equip="${this.lastDrop.item.id}" style="margin-left:10px;">${this.profile.isEquipped(this.lastDrop.item) ? 'Equipped ★' : 'Equip Now'}</button>`
+          : this.lastDrop.kind === 'kit'
+            ? `<button class="mkt-btn buy" data-equip-kit="${this.lastDrop.kitId}" style="margin-left:10px;">Select Kit</button>`
+            : '';
+      revealHtml = `<div class="crate-reveal rarity-pulse-${this.lastDrop.rarity}" style="--rar-col:${meta.color};border-color:${meta.color};background:${meta.bg}">
+        <div class="crate-reveal-main">
+          <div>
+            <div style="font-size:10.5px;font-weight:700;letter-spacing:0.15em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${meta.label} Unboxed</div>
+            <div style="font-size:18px;font-weight:700;margin-top:1px;" class="${nameClass}">${escapeAttr(this.lastDrop.label)}</div>
+            ${this.lastDrop.kind === 'skin' && !this.lastDrop.isNew ? '<div style="font-size:11px;color:#cbd5e1;">Duplicate stored — list or quicksell on Black Market!</div>' : ''}
+          </div>
+          ${equipBtn}
+        </div>
       </div>`;
     }
 
-    return `<div class="crate-panel">
-      <div class="crate-chest ${this.openingCrate ? 'opening' : ''}">
-        <div style="font-family:var(--font-display);font-size:13px;letter-spacing:0.18em;color:#f5b942;font-weight:700;">CONTRABAND</div>
-        <div style="font-size:11px;color:#cbd5e1;letter-spacing:0.1em;">WAR SUPPLY CRATE</div>
-        <div style="width:120px;height:4px;background:#c9973e;border-radius:2px;margin-top:4px;"></div>
+    return `<div class="crate-panel roulette-mode">
+      <div class="crate-head-row">
+        <div>
+          <div class="crate-head-title">CONTRABAND SUPPLY CASE</div>
+          <div class="crate-head-sub">Masks, Stickman &amp; Weapon Finishes, Strekas, XP Boosts &amp; Locked Kits</div>
+        </div>
+        <div class="crate-odds">
+          <span style="color:#4ade80">Common 60%</span>
+          <span style="color:#3b82f6">Rare 25%</span>
+          <span style="color:#a855f7">Epic 12%</span>
+          <span class="rarity-legendary-text">Legendary 3%</span>
+        </div>
       </div>
-      <div style="font-size:13px;color:var(--muted);max-width:380px;">
-        Drops Stickman &amp; Weapon Skins, Coins, XP Boosts, or a chance to unlock a locked Kit.
+
+      <div id="rouletteFrame" class="roulette-frame ${this.openingCrate ? 'spinning' : ''}">
+        <div class="roulette-needle-top"></div>
+        <div id="rouletteNeedle" class="roulette-needle"></div>
+        <div class="roulette-needle-bot"></div>
+        <div class="roulette-edge left"></div>
+        <div class="roulette-edge right"></div>
+        <div id="rouletteViewport" class="roulette-viewport">
+          <div id="rouletteStrip" class="roulette-strip">
+            ${cardsHtml}
+          </div>
+        </div>
       </div>
-      <div class="crate-odds">
-        <span style="color:#4ade80">Common 52%</span>
-        <span style="color:#3b82f6">Rare 28%</span>
-        <span style="color:#a855f7">Epic 14%</span>
-        <span class="rarity-legendary-text">Legendary 6%</span>
+
+      <div class="crate-action-row">
+        <button class="play-btn crate-spin-btn" data-act="open-crate" ${!canAfford || this.openingCrate ? 'disabled' : ''}>
+          ${
+            this.openingCrate
+              ? 'ROLLING CONTRABAND...'
+              : `OPEN CRATE • ${strekasIconSvg(16)} ${CONTRABAND_CRATE_PRICE} STREKAS`
+          }
+        </button>
+        ${!canAfford && !this.openingCrate ? `<div style="font-size:11.5px;color:#f87171;font-weight:600;">Need ${CONTRABAND_CRATE_PRICE - this.profile.coins} more Strekas</div>` : ''}
       </div>
-      <button class="play-btn" data-act="open-crate" style="padding:10px 30px;font-size:15px;" ${!canAfford || this.openingCrate ? 'disabled' : ''}>
-        ${this.openingCrate ? 'UNLOCKING...' : `OPEN CRATE • ${CONTRABAND_CRATE_PRICE} COINS`}
-      </button>
       ${revealHtml}
     </div>`;
   }
@@ -416,7 +536,7 @@ export class Menu {
       </div>
       <div class="skin-lists">
         ${section('color', 'Accent Color')}
-        ${section('head', 'Head Gear')}
+        ${section('head', 'Head Gear & Masks')}
         ${section('visor', 'Optics / Visor')}
         ${section('weapon', 'Weapon Finish')}
       </div>
@@ -444,7 +564,7 @@ export class Menu {
               <span class="market-row-sub">Seller: ${escapeAttr(l.seller)} • ${meta.label}</span>
             </div>
             <div class="market-actions">
-              <span style="color:#f5b942;font-weight:700;font-family:var(--font-mono)">${l.price}</span>
+              <span class="streka-inline">${strekasIconSvg(13)}${l.price}</span>
               <button class="mkt-btn buy" data-mkt-buy="${l.id}" ${canBuy ? '' : 'disabled'}>Buy</button>
             </div>
           </div>`;
@@ -480,7 +600,7 @@ export class Menu {
           return `<div class="market-row" style="border-left-color:${meta.color}">
             <div class="market-row-info">
               <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
-              <span class="market-row-sub">Listed for ${l.price} coins • ${meta.label}</span>
+              <span class="market-row-sub">Listed for ${l.price} Strekas • ${meta.label}</span>
             </div>
             <button class="mkt-btn" data-mkt-cancel="${l.id}">Cancel</button>
           </div>`;
@@ -503,7 +623,7 @@ export class Menu {
             </div>
             <div class="market-actions">
               <span style="font-size:10px;font-weight:700;color:${actCol};letter-spacing:0.06em;">${actLabel}</span>
-              <span style="color:#f5b942;font-weight:700;font-family:var(--font-mono)">${h.price}</span>
+              <span class="streka-inline">${strekasIconSvg(13)}${h.price}</span>
             </div>
           </div>`;
         })
@@ -582,20 +702,36 @@ export class Menu {
       });
     });
 
-    // Contraband Crate open with punchy animation
+    // CS-style Contraband Crate horizontal roulette spin (~4.05s easing deceleration)
     r.querySelector('[data-act="open-crate"]')?.addEventListener('click', () => {
       if (this.openingCrate || this.profile.coins < CONTRABAND_CRATE_PRICE) return;
+      const drop = openContrabandCrate(this.profile);
+      if (!drop) return;
+
       this.openingCrate = true;
-      this.lastDrop = null;
+      this.lastDrop = drop;
+      this.rouletteItems = [];
+      for (let i = 0; i < ROULETTE_TOTAL_CARDS; i++) {
+        this.rouletteItems.push(i === ROULETTE_WIN_INDEX ? drop : rollRouletteDecoyDrop(this.profile));
+      }
+      // Sub-card landing offset (±34px within 114px card) for authentic CS near-edge suspense
+      this.rouletteJitter = (Math.random() * 2 - 1) * 34;
+
       this.cb.onUiSound();
       this.render();
-      window.setTimeout(() => {
-        const drop = openContrabandCrate(this.profile);
-        this.openingCrate = false;
-        this.lastDrop = drop;
-        this.cb.onCoinSound();
-        this.render();
-      }, 650);
+      this.runRouletteAnimation(drop);
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-equip-kit]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const kid = el.dataset.equipKit as KitId;
+        if (this.profile.hasKit(kid)) {
+          this.profile.selectKit(kid);
+          if (this.net.inRoom) this.net.updateMember({ kit: kid });
+          this.cb.onUiSound();
+          this.render();
+        }
+      });
     });
 
     // Collection equip (owned only)
@@ -632,7 +768,7 @@ export class Menu {
     r.querySelectorAll<HTMLElement>('[data-mkt-buy]').forEach((el) => {
       el.addEventListener('click', () => {
         const ok = buyMarketListing(this.profile, el.dataset.mktBuy!);
-        this.marketMsg = ok ? 'Item purchased and added to Collection!' : 'Not enough coins.';
+        this.marketMsg = ok ? 'Item purchased and added to Collection!' : 'Not enough Strekas.';
         ok ? this.cb.onCoinSound() : this.cb.onUiSound();
         this.render();
       });
@@ -660,7 +796,7 @@ export class Menu {
         const item = getSkinById(id);
         const price = Number.isFinite(val) && val >= 10 ? val : item?.price ?? 100;
         if (listPlayerSkin(this.profile, id, price)) {
-          this.marketMsg = `Listed ${item?.name ?? id} for ${price} coins.`;
+          this.marketMsg = `Listed ${item?.name ?? id} for ${price} Strekas.`;
           this.cb.onUiSound();
         }
         this.render();
@@ -676,7 +812,7 @@ export class Menu {
         if (this.profile.removeSkinCopy(id)) {
           this.profile.addCoins(quote.price);
           recordQuicksell(this.profile, id, quote.price);
-          this.marketMsg = `Quicksold ${item.name} for +${quote.price} coins.`;
+          this.marketMsg = `Quicksold ${item.name} for +${quote.price} Strekas.`;
           this.cb.onCoinSound();
         }
         this.render();
@@ -796,6 +932,226 @@ export class Menu {
       ctx.clearRect(0, 0, c.width, c.height);
       drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 24, c.height - 12, '#eef1f5');
     });
+  }
+
+  private paintRouletteIcons(): void {
+    const r = this.root;
+    if (!r) return;
+    const viewport = r.querySelector<HTMLElement>('#rouletteViewport');
+    const strip = r.querySelector<HTMLElement>('#rouletteStrip');
+
+    r.querySelectorAll<HTMLCanvasElement>('.rcard-canvas').forEach((c) => {
+      const idx = Number(c.dataset.rcanvas);
+      const drop = this.rouletteItems[idx];
+      const ctx = c.getContext('2d');
+      if (!ctx || !drop) return;
+      ctx.clearRect(0, 0, c.width, c.height);
+      const cx = c.width / 2;
+      const cy = c.height / 2;
+
+      if (drop.kind === 'coins') {
+        drawStrekasBadge(ctx, cx, cy, 17);
+        return;
+      }
+      if (drop.kind === 'xp') {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.moveTo(0, -16);
+        ctx.lineTo(15, 2);
+        ctx.lineTo(7, 2);
+        ctx.lineTo(7, 15);
+        ctx.lineTo(-7, 15);
+        ctx.lineTo(-7, 2);
+        ctx.lineTo(-15, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+      if (drop.kind === 'kit') {
+        const kit = getKit(drop.kitId as KitId);
+        drawWeaponIcon(ctx, kit.primary, cx, cy, 68, 28, '#f8fafc');
+        return;
+      }
+
+      const item = drop.item;
+      if (item.category === 'weapon') {
+        const col = item.value === 'rainbow' ? '#ff4ecd' : item.value === 'default' ? '#cbd5e1' : item.value;
+        drawWeaponIcon(ctx, 'ar', cx, cy, 68, 26, col);
+        return;
+      }
+      if (item.category === 'color') {
+        ctx.save();
+        ctx.translate(cx, cy);
+        const col = item.value === 'rainbow' ? '#a855f7' : item.value;
+        ctx.fillStyle = col;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(0, -16);
+        ctx.lineTo(15, 0);
+        ctx.lineTo(0, 16);
+        ctx.lineTo(-15, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        if (item.value === 'rainbow') {
+          ctx.fillStyle = '#22d3ee';
+          ctx.beginPath();
+          ctx.arc(-5, -3, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffd44d';
+          ctx.beginPath();
+          ctx.arc(5, 3, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+        return;
+      }
+
+      // Head gear, Masks, or Visors: draw crisp magnified head silhouette
+      if (item.category === 'head' && isFullFaceMask(item.value)) {
+        ctx.save();
+        ctx.translate(cx + 1, cy + 1);
+        ctx.scale(1.9, 1.9);
+        if (item.value === 'blonde_girl') {
+          drawBlondeBackHair(ctx, 0, -1, 1, 0, 0, 0.5);
+        }
+        ctx.fillStyle = '#0b0c0f';
+        ctx.beginPath();
+        ctx.arc(0, -1, 8, 0, Math.PI * 2);
+        ctx.fill();
+        drawStickmanMask(ctx, item.value as HeadGear, 0, -1, 1, 0, 0, 0.5);
+        ctx.restore();
+        return;
+      }
+
+      // Tactical helmet/cap/crown/visor head preview
+      const tempSkin = {
+        ...DEFAULT_SKIN,
+        color: '#f5b942',
+        head: (item.category === 'head' ? item.value : 'none') as HeadGear,
+        visor: (item.category === 'visor' ? item.value : 'none') as VisorGear,
+      };
+      const pose = computePose({
+        x: 0,
+        y: 0,
+        facing: 1,
+        aim: 0,
+        crouch: false,
+        roll: -1,
+        rollDir: 1,
+        runPhase: 0,
+        speed: 0,
+        grounded: true,
+        vy: 0,
+        wall: 0,
+        ladder: false,
+        holster: true,
+        climbPhase: 0,
+        weapon: 'knife',
+        slash: -1,
+        recoil: 0,
+        reload: -1,
+        switching: 0,
+        jumpsUsed: 0,
+        time: 0.6,
+        vx: 0,
+      });
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, c.width, c.height);
+      ctx.clip();
+      ctx.translate(cx - pose.head.x * 2.0, cy + 3 - pose.head.y * 2.0);
+      ctx.scale(2.0, 2.0);
+      drawStickman(ctx, pose, { skin: tempSkin, team: 0 });
+      ctx.restore();
+    });
+
+    // Position strip when idle or settled on a completed winner
+    if (!this.openingCrate && viewport && strip) {
+      const vw = viewport.clientWidth || 560;
+      const idx = this.lastDrop ? ROULETTE_WIN_INDEX : 3;
+      const jitter = this.lastDrop ? this.rouletteJitter : 0;
+      const tx = vw / 2 - (idx * ROULETTE_PITCH + ROULETTE_CARD_W / 2 + jitter);
+      strip.style.transform = `translate3d(${tx.toFixed(2)}px, 0, 0)`;
+    }
+  }
+
+  private runRouletteAnimation(drop: CrateDrop): void {
+    cancelAnimationFrame(this.rouletteRaf);
+    const r = this.root;
+    if (!r) return;
+    const viewport = r.querySelector<HTMLElement>('#rouletteViewport');
+    const strip = r.querySelector<HTMLElement>('#rouletteStrip');
+    const frame = r.querySelector<HTMLElement>('#rouletteFrame');
+    const needle = r.querySelector<HTMLElement>('#rouletteNeedle');
+    if (!viewport || !strip) {
+      this.openingCrate = false;
+      this.render();
+      return;
+    }
+
+    const vw = viewport.clientWidth || 560;
+    const startX = vw / 2 - (1 * ROULETTE_PITCH + ROULETTE_CARD_W / 2);
+    const targetX = vw / 2 - (ROULETTE_WIN_INDEX * ROULETTE_PITCH + ROULETTE_CARD_W / 2 + this.rouletteJitter);
+    const t0 = performance.now();
+    let lastCardIdx = 1;
+    let needleDeflect = 0;
+
+    const step = (now: number) => {
+      if (!this.root || this.tab !== 'crates') {
+        this.openingCrate = false;
+        this.rouletteRaf = 0;
+        return;
+      }
+
+      const u = Math.min(1, (now - t0) / ROULETTE_DURATION_MS);
+      // Smooth quintic deceleration (~4.05s total): fast initial burst, long suspenseful crawl at end
+      const ease = 1 - Math.pow(1 - u, 4.7);
+      const curX = startX + (targetX - startX) * ease;
+      strip.style.transform = `translate3d(${curX.toFixed(2)}px, 0, 0)`;
+
+      const needlePosInStrip = vw / 2 - curX;
+      const cardIdx = Math.floor(needlePosInStrip / ROULETTE_PITCH);
+      if (cardIdx > lastCardIdx) {
+        lastCardIdx = cardIdx;
+        this.cb.onRouletteTick(u);
+        needleDeflect = Math.min(1, (1 - u) * 1.15 + 0.25);
+      }
+
+      needleDeflect *= 0.82;
+      if (needle) {
+        needle.style.transform = `translateX(-50%) rotate(${(-needleDeflect * 7).toFixed(2)}deg)`;
+      }
+
+      // Subtle decaying mechanical shake (zero harsh flashes)
+      if (frame) {
+        const shakeAmp = Math.max(0, 1 - u * 1.25) * 1.45;
+        if (shakeAmp > 0.06) {
+          const sx = (Math.sin(now * 0.09) * shakeAmp).toFixed(2);
+          const sy = (Math.cos(now * 0.12) * shakeAmp * 0.7).toFixed(2);
+          frame.style.transform = `translate3d(${sx}px, ${sy}px, 0)`;
+        } else {
+          frame.style.transform = 'none';
+        }
+      }
+
+      if (u < 1) {
+        this.rouletteRaf = requestAnimationFrame(step);
+      } else {
+        this.rouletteRaf = 0;
+        this.openingCrate = false;
+        if (frame) frame.style.transform = 'none';
+        if (needle) needle.style.transform = 'translateX(-50%)';
+        this.cb.onCrateReveal(drop.rarity);
+        this.render();
+      }
+    };
+
+    this.rouletteRaf = requestAnimationFrame(step);
   }
 
   private startSkinPreview(): void {

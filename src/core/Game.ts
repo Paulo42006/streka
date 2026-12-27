@@ -29,10 +29,11 @@ const FIXED_DT = 1 / 60;
 const HOST_SNAPSHOT_HZ = 24;
 /** Max upstream non-host continuous input send rate when aim/held keys are changing. */
 const CLIENT_INPUT_HZ = 45;
-const COIN_KILL = 22;
-const COIN_HS = 15;
-const COIN_WIN = 85;
-const COIN_MATCH = 35;
+/** Harder-earned Strekas match payouts (crates cost 150 Strekas; ~4–7 rounds per crate). */
+const COIN_KILL = 6;
+const COIN_HS = 4;
+const COIN_WIN = 20;
+const COIN_MATCH = 8;
 const XP_KILL = 35;
 const XP_HS = 20;
 const XP_PICKUP = 15;
@@ -193,6 +194,14 @@ export class Game {
       onCoinSound: () => {
         this.audio.unlock();
         this.audio.coin();
+      },
+      onRouletteTick: (progress) => {
+        this.audio.unlock();
+        this.audio.rouletteTick(progress);
+      },
+      onCrateReveal: (rarity) => {
+        this.audio.unlock();
+        this.audio.crateReveal(rarity);
       },
     });
 

@@ -4,7 +4,8 @@ import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadou
 
 const KEY = 'streka.save.v1';
 
-export const CONTRABAND_CRATE_PRICE = 200;
+export const STARTING_STREKAS = 500;
+export const CONTRABAND_CRATE_PRICE = 150;
 
 export interface MarketListing {
   id: string;
@@ -84,7 +85,7 @@ export function createGuestSaveData(): SaveData {
     version: 1,
     name: `Guest_${Math.floor(100 + Math.random() * 900)}`,
     createdAt: new Date().toISOString(),
-    coins: 250,
+    coins: STARTING_STREKAS,
     xp: 0,
     level: 1,
     unlockedKits: KITS.filter((k) => k.price === 0).map((k) => k.id),
@@ -233,7 +234,7 @@ export class Profile {
       createdAt: payload.createdAt || d.createdAt,
       level: Math.max(1, payload.level || 1),
       xp: Math.max(0, payload.xp || 0),
-      coins: Math.max(0, payload.coins ?? 250),
+      coins: Math.max(0, payload.coins ?? STARTING_STREKAS),
       equipped: { ...DEFAULT_SKIN, ...(payload.equipped ?? {}) },
       kit: validKit,
       mode,

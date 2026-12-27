@@ -1,7 +1,24 @@
 export type Rarity = 'common' | 'rare' | 'epic' | 'legendary';
 export type SkinCategory = 'color' | 'head' | 'visor' | 'weapon';
-export type HeadGear = 'none' | 'bandana' | 'cap' | 'helmet' | 'headset' | 'nvg' | 'beanie' | 'beret' | 'crown';
+export type HeadGear =
+  | 'none'
+  | 'bandana'
+  | 'cap'
+  | 'helmet'
+  | 'headset'
+  | 'nvg'
+  | 'beanie'
+  | 'beret'
+  | 'crown'
+  | 'trollface'
+  | 'ghostface'
+  | 'blonde_girl'
+  | 'trump';
 export type VisorGear = 'none' | 'shades' | 'visor' | 'goggles' | 'cyclops' | 'mono' | 'rainbow_visor';
+
+export function isFullFaceMask(head: HeadGear | string): boolean {
+  return head === 'trollface' || head === 'ghostface' || head === 'blonde_girl' || head === 'trump';
+}
 
 export interface RarityInfo {
   label: string;
@@ -10,11 +27,12 @@ export interface RarityInfo {
   weight: number;
 }
 
+/** Strict Contraband Crate drop weights: 60% Common, 25% Rare, 12% Epic, 3% Legendary. */
 export const RARITY_META: Record<Rarity, RarityInfo> = {
-  common: { label: 'Common', color: '#4ade80', bg: 'rgba(74,222,128,0.12)', weight: 52 },
-  rare: { label: 'Rare', color: '#3b82f6', bg: 'rgba(59,130,246,0.13)', weight: 28 },
-  epic: { label: 'Epic', color: '#a855f7', bg: 'rgba(168,85,247,0.14)', weight: 14 },
-  legendary: { label: 'Legendary', color: '#ffd44d', bg: 'rgba(255,212,77,0.16)', weight: 6 },
+  common: { label: 'Common', color: '#4ade80', bg: 'rgba(74,222,128,0.12)', weight: 60 },
+  rare: { label: 'Rare', color: '#3b82f6', bg: 'rgba(59,130,246,0.13)', weight: 25 },
+  epic: { label: 'Epic', color: '#a855f7', bg: 'rgba(168,85,247,0.14)', weight: 12 },
+  legendary: { label: 'Legendary', color: '#ffd44d', bg: 'rgba(255,212,77,0.16)', weight: 3 },
 };
 
 export interface SkinItem {
@@ -22,9 +40,9 @@ export interface SkinItem {
   name: string;
   category: SkinCategory;
   rarity: Rarity;
-  /** Base market value in coins (0 = free starter item). */
+  /** Base market value in Strekas (0 = free starter item). */
   price: number;
-  /** Hex color for 'color'/'weapon', 'rainbow' for animated legendary, or gear id. */
+  /** Hex color for 'color'/'weapon', 'rainbow' for animated legendary, or gear/mask id. */
   value: string;
 }
 
@@ -52,16 +70,20 @@ export const SKIN_ITEMS: SkinItem[] = [
   { id: 'c_magenta', name: 'Laser Magenta', category: 'color', rarity: 'epic', price: 290, value: '#ff3ec8' },
   { id: 'c_prism', name: 'Prismatic Overdrive', category: 'color', rarity: 'legendary', price: 650, value: 'rainbow' },
 
-  // Head gear (existing IDs preserved)
+  // Head gear & Equippable Masks (existing IDs preserved + 4 new masks)
   { id: 'h_none', name: 'Bare', category: 'head', rarity: 'common', price: 0, value: 'none' },
   { id: 'h_bandana', name: 'Bandana', category: 'head', rarity: 'common', price: 0, value: 'bandana' },
   { id: 'h_cap', name: 'Field Cap', category: 'head', rarity: 'common', price: 110, value: 'cap' },
   { id: 'h_beanie', name: 'Scout Beanie', category: 'head', rarity: 'common', price: 105, value: 'beanie' },
   { id: 'h_headset', name: 'Comms Headset', category: 'head', rarity: 'rare', price: 165, value: 'headset' },
   { id: 'h_beret', name: 'Spec-Ops Beret', category: 'head', rarity: 'rare', price: 190, value: 'beret' },
+  { id: 'h_ghostface', name: 'Ghostface Mask', category: 'head', rarity: 'rare', price: 220, value: 'ghostface' },
   { id: 'h_helmet', name: 'Combat Helmet', category: 'head', rarity: 'epic', price: 260, value: 'helmet' },
+  { id: 'h_blonde', name: 'Blonde Girl', category: 'head', rarity: 'epic', price: 340, value: 'blonde_girl' },
+  { id: 'h_troll', name: 'Trollface Mask', category: 'head', rarity: 'epic', price: 380, value: 'trollface' },
   { id: 'h_nvg', name: 'Ops Helmet + NVG', category: 'head', rarity: 'legendary', price: 540, value: 'nvg' },
   { id: 'h_crown', name: 'Apex Crown', category: 'head', rarity: 'legendary', price: 620, value: 'crown' },
+  { id: 'h_trump', name: 'Trump Mask', category: 'head', rarity: 'legendary', price: 680, value: 'trump' },
 
   // Visors / Optics (existing IDs preserved)
   { id: 'v_none', name: 'None', category: 'visor', rarity: 'common', price: 0, value: 'none' },
@@ -108,7 +130,8 @@ export function getSkinById(id: string): SkinItem | undefined {
 }
 
 export function randomSkin(): SkinLoadout {
-  const by = (c: SkinCategory) => SKIN_ITEMS.filter((s) => s.category === c && s.value !== 'rainbow');
+  const by = (c: SkinCategory) =>
+    SKIN_ITEMS.filter((s) => s.category === c && s.value !== 'rainbow' && !isFullFaceMask(s.value));
   const pickOne = (c: SkinCategory) => {
     const list = by(c);
     return list[Math.floor(Math.random() * list.length)].value;

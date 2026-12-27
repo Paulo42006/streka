@@ -21,7 +21,7 @@ create table if not exists public.profiles (
   username_lower text generated always as (lower(username)) stored unique,
   level integer not null default 1 check (level >= 1),
   xp integer not null default 0 check (xp >= 0),
-  coins integer not null default 250 check (coins >= 0),
+  coins integer not null default 500 check (coins >= 0),
   equipped jsonb not null default '{"color":"#ff3b47","head":"bandana","visor":"none","weapon":"default"}'::jsonb,
   selected_kit text not null default 'assault',
   created_at timestamptz not null default now(),
@@ -52,7 +52,7 @@ create table if not exists public.player_stats (
 -- ----------------------------------------------------------------------------
 create table if not exists public.player_inventory (
   user_id uuid primary key references public.profiles(id) on delete cascade,
-  strekas integer not null default 250 check (strekas >= 0),
+  strekas integer not null default 500 check (strekas >= 0),
   unlocked_kits text[] not null default array['assault','flanker']::text[],
   unlocked_skins text[] not null default array[
     'c_crimson','c_cobalt','c_amber','c_lime','c_violet','c_white',

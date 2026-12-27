@@ -198,6 +198,35 @@ export class AudioSys {
     this.tone(d, 1760, 1760, 0.12, 0.25, 'square', 0.06);
   }
 
+  /** Subtle mechanical ratchet click as a crate roulette tile crosses the center marker. */
+  rouletteTick(progress: number): void {
+    const d = this.out(0.16, 0);
+    if (!d) return;
+    const f = 880 + (1 - Math.min(1, progress)) * 520;
+    this.tone(d, f, f * 0.74, 0.024, 0.34, 'triangle');
+  }
+
+  /** Clean celebratory chord scaled to drop rarity on roulette landing. */
+  crateReveal(rarity: 'common' | 'rare' | 'epic' | 'legendary'): void {
+    const d = this.out(0.34, 0);
+    if (!d) return;
+    if (rarity === 'legendary') {
+      this.tone(d, 587, 587, 0.09, 0.32, 'triangle', 0);
+      this.tone(d, 880, 880, 0.11, 0.32, 'triangle', 0.07);
+      this.tone(d, 1175, 1175, 0.14, 0.34, 'triangle', 0.14);
+      this.tone(d, 1760, 1760, 0.26, 0.32, 'sine', 0.21);
+    } else if (rarity === 'epic') {
+      this.tone(d, 523, 523, 0.09, 0.3, 'triangle', 0);
+      this.tone(d, 784, 784, 0.12, 0.3, 'triangle', 0.08);
+      this.tone(d, 1046, 1046, 0.22, 0.3, 'triangle', 0.16);
+    } else if (rarity === 'rare') {
+      this.tone(d, 587, 587, 0.08, 0.28, 'triangle', 0);
+      this.tone(d, 880, 880, 0.18, 0.28, 'triangle', 0.08);
+    } else {
+      this.tone(d, 660, 740, 0.12, 0.25, 'triangle', 0);
+    }
+  }
+
   woodBreak(vol: number, pan: number): void {
     const d = this.out(vol * 0.65, pan);
     if (!d) return;
