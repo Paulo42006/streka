@@ -132,6 +132,12 @@ export class Match {
     return best;
   }
 
+  forceEnd(world: World): void {
+    if (this.phase === 'ended') return;
+    this.timeLeft = 0;
+    this.end(world);
+  }
+
   private end(world: World): void {
     this.phase = 'ended';
     this.endT = 0;

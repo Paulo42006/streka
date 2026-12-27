@@ -909,10 +909,24 @@ export class World {
   private triggerNuke(caller: Stickman): void {
     caller.hasNuke = false;
     caller.killStreak = 0;
-    this.emit({ type: 'nukecalled', callerId: caller.id, callerName: caller.name });
+    this.spawnNukeStrike(caller.id, caller.name);
+  }
+
+  /** Admin God-Mode Nuke strike (`callerId = -1` strikes all alive players in the arena). */
+  adminTriggerNuke(): void {
+    this.spawnNukeStrike(-1, 'ADMIN');
+  }
+
+  /** Admin God-Mode immediate round end. */
+  adminForceEndRound(): void {
+    this.match.forceEnd(this);
+  }
+
+  private spawnNukeStrike(callerId: number, callerName: string): void {
+    this.emit({ type: 'nukecalled', callerId, callerName });
 
     const bombCount = 9;
-    const others = this.players.filter((s) => s.alive && s.id !== caller.id);
+    const others = this.players.filter((s) => s.alive && s.id !== callerId);
     for (let i = 0; i < bombCount; i++) {
       const spanX = 160 + ((this.map.width - 320) * i) / (bombCount - 1);
       // Mix wide arena carpet-bombing with precision warheads aimed over live enemies
@@ -927,7 +941,7 @@ export class World {
         vx,
         vy,
         rot: Math.atan2(vy, vx),
-        callerId: caller.id,
+        callerId,
         delay: 0.06 + i * 0.095,
         isFinal: i === bombCount - 1,
       });

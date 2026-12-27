@@ -7,6 +7,8 @@ const PORT = Number(process.env.PORT) || 3001;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+/** Supabase auth UUID of the single admin account (Paulo42006). Admin features fail closed when unset. */
+const ADMIN_USER_ID = (process.env.ADMIN_USER_ID || '').trim().toLowerCase();
 const MAX_ROOM_PLAYERS = 6;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -21,6 +23,102 @@ app.get('/health', (_req, res) => {
     onlineUsers: userSockets.size,
     uptimeSec: Math.round(process.uptime()),
   });
+});
+
+// ----------------------------------------------------------------------------
+// Admin auth: every admin HTTP route + socket event re-verifies the caller's Supabase JWT
+// against ADMIN_USER_ID (results cached briefly per token, never beyond the JWT's own expiry).
+// ----------------------------------------------------------------------------
+/** @type {Map<string, { ok: boolean; until: number }>} */
+const adminTokenCache = new Map();
+
+function jwtExpMs(token) {
+  try {
+    const part = token.split('.')[1];
+    if (!part) return 0;
+    const json = JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    return typeof json.exp === 'number' ? json.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function verifyAdminToken(token) {
+  if (!ADMIN_USER_ID || !SUPABASE_URL || !SUPABASE_KEY) return false;
+  if (typeof token !== 'string' || token.length < 20 || token.length > 4096) return false;
+  const now = Date.now();
+  const cached = adminTokenCache.get(token);
+  if (cached && cached.until > now) return cached.ok;
+
+  let ok = false;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { Authorization: `Bearer ${token}`, apikey: SUPABASE_KEY },
+    });
+    if (resp.ok) {
+      const user = await resp.json();
+      ok = Boolean(user && String(user.id).toLowerCase() === ADMIN_USER_ID);
+    }
+  } catch {
+    ok = false;
+  }
+
+  let until = now + (ok ? 60_000 : 10_000);
+  const exp = jwtExpMs(token);
+  if (exp) until = Math.min(until, exp);
+  if (adminTokenCache.size > 200) adminTokenCache.clear();
+  adminTokenCache.set(token, { ok, until });
+  return ok;
+}
+
+function buildAdminStats() {
+  const inRoom = new Set();
+  const roomList = [...rooms.values()].map((r) => ({
+    code: r.code,
+    mode: r.mode,
+    map: r.map,
+    duration: r.duration || 60,
+    inMatch: r.inMatch,
+    fillBots: r.fillBots,
+    players: r.members.map((m) => {
+      inRoom.add(m.socketId);
+      const ident = socketIdentity.get(m.socketId);
+      return {
+        socketId: m.socketId,
+        userId: ident?.userId ?? null,
+        callsign: m.name,
+        isGuest: !ident,
+        level: m.level,
+        ping: m.ping ?? 0,
+        kit: m.kit,
+        kills: m.kills ?? 0,
+        hp: typeof m.hp === 'number' ? m.hp : null,
+        isHost: m.socketId === r.hostId,
+        spectator: Boolean(m.spectator),
+      };
+    }),
+  }));
+  const idlePlayers = [];
+  for (const [sid, ident] of socketIdentity) {
+    if (!inRoom.has(sid)) idlePlayers.push({ socketId: sid, userId: ident.userId, callsign: ident.username });
+  }
+  return {
+    onlinePlayers: io.engine.clientsCount,
+    activeRooms: rooms.size,
+    rooms: roomList,
+    idlePlayers,
+  };
+}
+
+app.get('/admin/stats', async (req, res) => {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!(await verifyAdminToken(token))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json(buildAdminStats());
 });
 
 const httpServer = createServer(app);
@@ -128,12 +226,52 @@ function serializeRoom(room) {
       skin: m.skin,
       ready: m.ready,
       isHost: m.socketId === room.hostId,
+      spectator: Boolean(m.spectator),
     })),
   };
 }
 
 function broadcastRoom(room) {
   io.to(room.code).emit('room_update', serializeRoom(room));
+}
+
+/** Adds a member to a room (admin paths bypass code/lock/cap). Mid-match joiners spectate the live match. */
+function addMemberToRoom(sock, room, member, announce = true) {
+  if (room.inMatch) member.spectator = true;
+  room.members.push(member);
+  sock.data.roomCode = room.code;
+  sock.join(room.code);
+  if (announce) {
+    io.to(room.code).emit('chat_message', {
+      level: 0,
+      author: 'SYSTEM',
+      text: `${member.name} [Lv. ${member.level}] joined the room.`,
+      system: true,
+    });
+  }
+  broadcastRoom(room);
+  if (room.inMatch && room.matchInfo) {
+    sock.emit('match_started', { room: serializeRoom(room), ...room.matchInfo });
+  }
+}
+
+function resetRoomAfterMatch(room) {
+  room.inMatch = false;
+  room.matchInfo = null;
+  for (const m of room.members) {
+    if (!m.stickySpectate) m.spectator = false;
+  }
+}
+
+function sanitizeMember(socket, payload, fallbackName) {
+  return {
+    socketId: socket.id,
+    name: String(payload?.name || fallbackName || 'Player_1').slice(0, 14),
+    level: Math.max(1, Number(payload?.level) || 1),
+    kit: String(payload?.kit || 'assault'),
+    skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+    ready: true,
+  };
 }
 
 function removeFromRoom(socket, reason = 'left') {
@@ -156,7 +294,7 @@ function removeFromRoom(socket, reason = 'left') {
 
   if (wasHost && room.inMatch) {
     // Host was running the active match simulation; cleanly return remaining players to room lobby
-    room.inMatch = false;
+    resetRoomAfterMatch(room);
     room.hostId = room.members[0].socketId;
     io.to(code).emit('match_aborted', { reason: 'Host disconnected. Returned to room lobby.' });
     broadcastRoom(room);
@@ -171,7 +309,15 @@ function removeFromRoom(socket, reason = 'left') {
     io.to(code).emit('chat_message', {
       level: 0,
       author: 'SYSTEM',
-      text: `${member.name} ${reason === 'disconnect' ? 'disconnected' : 'left the room'}.`,
+      text: `${member.name} ${
+        reason === 'disconnect'
+          ? 'disconnected'
+          : reason === 'kicked'
+            ? 'was removed by an admin'
+            : reason === 'moved'
+              ? 'was moved to another room'
+              : 'left the room'
+      }.`,
       system: true,
     });
   }
@@ -381,10 +527,11 @@ io.on('connection', (socket) => {
     if (!room || room.hostId !== socket.id) return;
     room.inMatch = true;
     const resolvedMap = String(payload?.resolvedMap || room.map);
+    room.matchInfo = { resolvedMap, roster: payload?.roster || [] };
     io.to(room.code).emit('match_started', {
       room: serializeRoom(room),
       resolvedMap,
-      roster: payload?.roster || [],
+      roster: room.matchInfo.roster,
     });
     broadcastRoom(room);
   });
@@ -392,7 +539,7 @@ io.on('connection', (socket) => {
   socket.on('end_match_lobby', () => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || room.hostId !== socket.id) return;
-    room.inMatch = false;
+    resetRoomAfterMatch(room);
     io.to(room.code).emit('return_to_room', serializeRoom(room));
     broadcastRoom(room);
   });
@@ -431,6 +578,119 @@ io.on('connection', (socket) => {
       text,
       color: msg?.color || '#f5b942',
     });
+  });
+
+  // Lightweight per-member telemetry for the admin Live Rooms view (stored only, never broadcast)
+  socket.on('client_telemetry', (payload) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room) return;
+    const m = room.members.find((x) => x.socketId === socket.id);
+    if (!m) return;
+    m.ping = Math.max(0, Math.min(5000, Math.round(Number(payload?.ping) || 0)));
+    m.kills = Math.max(0, Math.min(9999, Math.round(Number(payload?.kills) || 0)));
+    m.hp = typeof payload?.hp === 'number' ? Math.max(0, Math.min(250, Math.round(payload.hp))) : null;
+  });
+
+  // --------------------------------------------------------------------------
+  // ADMIN / GOD MODE EVENTS — each event re-verifies the Supabase JWT against ADMIN_USER_ID
+  // --------------------------------------------------------------------------
+  const onAdmin = (event, handler) => {
+    socket.on(event, async (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      const ok = await verifyAdminToken(payload?.accessToken);
+      if (!ok) {
+        reply({ ok: false, error: 'Forbidden' });
+        return;
+      }
+      try {
+        reply((await handler(payload || {})) ?? { ok: true });
+      } catch (err) {
+        reply({ ok: false, error: String(err?.message || err) });
+      }
+    });
+  };
+
+  onAdmin('admin:join_room', (p) => {
+    const code = String(p.roomCode || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) throw new Error('Room not found.');
+    if (socket.data.roomCode === code) return { ok: true, room: serializeRoom(room) };
+    removeFromRoom(socket, 'left');
+    const member = sanitizeMember(socket, p, 'Admin');
+    member.spectator = Boolean(p.spectate);
+    member.stickySpectate = Boolean(p.spectate);
+    addMemberToRoom(socket, room, member, !p.spectate);
+    return { ok: true, room: serializeRoom(room) };
+  });
+
+  onAdmin('admin:move_player', (p) => {
+    const target = io.sockets.sockets.get(String(p.targetSocketId || ''));
+    if (!target) throw new Error('Target player is not connected.');
+    const rawDest = String(p.destinationRoomCode || 'ME').trim().toUpperCase();
+    const destCode = rawDest === 'ME' ? socket.data.roomCode : rawDest;
+    if (!destCode) throw new Error('Join or create a room first to pull players to you.');
+    const dest = rooms.get(destCode);
+    if (!dest) throw new Error('Destination room not found.');
+    if (target.data.roomCode === destCode) return { ok: true };
+
+    const prevRoom = rooms.get(target.data.roomCode);
+    const prev = prevRoom?.members.find((m) => m.socketId === target.id);
+    const ident = socketIdentity.get(target.id);
+    removeFromRoom(target, 'moved');
+    const member = prev
+      ? { socketId: target.id, name: prev.name, level: prev.level, kit: prev.kit, skin: prev.skin, ready: true }
+      : sanitizeMember(target, {}, ident?.username || 'Player');
+    // Tell the target first so it leaves any running match before the destination's match_started arrives
+    target.emit('admin_moved', { room: serializeRoom(dest), reason: `Moved to room ${dest.code} by an admin.` });
+    addMemberToRoom(target, dest, member);
+    return { ok: true };
+  });
+
+  onAdmin('admin:kick_player', (p) => {
+    const reason = String(p.reason || 'Removed by an admin.').slice(0, 120);
+    const targets = new Map();
+    const bySocket = io.sockets.sockets.get(String(p.targetSocketId || ''));
+    if (bySocket) targets.set(bySocket.id, bySocket);
+    const userSet = p.targetUserId ? userSockets.get(String(p.targetUserId)) : null;
+    if (userSet) {
+      for (const sid of userSet) {
+        const s = io.sockets.sockets.get(sid);
+        if (s) targets.set(sid, s);
+      }
+    }
+    targets.delete(socket.id);
+    for (const t of targets.values()) {
+      t.emit('admin_kicked', { reason });
+      removeFromRoom(t, 'kicked');
+    }
+    return { ok: true, kicked: targets.size };
+  });
+
+  onAdmin('admin:announce', (p) => {
+    const message = String(p.message || '').trim().slice(0, 160);
+    if (!message) throw new Error('Message is empty.');
+    const code = String(p.roomCode || 'ALL').trim().toUpperCase();
+    if (code === 'ALL') io.emit('admin_announce', { message });
+    else if (rooms.has(code)) io.to(code).emit('admin_announce', { message });
+    else throw new Error('Room not found.');
+    return { ok: true };
+  });
+
+  const relayMatchCmd = (p, cmd) => {
+    const room = rooms.get(String(p.roomCode || '').trim().toUpperCase());
+    if (!room) throw new Error('Room not found.');
+    if (!room.inMatch) throw new Error('Room is not in a live match.');
+    io.to(room.hostId).emit('admin_match_cmd', { cmd });
+    return { ok: true };
+  };
+  onAdmin('admin:trigger_nuke', (p) => relayMatchCmd(p, 'nuke'));
+  onAdmin('admin:force_end_round', (p) => relayMatchCmd(p, 'end_round'));
+
+  // Ask a target account's open clients to re-hydrate from Supabase after an admin edit
+  onAdmin('admin:refresh_user', (p) => {
+    const set = userSockets.get(String(p.targetUserId || ''));
+    if (set) for (const sid of set) io.to(sid).emit('admin_refresh_profile');
+    return { ok: true };
   });
 
   socket.on('disconnect', () => {

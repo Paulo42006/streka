@@ -366,6 +366,18 @@ export class HUD {
         ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 42);
       }
       ctx.restore();
+    } else if (!local && spectateName) {
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(10,12,16,0.82)';
+      ctx.fillRect(cssW / 2 - 175, cssH - 64, 350, 34);
+      ctx.strokeStyle = 'rgba(245,185,66,0.55)';
+      ctx.strokeRect(cssW / 2 - 175, cssH - 64, 350, 34);
+      ctx.font = '700 12.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#fde68a';
+      ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 46.5);
+      ctx.restore();
     }
 
     if (showCrosshair && local && local.alive && world.match.phase !== 'ended') {

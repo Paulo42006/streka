@@ -127,12 +127,19 @@ async function loadAndHydrateAccount(
   accessToken: string,
   profile: Profile,
 ): Promise<AccountSummary> {
-  // Fetch profile, stats, and inventory in parallel
-  const [profRes, statsRes, invRes] = await Promise.all([
+  // Fetch profile, stats, inventory, and optional ban status in parallel
+  const [profRes, statsRes, invRes, banRes] = await Promise.all([
     sb.from('profiles').select('*').eq('id', userId).maybeSingle(),
     sb.from('player_stats').select('*').eq('user_id', userId).maybeSingle(),
     sb.from('player_inventory').select('*').eq('user_id', userId).maybeSingle(),
+    sb.from('player_bans').select('reason').eq('user_id', userId).maybeSingle(),
   ]);
+
+  if (!banRes.error && banRes.data) {
+    const reason = String((banRes.data as { reason?: string }).reason || '').trim();
+    await sb.auth.signOut();
+    throw new Error(reason ? `Account suspended: ${reason}` : 'This account has been suspended.');
+  }
 
   if (profRes.error) {
     console.error('[Streka Supabase] Failed to load profiles row:', profRes.error);

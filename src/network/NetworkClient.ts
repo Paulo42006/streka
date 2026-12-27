@@ -27,6 +27,7 @@ export interface OnlineMember {
   skin: SkinLoadout;
   ready: boolean;
   isHost: boolean;
+  spectator?: boolean;
 }
 
 export interface OnlineRoom {
@@ -150,6 +151,11 @@ export interface NetworkHandlers {
   onReturnToRoom?: (room: OnlineRoom) => void;
   onPlayerLeft?: (socketId: string) => void;
   onDisconnect?: (reason: string) => void;
+  onAdminAnnounce?: (message: string) => void;
+  onAdminKicked?: (reason: string) => void;
+  onAdminMoved?: (data: { room: OnlineRoom; reason: string }) => void;
+  onAdminMatchCmd?: (cmd: 'nuke' | 'end_round') => void;
+  onAdminRefreshProfile?: () => void;
 }
 
 export interface SocialHandlers {
@@ -250,6 +256,27 @@ export class NetworkClient {
       this.handlers.onReturnToRoom?.(room);
     });
     s.on('player_left', (data: { socketId: string }) => this.handlers.onPlayerLeft?.(data.socketId));
+    s.on('admin_announce', (data: { message?: string }) => {
+      if (data?.message) this.handlers.onAdminAnnounce?.(data.message);
+    });
+    s.on('admin_kicked', (data: { reason?: string }) => {
+      this.room = null;
+      this.handlers.onAdminKicked?.(data?.reason || 'Removed by an admin.');
+    });
+    s.on('admin_moved', (data: { room?: OnlineRoom; reason?: string }) => {
+      if (data?.room) {
+        this.room = data.room;
+        this.handlers.onAdminMoved?.({ room: data.room, reason: data.reason || 'Moved to another room by an admin.' });
+      }
+    });
+    s.on('admin_match_cmd', (data: { cmd?: 'nuke' | 'end_round' }) => {
+      if (data?.cmd === 'nuke' || data?.cmd === 'end_round') {
+        this.handlers.onAdminMatchCmd?.(data.cmd);
+      }
+    });
+    s.on('admin_refresh_profile', () => {
+      this.handlers.onAdminRefreshProfile?.();
+    });
 
     // Social Presence & Real-Time 1-on-1 DM events
     s.on('presence_update', (data: { userId: string; online: boolean }) => {
@@ -441,6 +468,89 @@ export class NetworkClient {
   sendChat(msg: ChatMessage): void {
     if (this.inRoom) {
       this.socket?.emit('chat_message', msg);
+    }
+  }
+
+  sendTelemetry(ping: number, kills: number, hp: number | null): void {
+    if (this.inRoom) {
+      this.socket?.emit('client_telemetry', { ping, kills, hp });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Admin / God Mode Socket Actions (Server re-verifies JWT on every call)
+  // --------------------------------------------------------------------------
+
+  private async emitAdmin<T extends { ok: boolean; error?: string }>(
+    event: string,
+    payload: Record<string, unknown>,
+  ): Promise<T> {
+    const s = await this.ensureSocket();
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('Admin command timed out.')), 5000);
+      s.emit(event, payload, (res: T) => {
+        clearTimeout(timer);
+        if (res?.ok) resolve(res);
+        else reject(new Error(res?.error || 'Admin command rejected.'));
+      });
+    });
+  }
+
+  async adminJoinRoom(
+    accessToken: string,
+    payload: {
+      roomCode: string;
+      spectate?: boolean;
+      name: string;
+      level: number;
+      kit: KitId;
+      skin: SkinLoadout;
+    },
+  ): Promise<OnlineRoom> {
+    const res = await this.emitAdmin<{ ok: boolean; room?: OnlineRoom; error?: string }>('admin:join_room', {
+      accessToken,
+      ...payload,
+    });
+    if (!res.room) throw new Error('Failed to join room.');
+    this.room = res.room;
+    this.handlers.onRoomUpdate?.(res.room);
+    return res.room;
+  }
+
+  async adminMovePlayer(accessToken: string, targetSocketId: string, destinationRoomCode: string): Promise<void> {
+    await this.emitAdmin('admin:move_player', { accessToken, targetSocketId, destinationRoomCode });
+  }
+
+  async adminKickPlayer(
+    accessToken: string,
+    target: { targetSocketId?: string; targetUserId?: string },
+    reason: string,
+  ): Promise<number> {
+    const res = await this.emitAdmin<{ ok: boolean; kicked?: number; error?: string }>('admin:kick_player', {
+      accessToken,
+      ...target,
+      reason,
+    });
+    return Number(res.kicked ?? 0);
+  }
+
+  async adminAnnounce(accessToken: string, roomCode: string, message: string): Promise<void> {
+    await this.emitAdmin('admin:announce', { accessToken, roomCode, message });
+  }
+
+  async adminTriggerNuke(accessToken: string, roomCode: string): Promise<void> {
+    await this.emitAdmin('admin:trigger_nuke', { accessToken, roomCode });
+  }
+
+  async adminForceEndRound(accessToken: string, roomCode: string): Promise<void> {
+    await this.emitAdmin('admin:force_end_round', { accessToken, roomCode });
+  }
+
+  async adminRefreshUser(accessToken: string, targetUserId: string): Promise<void> {
+    try {
+      await this.emitAdmin('admin:refresh_user', { accessToken, targetUserId });
+    } catch {
+      /* target user may be offline */
     }
   }
 

@@ -6,6 +6,7 @@ import {
   fetchFriendships,
   fetchUnreadCounts,
   flushCloudProfileSync,
+  getSupabase,
   isSupabaseConfigured,
   loginWithUsername,
   logoutAccount,
@@ -177,6 +178,40 @@ export class SocialPanel {
     await Promise.all([this.refreshFriends(), this.refreshUnreadCounts()]);
     this.cb.onAccountChanged();
     this.cb.onRender();
+  }
+
+  /** Returns the latest Supabase JWT access token (refreshing cached token if Supabase rotated it). */
+  async getFreshAccessToken(): Promise<string> {
+    const sb = getSupabase();
+    if (sb) {
+      const { data } = await sb.auth.getSession();
+      const tok = data.session?.access_token;
+      if (tok) {
+        if (this.account) this.account.accessToken = tok;
+        return tok;
+      }
+    }
+    return this.account?.accessToken ?? '';
+  }
+
+  /** Re-hydrates profile from Supabase after a live admin grant or ban update. */
+  async rehydrateFromCloud(): Promise<void> {
+    if (this.profile.isGuest || !this.account) return;
+    const restored = await restoreAccountSession(this.profile);
+    if (restored) {
+      this.account = restored;
+      this.cb.onAccountChanged();
+      this.cb.onRender();
+    } else {
+      // Session invalidated or account suspended
+      this.unsubRealtime?.();
+      this.unsubRealtime = null;
+      this.account = null;
+      this.net.clearSocialIdentity();
+      this.profile.enterGuestMode();
+      this.cb.onAccountChanged();
+      this.cb.onRender();
+    }
   }
 
   async refreshFriends(): Promise<void> {

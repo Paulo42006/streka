@@ -23,8 +23,9 @@ The server listens on `http://localhost:3001` by default and exposes `GET /healt
    - **Start Command:** `npm start`
 4. Add environment variables:
    - `CLIENT_ORIGIN`: your frontend URL (e.g. `https://streka.pages.dev`), or `*` while testing.
-   - `SUPABASE_URL` *(optional, recommended)*: your Supabase project URL (`https://<ref>.supabase.co`) to validate user JWTs on `presence_identify`.
-   - `SUPABASE_ANON_KEY` *(optional, recommended)*: your Supabase anon/public key (or `SUPABASE_SERVICE_ROLE_KEY`).
+   - `SUPABASE_URL`: your Supabase project URL (`https://<ref>.supabase.co`), used to validate user & admin JWTs.
+   - `SUPABASE_ANON_KEY`: your Supabase anon/public key (or `SUPABASE_SERVICE_ROLE_KEY`).
+   - `ADMIN_USER_ID`: your `Paulo42006` Supabase Auth user UUID (`<MY_PAULO42006_UUID>`), required to unlock `/admin/stats` and `admin:*` God-Mode socket commands.
    - (`PORT` is injected automatically by Render.)
 5. Verify `https://<your-render-service>.onrender.com/health` returns `{"ok":true,...}`.
 

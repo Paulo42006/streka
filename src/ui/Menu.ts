@@ -29,7 +29,8 @@ import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient } from '../network/NetworkClient';
-import { flushCloudProfileSync } from '../services/supabase';
+import { isAdminAccount } from '../services/admin';
+import { flushCloudProfileSync, type AccountSummary } from '../services/supabase';
 import { SocialPanel } from './SocialPanel';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
@@ -41,6 +42,8 @@ export interface MenuCallbacks {
   onCoinSound: () => void;
   onRouletteTick: (progress: number) => void;
   onCrateReveal: (rarity: Rarity) => void;
+  onOpenAdmin?: () => void;
+  onIdentityChanged?: () => void;
 }
 
 const ROULETTE_TOTAL_CARDS = 46;
@@ -96,9 +99,28 @@ export class Menu {
         if (this.visible) this.render();
       },
       onUiSound: () => this.cb.onUiSound(),
-      onAccountChanged: () => ensureMarketListings(this.profile),
+      onAccountChanged: () => {
+        ensureMarketListings(this.profile);
+        this.cb.onIdentityChanged?.();
+      },
     });
     void this.social.init();
+  }
+
+  getAccount(): AccountSummary | null {
+    return this.social.account;
+  }
+
+  isAdmin(): boolean {
+    return isAdminAccount(this.social.account, this.profile.isGuest);
+  }
+
+  getFreshAccessToken(): Promise<string> {
+    return this.social.getFreshAccessToken();
+  }
+
+  async rehydrateAccount(): Promise<void> {
+    await this.social.rehydrateFromCloud();
   }
 
   setRoomMessage(msg: string): void {
@@ -225,7 +247,7 @@ export class Menu {
             .map(
               (m) => `<div class="room-player-row">
                 <span><span class="chat-lv">[Lv.${m.level}]</span> ${escapeAttr(m.name)}</span>
-                <span class="mode-tag" style="color:${m.isHost ? '#f5b942' : '#4ade80'}">${m.isHost ? 'HOST' : 'READY'}</span>
+                <span class="mode-tag" style="color:${m.isHost ? '#f5b942' : m.spectator ? '#38bdf8' : '#4ade80'}">${m.isHost ? 'HOST' : m.spectator ? 'SPEC' : 'READY'}</span>
               </div>`,
             )
             .join('')}
@@ -264,6 +286,7 @@ export class Menu {
           <div class="brand-sub">2D Tactical Stickman Shooter</div>
         </div>
         <div class="top-right-bar">
+          ${this.isAdmin() ? `<button type="button" class="dev-pill-btn" data-act="open-dev" title="Developer &amp; God Mode Console (F9)">⚙ DEV</button>` : ''}
           ${this.social.renderTopBarAccountHtml()}
           <div class="xp-pill">
             <div class="xp-pill-head"><span>LV. ${p.level}</span><span>${p.xp}/${p.xpNeeded} XP</span></div>
@@ -994,6 +1017,12 @@ export class Menu {
       this.profile.data.muted = muted;
       this.profile.save();
       this.render();
+    });
+
+    r.querySelector('[data-act="open-dev"]')?.addEventListener('click', () => {
+      if (!this.isAdmin()) return;
+      this.cb.onUiSound();
+      this.cb.onOpenAdmin?.();
     });
 
     r.querySelector('[data-act="play"]')?.addEventListener('click', () => {

@@ -20,7 +20,9 @@ import {
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { NetworkClient, type MatchRosterEntry, type NetWorldSnapshot, type OnlineRoom } from '../network/NetworkClient';
+import { SessionTracker } from '../services/analytics';
 import { persistOnlineMatchStats } from '../services/supabase';
+import { AdminPanel } from '../ui/AdminPanel';
 import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
@@ -126,6 +128,9 @@ export class Game {
   private ragdolls: Ragdoll[] = [];
   private hud: HUD;
   private menu: Menu;
+  private adminPanel: AdminPanel;
+  private tracker: SessionTracker;
+  private telemetryTimer = 0;
   private chat: Chat;
   private pickupXp = 0;
   private matchStartedAt = 0;
@@ -188,6 +193,10 @@ export class Game {
 
     this.input = new Input(canvas);
     this.input.onEscape = () => {
+      if (this.adminPanel?.isOpen) {
+        this.adminPanel.close();
+        return;
+      }
       if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
       else if (this.state === 'paused') this.resume();
     };
@@ -202,7 +211,7 @@ export class Game {
       getPlayerLevel: () => this.profile.level,
       onTypingChange: (typing) => {
         if (this.state === 'playing') {
-          this.input.enabled = !typing;
+          this.input.enabled = !typing && !this.adminPanel?.isOpen;
         }
       },
       onSend: (msg) => {
@@ -236,6 +245,41 @@ export class Game {
       onCrateReveal: (rarity) => {
         this.audio.unlock();
         this.audio.crateReveal(rarity);
+      },
+      onOpenAdmin: () => {
+        this.adminPanel.open();
+      },
+      onIdentityChanged: () => {
+        this.tracker.onIdentityChanged();
+        if (!this.menu.isAdmin() && this.adminPanel.isOpen) {
+          this.adminPanel.close();
+        }
+      },
+    });
+
+    this.tracker = new SessionTracker(this.profile);
+    this.tracker.start();
+
+    this.adminPanel = new AdminPanel(overlay, this.profile, this.net, {
+      getAccount: () => this.menu.getAccount(),
+      getFreshAccessToken: () => this.menu.getFreshAccessToken(),
+      rehydrateSelf: () => this.menu.rehydrateAccount(),
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onOpenChange: (open) => {
+        if (this.state === 'playing' && this.world.match.phase !== 'ended') {
+          this.input.enabled = !open && !this.chat.typing;
+          this.canvas.classList.toggle('playing', !open);
+        }
+      },
+      onLocalMatchCmd: (cmd) => {
+        if (this.state === 'playing' || this.state === 'paused') {
+          if (cmd === 'nuke') this.world.adminTriggerNuke();
+          else this.world.adminForceEndRound();
+          this.consumeEvents();
+        }
       },
     });
 
@@ -331,6 +375,33 @@ export class Game {
       onDisconnect: () => {
         this.returnToLobbyWithMsg('Disconnected from server. Switched to offline lobby.');
       },
+      onAdminAnnounce: (message) => {
+        this.audio.unlock();
+        this.audio.nukeReady();
+        this.hud.announceNuke(`⚡ ADMIN: ${message}`, true);
+        this.chat.push({ level: 0, author: 'ADMIN', text: message, color: '#f5b942', system: true });
+        if (this.state === 'menu') {
+          this.menu.setRoomMessage(`⚡ ADMIN: ${message}`);
+        }
+      },
+      onAdminKicked: (reason) => {
+        this.returnToLobbyWithMsg(`Removed from room: ${reason}`);
+      },
+      onAdminMoved: ({ room, reason }) => {
+        this.handleAdminMoved(room, reason);
+      },
+      onAdminMatchCmd: (cmd) => {
+        if (this.netRole === 'host' && (this.state === 'playing' || this.state === 'paused')) {
+          if (cmd === 'nuke') this.world.adminTriggerNuke();
+          else if (cmd === 'end_round') this.world.adminForceEndRound();
+          if (this.world.events.length > 0) this.net.sendWorldEvents(this.world.events);
+          this.consumeEvents();
+          this.net.sendWorldState(this.world.serializeNet());
+        }
+      },
+      onAdminRefreshProfile: () => {
+        void this.menu.rehydrateAccount();
+      },
     });
 
     this.world = this.createWorld('tdm', true);
@@ -339,9 +410,10 @@ export class Game {
 
     this.canvas.addEventListener('mousedown', (e) => {
       this.audio.unlock();
-      // Left-click cycles spectated player while dead
+      // Left-click cycles spectated player while dead or in pure online spectator mode
       const local = this.world.get(this.localId);
-      if (e.button === 0 && this.state === 'playing' && local && !local.alive && this.world.match.phase === 'live') {
+      const canSpectate = (!local && this.netRole !== 'offline') || (!!local && !local.alive && this.world.match.phase === 'live');
+      if (e.button === 0 && this.state === 'playing' && canSpectate) {
         this.cycleSpectate(1);
       }
     }, { passive: true });
@@ -359,7 +431,13 @@ export class Game {
     });
     window.addEventListener('keydown', (e) => {
       this.audio.unlock();
-      if (isEditableTarget(e.target) || this.chat.typing) return;
+      if (e.code === 'F9' && !e.repeat && this.menu.isAdmin()) {
+        e.preventDefault();
+        this.audio.ui();
+        this.adminPanel.toggle();
+        return;
+      }
+      if (isEditableTarget(e.target) || this.chat.typing || this.adminPanel.isOpen) return;
       if (e.code === 'Tab' && this.state === 'playing') {
         e.preventDefault();
         if (!this.tabHeld) {
@@ -381,9 +459,10 @@ export class Game {
         this.chat.openInput();
         return;
       }
-      // Left/Right arrows cycle spectated player while dead
+      // Left/Right arrows cycle spectated player while dead or in pure spectator mode
       const local = this.world.get(this.localId);
-      if (this.state === 'playing' && local && !local.alive && this.world.match.phase === 'live') {
+      const canSpectate = (!local && this.netRole !== 'offline') || (!!local && !local.alive && this.world.match.phase === 'live');
+      if (this.state === 'playing' && canSpectate) {
         if (e.code === 'ArrowRight') this.cycleSpectate(1);
         else if (e.code === 'ArrowLeft') this.cycleSpectate(-1);
       }
@@ -518,6 +597,8 @@ export class Game {
     this.bgTimerActive = false;
     this.bgWorker?.terminate();
     this.bgWorker = null;
+    this.adminPanel.close();
+    this.tracker.destroy();
     this.net.destroy();
     this.fpsEl.remove();
     this.chEl.remove();
@@ -621,9 +702,10 @@ export class Game {
     this.chat.setVisible(true);
     this.world = this.createWorld(this.profile.data.mode, false);
     this.state = 'playing';
-    this.input.enabled = true;
+    this.input.enabled = !this.adminPanel.isOpen;
     this.setMatchProtection(true);
-    this.canvas.classList.add('playing');
+    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
+    this.tracker.onMatchStart(this.world.mode, this.map.id, this.matchKitUsed);
   }
 
   private startOnlineAsHost(resetRound: boolean): void {
@@ -660,11 +742,13 @@ export class Game {
     this.playerLevels.clear();
 
     const roster: MatchRosterEntry[] = [];
-    const totalTarget = room.fillBots ? Math.max(6, room.players.length) : room.players.length;
+    const activePlayers = room.players.filter((m) => !m.spectator);
+    const totalTarget = room.fillBots ? Math.max(6, activePlayers.length) : activePlayers.length;
     const isTeam = room.mode === 'tdm' || room.mode === 'ctf';
 
-    // Add human players from the room
-    room.players.forEach((m, i) => {
+    // Add active (non-spectator) human players from the room
+    this.localId = -1;
+    activePlayers.forEach((m, i) => {
       const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const p = world.addPlayer(m.name, team, false, { ...m.skin }, getKit(m.kit));
       this.socketToPlayerId.set(m.socketId, p.id);
@@ -675,7 +759,7 @@ export class Game {
 
     // Optional Fill with Bots
     const botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
-    for (let i = room.players.length; i < totalTarget; i++) {
+    for (let i = activePlayers.length; i < totalTarget; i++) {
       const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const skin = randomSkin();
       if (isTeam) skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
@@ -710,10 +794,11 @@ export class Game {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     this.chat.setVisible(true);
     this.state = 'playing';
-    this.input.enabled = true;
+    this.input.enabled = !this.adminPanel.isOpen;
     this.setMatchProtection(true);
-    this.canvas.classList.add('playing');
+    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
     this.syncBackgroundHostTick();
+    this.tracker.onMatchStart(room.mode, resolvedMap, this.matchKitUsed);
 
     this.net.startMatch(resolvedMap, roster);
     this.net.sendWorldState(world.serializeNet());
@@ -739,6 +824,7 @@ export class Game {
     this.endedHandled = false;
     this.interpTargets.clear();
     this.playerLevels.clear();
+    this.localId = -1;
 
     for (const r of roster) {
       const p = world.addPlayer(r.name, r.team, r.isBot, { ...r.skin }, getKit(r.kit));
@@ -763,9 +849,10 @@ export class Game {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     this.chat.setVisible(true);
     this.state = 'playing';
-    this.input.enabled = true;
+    this.input.enabled = !this.adminPanel.isOpen;
     this.setMatchProtection(true);
-    this.canvas.classList.add('playing');
+    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
+    this.tracker.onMatchStart(room.mode, resolvedMap, this.matchKitUsed);
   }
 
   private applyClientSnapshot(snap: NetWorldSnapshot): void {
@@ -791,6 +878,25 @@ export class Game {
     this.netRole = 'offline';
     this.toLobby();
     this.menu.setRoomMessage(msg);
+  }
+
+  /** Transitions cleanly when an admin pulls/moves this player to another room (without calling leaveRoom). */
+  private handleAdminMoved(_room: OnlineRoom, reason: string): void {
+    this.netRole = 'offline';
+    this.syncBackgroundHostTick();
+    this.state = 'menu';
+    this.input.enabled = false;
+    this.setMatchProtection(false);
+    this.canvas.classList.remove('playing');
+    this.chat.setVisible(false);
+    this.hud.setDeathTint(false);
+    this.hud.setTabBoard(false);
+    this.tabHeld = false;
+    this.hud.hideModal();
+    this.round = 1;
+    this.world = this.createWorld('tdm', true);
+    this.menu.show();
+    if (reason) this.menu.setRoomMessage(reason);
   }
 
   private pause(): void {
@@ -1129,10 +1235,11 @@ export class Game {
         this.world = this.createWorld('tdm', true);
       }
     } else {
+      const isPureSpectator = !local && this.netRole !== 'offline';
       const isDead = !!local && !local.alive && this.world.match.phase === 'live';
       this.hud.setDeathTint(isDead);
       let focus: Stickman | undefined = local;
-      if (isDead) {
+      if (isDead || isPureSpectator) {
         let spec = this.world.get(this.spectateId);
         if (!spec || !spec.alive || spec.id === this.localId) {
           const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
@@ -1155,6 +1262,13 @@ export class Game {
 
     this.hud.update(dt, local);
     this.chat.update(dt);
+    if (this.net.inRoom) {
+      this.telemetryTimer -= dt;
+      if (this.telemetryTimer <= 0) {
+        this.telemetryTimer = 2.5;
+        this.net.sendTelemetry(this.net.pingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null);
+      }
+    }
     if (this.tabHeld && this.state === 'playing') {
       this.tabUpdateT -= dt;
       if (this.tabUpdateT <= 0) {
@@ -1184,6 +1298,7 @@ export class Game {
       this.canvas.classList.remove('playing');
       const res = this.world.match.result;
       const breakdown = this.awardMatchRewards(local, res);
+      this.tracker.onMatchEnd();
       this.audio.coin();
       this.hud.showEndOverlay(
         this.world,
@@ -1659,7 +1774,8 @@ export class Game {
       // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       if (this.state !== 'menu') {
-        const specTarget = local && !local.alive ? this.world.get(this.spectateId) : undefined;
+        const isPureSpec = !local && this.netRole !== 'offline';
+        const specTarget = (local && !local.alive) || isPureSpec ? this.world.get(this.spectateId) : undefined;
         this.hud.render(
           ctx,
           this.cssW,
