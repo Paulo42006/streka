@@ -49,6 +49,8 @@ export class ParticleSystem {
     this.getGlowSprite('255,190,90');
     this.getGlowSprite('255,200,120');
     this.getGlowSprite('255,120,40');
+    this.getGlowSprite('255,50,65');
+    this.getGlowSprite('56,189,248');
   }
 
   private getGlowSprite(rgb: string): HTMLCanvasElement {
@@ -206,6 +208,98 @@ export class ParticleSystem {
         size: rand(3, 5),
         drag: 3,
         color: '200,20,30',
+      });
+    }
+  }
+
+  /** High-impact headshot arterial splatter burst, crimson mist, and crisp spark flash. */
+  headshotBurst(x: number, y: number, dx: number, dy: number, lethal: boolean): void {
+    const base = Math.atan2(dy, dx);
+    const count = lethal ? 36 : 26;
+    for (let i = 0; i < count; i++) {
+      const omni = i % 4 === 0;
+      const a = omni ? rand(0, Math.PI * 2) : base + rand(-0.78, 0.78);
+      const sp = omni ? rand(120, 320) : rand(160, 580);
+      this.add({
+        kind: 'blood',
+        x: x + rand(-2, 2),
+        y: y + rand(-2, 2),
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(25, 130),
+        life: rand(0.65, 1.35),
+        size: rand(1.8, 3.8),
+        color: i % 3 === 0 ? '#ff1e32' : i % 3 === 1 ? '#c80e1b' : '#ff4d5a',
+        grav: 1320,
+        drag: 0.52,
+      });
+    }
+    for (let i = 0; i < 6; i++) {
+      const a = base + rand(-1.3, 1.3);
+      const sp = rand(240, 540);
+      this.add({
+        kind: 'spark',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: rand(0.08, 0.19),
+        size: rand(1.4, 2.2),
+        color: i % 2 === 0 ? '#ffd166' : '#ff4d5a',
+        grav: 600,
+      });
+    }
+    this.add({ kind: 'glow', x, y, life: 0.12, size: lethal ? 58 : 44, color: '255,50,65' });
+    for (let i = 0; i < 5; i++) {
+      this.add({
+        kind: 'smoke',
+        x,
+        y,
+        vx: dx * rand(30, 110) + rand(-35, 35),
+        vy: dy * rand(30, 110) - rand(15, 55),
+        life: rand(0.28, 0.5),
+        size: rand(4.5, 8),
+        drag: 2.8,
+        color: '215,18,32',
+      });
+    }
+  }
+
+  /** Crisp cobalt/cyan energy sparks when a Blue Shield absorbs incoming fire. */
+  shieldHit(x: number, y: number, dx: number, dy: number): void {
+    const base = Math.atan2(dy, dx);
+    for (let i = 0; i < 9; i++) {
+      const a = base + Math.PI + rand(-1.2, 1.2);
+      const sp = rand(150, 420);
+      this.add({
+        kind: 'spark',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: rand(0.09, 0.22),
+        size: rand(1.3, 2.1),
+        color: i % 2 === 0 ? '#38bdf8' : '#e0f2fe',
+        grav: 450,
+      });
+    }
+    this.add({ kind: 'glow', x, y, life: 0.09, size: 38, color: '56,189,248' });
+  }
+
+  /** Initial burst of expanding smoke puffs when a Smoke Grenade canister pops. */
+  smokePop(x: number, y: number): void {
+    for (let i = 0; i < 10; i++) {
+      const a = rand(0, Math.PI * 2);
+      const sp = rand(40, 165);
+      this.add({
+        kind: 'smoke',
+        x: x + rand(-8, 8),
+        y: y + rand(-8, 8),
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(10, 40),
+        life: rand(0.6, 1.2),
+        size: rand(10, 18),
+        drag: 2.4,
+        color: '195,205,216',
       });
     }
   }

@@ -299,12 +299,12 @@ export class Menu {
           <div class="controls-mini">
             <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
             <kbd>Space</kbd><span>Jump / Wall-Jump</span>
-            <kbd>W / S</kbd><span>Climb / Crouch &amp; Drop</span>
+            <kbd>S×2</kbd><span>Crouch / Drop Platform</span>
             <kbd>Shift</kbd><span>Dodge Roll</span>
-            <kbd>G / RMB</kbd><span>Throw Knife (Slot 3)</span>
-            <kbd>X / C</kbd><span>Drop Primary / Grenade</span>
-            <kbd>Enter / Y</kbd><span>In-Game Chat</span>
-            <kbd>Tab</kbd><span>Scoreboard</span>
+            <kbd>4 / 5</kbd><span>Frag / Smoke Grenade</span>
+            <kbd>G / X</kbd><span>Throw Knife / Drop Gun</span>
+            <kbd>N</kbd><span>Call Nuke (5-Streak)</span>
+            <kbd>Tab</kbd><span>Scoreboard • Y Chat</span>
           </div>
         </div>
       </div>

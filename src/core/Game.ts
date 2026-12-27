@@ -6,7 +6,15 @@ import { ParticleSystem } from '../entities/Particle';
 import { Ragdoll } from '../entities/Ragdoll';
 import { computePose, drawNameTag, drawStickman, drawStickmanGhost, type Stickman } from '../entities/Stickman';
 import { WEAPONS } from '../entities/Weapon';
-import { drawBreakableCrate, drawGrenade, drawPickup, drawThrownKnife } from '../entities/WorldObjects';
+import {
+  GRENADE_THROW_SPEED,
+  drawBreakableCrate,
+  drawGrenade,
+  drawNukeBomb,
+  drawPickup,
+  drawSmokeCloud,
+  drawThrownKnife,
+} from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { NetworkClient, type MatchRosterEntry, type NetWorldSnapshot, type OnlineRoom } from '../network/NetworkClient';
@@ -17,7 +25,7 @@ import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
 import { Camera } from './Camera';
 import { Input } from './Input';
-import { raycast } from './Physics';
+import { GRAVITY, pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
 
@@ -54,13 +62,16 @@ interface HostRemoteQueue {
 
 function mergeCommandEdges(dst: PlayerCommand, src: PlayerCommand): void {
   dst.jump = dst.jump || src.jump;
+  dst.dropDown = dst.dropDown || src.dropDown;
   dst.upPressed = dst.upPressed || src.upPressed;
   dst.roll = dst.roll || src.roll;
   dst.firePressed = dst.firePressed || src.firePressed;
+  dst.cancelGadget = dst.cancelGadget || src.cancelGadget;
   dst.reload = dst.reload || src.reload;
   dst.throwKnife = dst.throwKnife || src.throwKnife;
   dst.throwGrenade = dst.throwGrenade || src.throwGrenade;
   dst.dropWeapon = dst.dropWeapon || src.dropWeapon;
+  dst.callNuke = dst.callNuke || src.callNuke;
   if (src.switchSlot >= 0) dst.switchSlot = src.switchSlot;
 }
 
@@ -68,14 +79,17 @@ function stripCommandEdges(c: PlayerCommand): PlayerCommand {
   return {
     ...c,
     jump: false,
+    dropDown: false,
     upPressed: false,
     roll: false,
     firePressed: false,
+    cancelGadget: false,
     reload: false,
     switchSlot: -1,
     throwKnife: false,
     throwGrenade: false,
     dropWeapon: false,
+    callNuke: false,
   };
 }
 
@@ -115,6 +129,7 @@ export class Game {
   private matchStartedAt = 0;
   private matchNukes = 0;
   private matchKitUsed: KitId = 'assault';
+  private dropHintT = 7;
 
   private world: World;
   private bots: BotController[] = [];
@@ -163,6 +178,10 @@ export class Game {
     };
 
     this.hud = new HUD(overlay);
+    this.hud.onNukeClick = () => {
+      this.audio.unlock();
+      this.input.requestHudNuke();
+    };
     this.chat = new Chat(overlay, {
       getPlayerName: () => this.profile.data.name || 'Player_1',
       getPlayerLevel: () => this.profile.level,
@@ -342,12 +361,12 @@ export class Game {
         if (e.code === 'ArrowRight') this.cycleSpectate(1);
         else if (e.code === 'ArrowLeft') this.cycleSpectate(-1);
       }
-      // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [N] respawn bots
+      // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [M] respawn bots ([N] is reserved for Tactical Nuke)
       if (this.state === 'playing' && this.map.id === 'sandbox') {
         if (e.code === 'KeyB' && local && local.alive) {
           this.world.spawnCrate(local.x + local.facing * 64 - 22, local.y - 44);
           this.audio.ui();
-        } else if (e.code === 'KeyN') {
+        } else if (e.code === 'KeyM') {
           this.world.respawnAllBots();
           this.audio.ui();
         }
@@ -505,6 +524,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.matchNukes = 0;
+    this.dropHintT = 7;
     this.matchKitUsed = this.profile.data.kit;
     this.chat.clear();
     this.chat.setVisible(true);
@@ -576,6 +596,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.matchNukes = 0;
+    this.dropHintT = 7;
     const myHostMember = room.players.find((m) => m.socketId === this.net.socketId);
     this.matchKitUsed = myHostMember?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
@@ -627,6 +648,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.matchNukes = 0;
+    this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
     this.matchKitUsed = myClientEntry?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
@@ -809,14 +831,17 @@ export class Game {
 
         const hasEdge =
           ce.jump ||
+          ce.dropDown ||
           ce.upPressed ||
           ce.roll ||
           ce.firePressed ||
+          ce.cancelGadget ||
           ce.reload ||
           ce.switchSlot >= 0 ||
           ce.throwKnife ||
           ce.throwGrenade ||
-          ce.dropWeapon;
+          ce.dropWeapon ||
+          ce.callNuke;
 
         const prev = this.lastSentCmd;
         const heldChanged =
@@ -853,14 +878,17 @@ export class Game {
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
             jump: ce.jump,
+            dropDown: ce.dropDown,
             upPressed: ce.upPressed,
             roll: ce.roll,
             firePressed: ce.firePressed,
+            cancelGadget: ce.cancelGadget,
             reload: ce.reload,
             switchSlot: ce.switchSlot,
             throwKnife: ce.throwKnife,
             throwGrenade: ce.throwGrenade,
             dropWeapon: ce.dropWeapon,
+            callNuke: ce.callNuke,
           };
           this.lastSentCmd = out;
           this.clientEdges = emptyCommand();
@@ -956,6 +984,11 @@ export class Game {
           this.net.sendWorldState(this.world.serializeNet());
         }
       }
+    }
+
+    if (this.state === 'playing' && this.dropHintT > 0) {
+      this.dropHintT = Math.max(0, this.dropHintT - dt);
+      if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
     // Update FX & ragdolls
@@ -1145,16 +1178,22 @@ export class Game {
       case 'hit': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.particles.tracer(e.fromX, e.fromY, e.x, e.y, e.weaponId === 'sniper' || e.weaponId === 'revolver');
-        this.particles.blood(e.x, e.y, e.dirX, e.dirY, e.headshot ? 18 : 10);
+        if (e.headshot) {
+          this.particles.headshotBurst(e.x, e.y, e.dirX, e.dirY, false);
+        } else if (e.shieldHit) {
+          this.particles.shieldHit(e.x, e.y, e.dirX, e.dirY);
+        } else {
+          this.particles.blood(e.x, e.y, e.dirX, e.dirY, 10);
+        }
         this.audio.flesh(vol, pan);
         if (e.attackerId === this.localId) {
           this.hud.hitMarker(e.headshot, false);
-          this.audio.hit(e.headshot, 0.7);
+          this.audio.hit(e.headshot, e.headshot ? 0.85 : 0.7);
           if (e.weaponId === 'knife') this.hitstop = Math.max(this.hitstop, 0.045);
           if (e.headshot) {
-            this.particles.text(e.x, e.y - 26, `+${COIN_HS} HEADSHOT!`, '#ffd166', true);
+            this.particles.text(e.x, e.y - 26, `HEADSHOT! -${e.damage}`, '#ffd166', true);
           } else {
-            this.particles.text(e.x, e.y - 18, `-${e.damage}`, '#f8fafc', false);
+            this.particles.text(e.x, e.y - 18, `-${e.damage}`, e.shieldHit ? '#7dd3fc' : '#f8fafc', false);
           }
         }
         if (e.victimId === this.localId) {
@@ -1179,7 +1218,13 @@ export class Game {
           this.ragdolls.push(
             new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot),
           );
-          if (e.cause !== 'lava') this.particles.blood(victim.x, victim.y - 30, e.dirX, e.dirY, e.headshot ? 26 : 16);
+          if (e.cause !== 'lava') {
+            if (e.headshot) {
+              this.particles.headshotBurst(victim.x, victim.y - 34, e.dirX, e.dirY, true);
+            } else {
+              this.particles.blood(victim.x, victim.y - 30, e.dirX, e.dirY, 16);
+            }
+          }
           this.hud.pushKill({
             killer: killer ? killer.name : 'LAVA',
             killerTeam: killer ? killer.team : 0,
@@ -1202,9 +1247,16 @@ export class Game {
           this.hud.hitMarker(e.headshot, true);
           this.hud.onLocalKill(victim.name, e.headshot);
           this.audio.kill();
-          this.camera.shake(0.28);
-          this.hitstop = Math.max(this.hitstop, e.headshot ? 0.05 : 0.03);
-          this.particles.text(victim.x, victim.y - 58, e.headshot ? `+${COIN_KILL + COIN_HS} HEADSHOT!` : `+${COIN_KILL} KILL`, e.headshot ? '#ff4d4f' : '#f5b942', true);
+          if (e.headshot) this.audio.hit(true, 0.9);
+          this.camera.shake(e.headshot ? 0.36 : 0.28);
+          this.hitstop = Math.max(this.hitstop, e.headshot ? 0.062 : 0.03);
+          this.particles.text(
+            victim.x,
+            victim.y - 58,
+            e.headshot ? `+${COIN_KILL + COIN_HS} HEADSHOT!` : `+${COIN_KILL} KILL`,
+            e.headshot ? '#ff3b47' : '#f5b942',
+            true,
+          );
           if (victim.isBot && Math.random() < 0.28) {
             this.chat.push({
               level: Math.max(1, this.profile.level + Math.floor(Math.random() * 5) - 2),
@@ -1313,7 +1365,29 @@ export class Game {
         this.particles.explosion(e.x, e.y);
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.explosion(vol, pan);
-        if (vol > 0.1) this.camera.shake(vol * 0.6);
+        if (vol > 0.1) this.camera.shake(vol * (e.r > 200 ? 0.85 : 0.6));
+        break;
+      }
+      case 'smokepop': {
+        this.particles.smokePop(e.x, e.y);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.smokePop(vol, pan);
+        break;
+      }
+      case 'nukeready': {
+        if (e.id === this.localId) {
+          this.audio.nukeReady();
+          this.hud.announceNuke('☢ 5-KILL STREAK: TACTICAL NUKE READY — PRESS [N]', false);
+        }
+        break;
+      }
+      case 'nukecalled': {
+        this.audio.nukeSiren();
+        this.camera.shake(0.55);
+        this.hud.announceNuke(`☢ TACTICAL NUKE INCOMING — CALLED BY ${e.callerName.toUpperCase()}!`, true);
+        if (e.callerId === this.localId) {
+          this.recordLocalNuke();
+        }
         break;
       }
       case 'switch':
@@ -1363,12 +1437,21 @@ export class Game {
       // Sniper aiming lasers
       this.renderLasers(ctx);
 
-      // Live projectiles, thrown knives & grenades
+      // Live projectiles, thrown knives, grenades & falling nuke warheads
       this.renderProjectiles(ctx);
       for (const g of this.world.grenades) drawGrenade(ctx, g);
+      for (const nb of this.world.nukeBombs) drawNukeBomb(ctx, nb);
 
       // Stickmen + lightweight dodge-roll afterimage ghosts
       const local = this.world.get(this.localId);
+      if (this.state === 'playing' && local && local.alive) {
+        if (local.isHoldingGrenade && !local.rolling && !local.holstered) {
+          this.renderGrenadeTrajectory(ctx, local, t);
+        }
+        if (local.grounded && local.ground?.oneWay) {
+          this.renderDropThroughCue(ctx, local, t);
+        }
+      }
       const showTeam = this.world.mode === 'tdm';
       for (const p of this.world.players) {
         if (!p.alive) continue;
@@ -1404,6 +1487,9 @@ export class Game {
 
       // Thrown knives drawn after stickmen so blades stuck in bodies remain clearly visible
       for (const k of this.world.knives) drawThrownKnife(ctx, k, t);
+
+      // Dense Smoke Grenade clouds rendered AFTER stickmen & name-tags so they physically block line of sight
+      for (const sc of this.world.smokes) drawSmokeCloud(ctx, sc, t);
 
       this.particles.render(ctx);
       this.particles.renderGlow(ctx);
@@ -1453,16 +1539,114 @@ export class Game {
     }
   }
 
+  private renderGrenadeTrajectory(ctx: CanvasRenderingContext2D, p: Stickman, time: number): void {
+    const isSmoke = p.slot === 4;
+    const col = isSmoke ? '#38bdf8' : '#fb923c';
+    const sh = p.shoulder();
+    let gx = sh.x + Math.cos(p.aim) * 12;
+    let gy = sh.y + Math.sin(p.aim) * 12;
+    let gvx = Math.cos(p.aim) * GRENADE_THROW_SPEED + p.vx * 0.25;
+    let gvy = Math.sin(p.aim) * GRENADE_THROW_SPEED - 110;
+    const stepDt = 0.032;
+    const solids = this.world.crates.some((c) => c.alive)
+      ? [...this.map.solids, ...this.world.crates.filter((c) => c.alive).map((c) => c.solid)]
+      : this.map.solids;
+
+    ctx.save();
+    ctx.fillStyle = col;
+    let landX = gx;
+    let landY = gy;
+    let landed = false;
+
+    for (let i = 0; i < 34; i++) {
+      gvy = Math.min(gvy + GRAVITY * 0.72 * stepDt, 850);
+      const nx = gx + gvx * stepDt;
+      const ny = gy + gvy * stepDt;
+      const wallHit = raycast(solids, gx, gy, nx, ny);
+      if (wallHit) {
+        landX = wallHit.x;
+        landY = wallHit.y;
+        landed = true;
+        break;
+      }
+      if (pointInSolid(solids, nx, ny, true)) {
+        landX = nx;
+        landY = ny;
+        landed = true;
+        break;
+      }
+      gx = nx;
+      gy = ny;
+      landX = gx;
+      landY = gy;
+      ctx.globalAlpha = Math.max(0.14, 0.78 - i * 0.019);
+      const r = i % 2 === 0 ? 2.2 : 1.5;
+      ctx.beginPath();
+      ctx.arc(gx, gy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (landed) {
+      const pulse = 8 + Math.sin(time * 9) * 1.8;
+      ctx.globalAlpha = 0.78;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(landX, landY, pulse, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Subtle pulsing downward chevron beneath player's feet when standing on a drop-through platform. */
+  private renderDropThroughCue(ctx: CanvasRenderingContext2D, p: Stickman, time: number): void {
+    const bob = Math.sin(time * 5.2) * 1.6;
+    const baseAlpha = p.crouching ? 0.56 : 0.28 + 0.14 * Math.sin(time * 5.2);
+    const cx = p.x;
+    const cy = p.y + 5.5 + bob;
+
+    ctx.save();
+    ctx.globalAlpha = baseAlpha;
+    ctx.strokeStyle = p.crouching ? '#ffd166' : '#cbd5e1';
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - 4.5, cy - 2);
+    ctx.lineTo(cx, cy + 2.2);
+    ctx.lineTo(cx + 4.5, cy - 2);
+    ctx.moveTo(cx - 3.2, cy + 1.8);
+    ctx.lineTo(cx, cy + 5);
+    ctx.lineTo(cx + 3.2, cy + 1.8);
+    ctx.stroke();
+
+    if (this.dropHintT > 0) {
+      ctx.globalAlpha = Math.min(0.5, this.dropHintT * 0.22);
+      ctx.font = '700 8.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('S×2 DROP', cx, cy + 7);
+    }
+    ctx.restore();
+  }
+
   private renderLasers(ctx: CanvasRenderingContext2D): void {
     ctx.save();
     for (const p of this.world.players) {
-      if (!p.alive || p.holstered || p.rolling || !p.weapon.def.laser) continue;
+      if (!p.alive || p.holstered || p.rolling || p.isHoldingGrenade || !p.weapon.def.laser) continue;
       const m = p.muzzle();
-      const ex = m.x + Math.cos(p.aim) * 1600;
-      const ey = m.y + Math.sin(p.aim) * 1600;
+      const maxRange = p.weapon.def.range;
+      const ex = m.x + Math.cos(p.aim) * maxRange;
+      const ey = m.y + Math.sin(p.aim) * maxRange;
       const hit = raycast(this.map.solids, m.x, m.y, ex, ey);
-      const tx = hit ? hit.x : ex;
-      const ty = hit ? hit.y : ey;
+      let tx = hit ? hit.x : ex;
+      let ty = hit ? hit.y : ey;
+      const smokeT = this.world.raycastSmoke(m.x, m.y, tx, ty);
+      if (smokeT < 1) {
+        tx = m.x + (tx - m.x) * smokeT;
+        ty = m.y + (ty - m.y) * smokeT;
+      }
       const col = p.skin.color;
       ctx.strokeStyle = col;
       ctx.globalAlpha = 0.24;

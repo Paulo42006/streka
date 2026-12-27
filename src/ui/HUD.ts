@@ -48,6 +48,9 @@ export class HUD {
   private killBannerT = 0;
   private killBannerText = '';
   private killBannerHead = false;
+  private nukeBannerT = 0;
+  private nukeBannerText = '';
+  private nukeBannerIncoming = false;
   private modalEl: HTMLElement | null = null;
   private overlay: HTMLElement;
   private vigGrad: CanvasGradient | null = null;
@@ -55,6 +58,9 @@ export class HUD {
   private vigH = 0;
   private tabEl: HTMLDivElement;
   private deathTintEl: HTMLDivElement;
+  private nukeBtnEl: HTMLButtonElement;
+  private nukeBtnVisible = false;
+  onNukeClick: (() => void) | null = null;
 
   constructor(overlay: HTMLElement) {
     this.overlay = overlay;
@@ -65,6 +71,29 @@ export class HUD {
     this.tabEl = document.createElement('div');
     this.tabEl.className = 'tab-board';
     this.overlay.appendChild(this.tabEl);
+
+    this.nukeBtnEl = document.createElement('button');
+    this.nukeBtnEl.type = 'button';
+    this.nukeBtnEl.className = 'hud-nuke-btn';
+    this.nukeBtnEl.innerHTML = `<span class="nuke-icon">☢</span><span>CALL NUKE <b>[N]</b></span>`;
+    this.nukeBtnEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onNukeClick?.();
+    });
+    this.overlay.appendChild(this.nukeBtnEl);
+  }
+
+  announceNuke(text: string, incoming: boolean): void {
+    this.nukeBannerText = text;
+    this.nukeBannerIncoming = incoming;
+    this.nukeBannerT = incoming ? 2.8 : 2.4;
+  }
+
+  setNukeButtonVisible(show: boolean): void {
+    if (this.nukeBtnVisible === show) return;
+    this.nukeBtnVisible = show;
+    this.nukeBtnEl.classList.toggle('active', show);
   }
 
   setDeathTint(active: boolean): void {
@@ -145,6 +174,8 @@ export class HUD {
     this.hitMarkerT = 0;
     this.damageFlash = 0;
     this.killBannerT = 0;
+    this.nukeBannerT = 0;
+    this.setNukeButtonVisible(false);
     this.hideModal();
   }
 
@@ -173,6 +204,7 @@ export class HUD {
     this.hitMarkerT = Math.max(0, this.hitMarkerT - dt);
     this.damageFlash = Math.max(0, this.damageFlash - dt * 1.9);
     this.killBannerT = Math.max(0, this.killBannerT - dt);
+    this.nukeBannerT = Math.max(0, this.nukeBannerT - dt);
     for (let i = this.feed.length - 1; i >= 0; i--) {
       this.feed[i].life -= dt;
       if (this.feed[i].life <= 0) this.feed.splice(i, 1);
@@ -181,10 +213,11 @@ export class HUD {
     if (local && local.alive) {
       const w = local.weapon;
       const moveN = Math.min(1, Math.abs(local.vx) / RUN_SPEED);
-      const targetSpread =
-        w.def.spread * 240 + local.bloom * 240 + w.def.moveSpread * moveN * 260 + (local.grounded ? 0 : 10) + (local.crouching ? -4 : 0);
+      const rawSpread =
+        (w.def.spread * 240 + local.bloom * 240 + w.def.moveSpread * moveN * 260 + (local.grounded ? 0 : 10)) *
+        (local.crouching ? 0.45 : 1);
       const k = 1 - Math.exp(-dt * 14);
-      this.crosshairSpread += (Math.max(4, Math.min(34, targetSpread)) - this.crosshairSpread) * k;
+      this.crosshairSpread += (Math.max(3.2, Math.min(34, rawSpread)) - this.crosshairSpread) * k;
     }
   }
 
@@ -232,7 +265,7 @@ export class HUD {
     ctx.fillText(netLabel + world.mode.toUpperCase(), 12, 26);
     if (world.map.id === 'sandbox') {
       ctx.fillStyle = 'rgba(245,185,66,0.78)';
-      ctx.fillText('[B] SPAWN CRATE   •   [N] RESPAWN BOTS', 12, 42);
+      ctx.fillText('[B] SPAWN CRATE   •   [M] RESPAWN BOTS', 12, 42);
     }
     ctx.fillStyle = 'rgba(232,236,242,0.55)';
     ctx.textAlign = 'right';
@@ -244,6 +277,28 @@ export class HUD {
     if (local) {
       this.drawBottomLeft(ctx, cssH, local, infiniteAmmo);
       this.drawBottomRight(ctx, cssW, cssH, local, coins);
+    }
+    this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
+
+    if (this.nukeBannerT > 0) {
+      const a = Math.min(1, this.nukeBannerT * 2.2);
+      ctx.save();
+      ctx.globalAlpha = a;
+      const bw = 420;
+      const bh = 32;
+      const bx = cssW / 2 - bw / 2;
+      const by = 92;
+      ctx.fillStyle = this.nukeBannerIncoming ? 'rgba(127, 18, 22, 0.88)' : 'rgba(20, 24, 32, 0.9)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = this.nukeBannerIncoming ? '#ff4d4f' : '#f5b942';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.font = '700 14px "Chakra Petch", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = this.nukeBannerIncoming ? '#fecaca' : '#fde68a';
+      ctx.fillText(this.nukeBannerText, cssW / 2, by + bh / 2 + 0.5);
+      ctx.restore();
     }
 
     // Countdown / kill banner
@@ -428,11 +483,11 @@ export class HUD {
       ctx.fillText(killerTxt, cx, y + h / 2 + 0.5);
       cx += kw + 8;
 
-      if (e.cause === 'lava' || e.cause === 'grenade') {
-        ctx.fillStyle = e.cause === 'lava' ? '#ff7a2a' : '#fb923c';
+      if (e.cause === 'lava' || e.cause === 'grenade' || e.cause === 'nuke') {
+        ctx.fillStyle = e.cause === 'nuke' ? '#facc15' : e.cause === 'lava' ? '#ff7a2a' : '#fb923c';
         ctx.textAlign = 'center';
         ctx.font = '700 11px "Chakra Petch", sans-serif';
-        ctx.fillText(e.cause === 'lava' ? 'LAVA' : 'FRAG', cx + iconW / 2, y + h / 2 + 0.5);
+        ctx.fillText(e.cause === 'nuke' ? '☢ NUKE' : e.cause === 'lava' ? 'LAVA' : 'FRAG', cx + iconW / 2, y + h / 2 + 0.5);
         ctx.font = '700 13px Rajdhani, sans-serif';
         ctx.textAlign = 'left';
       } else {
@@ -458,10 +513,38 @@ export class HUD {
     const y = cssH - 96;
     ctx.save();
 
-    // HP bar row
-    const hpRatio = clamp(local.hp / local.maxHp, 0, 1);
+    // Blue Shield bar (above HP bar when shield > 0, or subtle 5px armor track)
     const barW = 160;
     const barH = 14;
+    if (local.shield > 0) {
+      const shRatio = clamp(local.shield / local.maxShield, 0, 1);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(x + 6, y - 14);
+      ctx.lineTo(x + 11, y - 12);
+      ctx.lineTo(x + 10, y - 7);
+      ctx.lineTo(x + 6, y - 4);
+      ctx.lineTo(x + 2, y - 7);
+      ctx.lineTo(x + 1, y - 12);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(12,14,19,0.85)';
+      ctx.fillRect(x + 20, y - 12, barW, 8);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(x + 20, y - 12, barW * shRatio, 8);
+      ctx.strokeStyle = 'rgba(125,211,252,0.55)';
+      ctx.strokeRect(x + 20, y - 12, barW, 8);
+
+      ctx.font = '700 12px "Chakra Petch", sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillText(`+${Math.ceil(local.shield)} SHIELD`, x + 190, y - 7.5);
+    }
+
+    // HP bar row
+    const hpRatio = clamp(local.hp / local.maxHp, 0, 1);
     ctx.fillStyle = '#4ade80';
     ctx.fillRect(x, y + 6, 12, 3);
     ctx.fillRect(x + 4.5, y + 1.5, 3, 12);
@@ -483,90 +566,157 @@ export class HUD {
     const sy = y + 22;
     const slotH = 54;
     const primaryW = 166;
-    const sideW = 54;
+    const sideW = 50;
     const cur = local.weapon;
 
     // Main active ammo + kit block
     ctx.fillStyle = 'rgba(12,14,19,0.88)';
     ctx.fillRect(x, sy, primaryW, slotH);
-    ctx.strokeStyle = 'rgba(245,185,66,0.45)';
+    ctx.strokeStyle = local.slot === 4 ? 'rgba(56,189,248,0.65)' : local.slot === 3 ? 'rgba(251,146,60,0.65)' : 'rgba(245,185,66,0.45)';
     ctx.strokeRect(x, sy, primaryW, slotH);
 
-    drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 72, 26, '#eef1f5');
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'alphabetic';
-    if (cur.isMelee) {
-      ctx.font = '700 18px "Chakra Petch", sans-serif';
-      ctx.fillStyle = '#e8eaee';
-      ctx.fillText('MELEE', x + primaryW - 10, sy + 28);
-    } else if (infiniteAmmo) {
-      ctx.font = '700 28px "Chakra Petch", sans-serif';
-      ctx.fillStyle = '#4ade80';
-      ctx.fillText('∞', x + primaryW - 10, sy + 30);
-    } else if (cur.reloading) {
-      ctx.font = '700 13px "Chakra Petch", sans-serif';
-      ctx.fillStyle = '#f5b942';
-      ctx.fillText('RELOAD', x + primaryW - 10, sy + 28);
+    if (local.isHoldingGrenade) {
+      const isSmoke = local.slot === 4;
+      const gx = x + 32;
+      const gy = sy + 24;
+      if (isSmoke) {
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(gx - 7, gy - 11, 14, 22);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(gx - 7, gy - 2.5, 14, 5);
+      } else {
+        ctx.fillStyle = '#3c4c34';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f5b942';
+        ctx.fillRect(gx - 7, gy - 2, 14, 4);
+      }
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = '700 16px "Chakra Petch", sans-serif';
+      ctx.fillStyle = isSmoke ? '#38bdf8' : '#fb923c';
+      ctx.fillText(isSmoke ? `SMOKE ×${local.smokeGrenades}` : `FRAG ×${local.grenades}`, x + primaryW - 10, sy + 26);
+      ctx.font = '700 10.5px Rajdhani, sans-serif';
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText('LMB THROW • RMB CANCEL', x + primaryW - 10, sy + 44);
     } else {
-      ctx.font = '700 22px "Chakra Petch", sans-serif';
-      ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
-      const ammoStr = String(cur.ammo);
-      const resStr = ` / ${cur.reserve}`;
-      const resW = (() => {
+      drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 72, 26, '#eef1f5');
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'alphabetic';
+      if (cur.isMelee) {
+        ctx.font = '700 18px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#e8eaee';
+        ctx.fillText('MELEE', x + primaryW - 10, sy + 28);
+      } else if (infiniteAmmo) {
+        ctx.font = '700 28px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#4ade80';
+        ctx.fillText('∞', x + primaryW - 10, sy + 30);
+      } else if (cur.reloading) {
+        ctx.font = '700 13px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#f5b942';
+        ctx.fillText('RELOAD', x + primaryW - 10, sy + 28);
+      } else {
+        ctx.font = '700 22px "Chakra Petch", sans-serif';
+        ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
+        const ammoStr = String(cur.ammo);
+        const resStr = ` / ${cur.reserve}`;
+        const resW = (() => {
+          ctx.font = '600 14px "Chakra Petch", sans-serif';
+          return ctx.measureText(resStr).width;
+        })();
         ctx.font = '600 14px "Chakra Petch", sans-serif';
-        return ctx.measureText(resStr).width;
-      })();
-      ctx.font = '600 14px "Chakra Petch", sans-serif';
-      ctx.fillStyle = '#8b94a3';
-      ctx.fillText(resStr, x + primaryW - 10, sy + 28);
-      ctx.font = '700 22px "Chakra Petch", sans-serif';
-      ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
-      ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
+        ctx.fillStyle = '#8b94a3';
+        ctx.fillText(resStr, x + primaryW - 10, sy + 28);
+        ctx.font = '700 22px "Chakra Petch", sans-serif';
+        ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
+        ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
+      }
+      ctx.font = '700 11px Rajdhani, sans-serif';
+      ctx.fillStyle = '#9aa3b2';
+      ctx.textAlign = 'right';
+      ctx.fillText(`KIT: ${local.kit.name.toUpperCase()}`, x + primaryW - 10, sy + 45);
     }
-    ctx.font = '700 11px Rajdhani, sans-serif';
-    ctx.fillStyle = '#9aa3b2';
-    ctx.textAlign = 'right';
-    ctx.fillText(`KIT: ${local.kit.name.toUpperCase()}`, x + primaryW - 10, sy + 45);
 
-    // 3 slot mini-boxes (with knife-available indicator on slot 3)
-    const labels = ['1', '2', '3'];
+    // 5 slot mini-boxes: [1] Primary, [2] Secondary, [3] Knife, [4] Frag Grenade, [5] Smoke Grenade
+    const labels = ['1', '2', '3', '4', '5'];
     let sx = x + primaryW + 8;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       const active = local.slot === i;
       const primaryDropped = i === 0 && !local.hasPrimary;
       const knifeGone = i === 2 && !local.hasKnife;
-      ctx.fillStyle = active ? 'rgba(245,185,66,0.18)' : 'rgba(12,14,19,0.78)';
+      const fragGone = i === 3 && local.grenades <= 0;
+      const smokeGone = i === 4 && local.smokeGrenades <= 0;
+      const empty = primaryDropped || knifeGone || fragGone || smokeGone;
+
+      ctx.fillStyle = active
+        ? i === 4
+          ? 'rgba(56,189,248,0.2)'
+          : i === 3
+            ? 'rgba(251,146,60,0.2)'
+            : 'rgba(245,185,66,0.18)'
+        : 'rgba(12,14,19,0.78)';
       ctx.fillRect(sx, sy, sideW, slotH);
-      ctx.strokeStyle = active ? '#f5b942' : knifeGone || primaryDropped ? 'rgba(255,90,90,0.35)' : 'rgba(255,255,255,0.16)';
+      ctx.strokeStyle = active
+        ? i === 4
+          ? '#38bdf8'
+          : i === 3
+            ? '#fb923c'
+            : '#f5b942'
+        : empty
+          ? 'rgba(255,90,90,0.28)'
+          : 'rgba(255,255,255,0.16)';
       ctx.strokeRect(sx, sy, sideW, slotH);
-      drawWeaponIcon(
-        ctx,
-        local.weapons[i].def.id,
-        sx + sideW / 2,
-        sy + 26,
-        sideW - 12,
-        20,
-        knifeGone || primaryDropped ? 'rgba(139,148,163,0.28)' : active ? '#ffffff' : '#8b94a3',
-      );
+
+      if (i <= 2) {
+        drawWeaponIcon(
+          ctx,
+          local.weapons[i].def.id,
+          sx + sideW / 2,
+          sy + 26,
+          sideW - 10,
+          20,
+          empty ? 'rgba(139,148,163,0.28)' : active ? '#ffffff' : '#8b94a3',
+        );
+      } else if (i === 3) {
+        // Frag icon
+        ctx.fillStyle = empty ? 'rgba(139,148,163,0.25)' : '#4d6142';
+        ctx.beginPath();
+        ctx.arc(sx + sideW / 2, sy + 24, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = empty ? 'rgba(139,148,163,0.25)' : '#fb923c';
+        ctx.fillRect(sx + sideW / 2 - 5.5, sy + 23, 11, 2.2);
+      } else {
+        // Smoke canister icon
+        ctx.fillStyle = empty ? 'rgba(139,148,163,0.25)' : '#475569';
+        ctx.fillRect(sx + sideW / 2 - 5, sy + 16, 10, 15);
+        ctx.fillStyle = empty ? 'rgba(139,148,163,0.25)' : '#38bdf8';
+        ctx.fillRect(sx + sideW / 2 - 5, sy + 22, 10, 3);
+      }
+
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.font = '700 10px "Chakra Petch", sans-serif';
       ctx.fillStyle = active ? '#f5b942' : '#7b8494';
-      ctx.fillText(labels[i], sx + 5, sy + 4);
+      ctx.fillText(labels[i], sx + 4, sy + 3);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.font = '700 9px Rajdhani, sans-serif';
       if (i === 0 && primaryDropped) {
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'bottom';
-        ctx.font = '700 9px Rajdhani, sans-serif';
         ctx.fillStyle = '#ff6b6d';
         ctx.fillText('EMPTY', sx + sideW / 2, sy + slotH - 3);
       } else if (i === 2) {
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'bottom';
-        ctx.font = '700 9px Rajdhani, sans-serif';
         ctx.fillStyle = local.hasKnife ? '#4ade80' : '#ff6b6d';
         ctx.fillText(local.hasKnife ? 'G / RMB' : 'THROWN', sx + sideW / 2, sy + slotH - 3);
+      } else if (i === 3) {
+        ctx.fillStyle = local.grenades > 0 ? '#fb923c' : '#64748b';
+        ctx.fillText(`FRAG ×${local.grenades}`, sx + sideW / 2, sy + slotH - 3);
+      } else if (i === 4) {
+        ctx.fillStyle = local.smokeGrenades > 0 ? '#38bdf8' : '#64748b';
+        ctx.fillText(`SMOKE ×${local.smokeGrenades}`, sx + sideW / 2, sy + slotH - 3);
       }
-      sx += sideW + 6;
+      sx += sideW + 5;
     }
     ctx.restore();
   }
@@ -585,6 +735,13 @@ export class HUD {
     const cw = ctx.measureText(coinText).width;
     ctx.fillText(coinText, xRight, y - 16);
     drawStrekasBadge(ctx, xRight - cw - 13, y - 16.5, 8.5);
+
+    // Subtle 5-kill Nuke streak progress tag left of Strekas counter
+    if (local.killStreak > 0 && !local.hasNuke) {
+      ctx.font = '700 11.5px "Chakra Petch", sans-serif';
+      ctx.fillStyle = local.killStreak >= 4 ? '#facc15' : 'rgba(232,236,242,0.68)';
+      ctx.fillText(`☢ STREAK ${local.killStreak}/5`, xRight - cw - 30, y - 16);
+    }
 
     // Dodge Roll indicator
     const boxW = 152;

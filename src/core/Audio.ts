@@ -111,8 +111,11 @@ export class AudioSys {
     const d = this.out(vol, 0);
     if (!d) return;
     if (head) {
-      this.tone(d, 1800, 1500, 0.12, 0.35, 'triangle');
-      this.tone(d, 2600, 2400, 0.1, 0.2, 'sine', 0.02);
+      // Crisp rewarding headshot helmet/skull crack + high harmonic chime
+      this.tone(d, 2150, 1780, 0.14, 0.42, 'triangle');
+      this.tone(d, 3150, 2750, 0.12, 0.28, 'sine', 0.018);
+      this.tone(d, 220, 75, 0.09, 0.36, 'sine');
+      this.burst(d, 0.045, 2900, 2.2, 'bandpass', 0.38);
     } else {
       this.tone(d, 900, 700, 0.05, 0.3, 'square');
     }
@@ -245,5 +248,28 @@ export class AudioSys {
     if (!d) return;
     this.burst(d, 0.45, 420, 0.5, 'lowpass', 1.0);
     this.tone(d, 110, 28, 0.38, 0.95, 'sine');
+  }
+
+  smokePop(vol: number, pan: number): void {
+    const d = this.out(vol * 0.7, pan);
+    if (!d) return;
+    this.burst(d, 0.38, 2200, 0.9, 'bandpass', 0.65);
+    this.tone(d, 280, 110, 0.12, 0.3, 'triangle');
+  }
+
+  nukeReady(): void {
+    const d = this.out(0.38, 0);
+    if (!d) return;
+    this.tone(d, 740, 740, 0.08, 0.32, 'square', 0);
+    this.tone(d, 988, 988, 0.08, 0.32, 'square', 0.09);
+    this.tone(d, 1480, 1480, 0.18, 0.36, 'triangle', 0.18);
+  }
+
+  nukeSiren(): void {
+    const d = this.out(0.42, 0);
+    if (!d) return;
+    this.tone(d, 440, 880, 0.42, 0.34, 'sawtooth', 0);
+    this.tone(d, 880, 460, 0.42, 0.3, 'sawtooth', 0.43);
+    this.tone(d, 460, 920, 0.42, 0.34, 'sawtooth', 0.86);
   }
 }

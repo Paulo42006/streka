@@ -1,6 +1,16 @@
 import { io, type Socket } from 'socket.io-client';
 import type { MatchResult } from '../core/Match';
-import type { GameEvent, GameMode, KitId, MapId, PlayableMapId, PlayerCommand, TeamId, WeaponId } from '../core/types';
+import type {
+  GameEvent,
+  GameMode,
+  GrenadeKind,
+  KitId,
+  MapId,
+  PlayableMapId,
+  PlayerCommand,
+  TeamId,
+  WeaponId,
+} from '../core/types';
 import type { SkinLoadout } from '../data/skins';
 import type { PickupKind } from '../entities/WorldObjects';
 import type { DirectMessage } from '../services/supabase';
@@ -49,6 +59,7 @@ export interface NetPlayerSnap {
   aim: number;
   facing: number;
   hp: number;
+  shield: number;
   alive: boolean;
   slot: number;
   ammo: number;
@@ -80,6 +91,9 @@ export interface NetPlayerSnap {
   hasPrimary: boolean;
   hasKnife: boolean;
   grenades: number;
+  smokeGrenades: number;
+  killStreak: number;
+  hasNuke: boolean;
   primaryWeaponId: WeaponId;
   kills: number;
   deaths: number;
@@ -116,7 +130,9 @@ export interface NetWorldSnapshot {
     parachute: boolean;
   }[];
   knives: { id: number; x: number; y: number; rot: number; state: 'flying' | 'stuck_world' | 'stuck_player' | 'dropped' }[];
-  grenades: { id: number; x: number; y: number; rot: number; fuse: number }[];
+  grenades: { id: number; kind: GrenadeKind; x: number; y: number; rot: number; fuse: number }[];
+  smokes: { id: number; x: number; y: number; r: number; life: number; maxLife: number }[];
+  nukeBombs: { id: number; x: number; y: number; rot: number }[];
 }
 
 export interface NetworkHandlers {

@@ -1,5 +1,8 @@
 import { emptyCommand, type PlayerCommand } from './types';
 
+/** Max interval (seconds) between two S / Down presses to trigger double-tap platform drop-through. */
+const DOUBLE_TAP_S_WINDOW = 0.28;
+
 /** Raw keyboard/mouse state -> PlayerCommand for the local player. */
 export class Input {
   private keys = new Set<string>();
@@ -10,6 +13,8 @@ export class Input {
   private mousePressed = false;
   private rightPressed = false;
   private wheel = 0;
+  private lastDownTapAt = -99;
+  private hudNukeRequested = false;
   enabled = true;
   onEscape: (() => void) | null = null;
 
@@ -54,6 +59,11 @@ export class Input {
     );
   }
 
+  /** Triggered when the player clicks the HUD Nuke button. */
+  requestHudNuke(): void {
+    this.hudNukeRequested = true;
+  }
+
   down(...codes: string[]): boolean {
     return codes.some((c) => this.keys.has(c));
   }
@@ -75,6 +85,18 @@ export class Input {
     c.moveX = (right ? 1 : 0) - (left ? 1 : 0);
     c.up = this.down('KeyW', 'ArrowUp');
     c.down = this.down('KeyS', 'ArrowDown', 'ControlLeft');
+
+    // Double-tap S (or Down Arrow) triggers platform drop-through alongside classic S + Space
+    if (this.hit('KeyS', 'ArrowDown')) {
+      const now = performance.now() * 0.001;
+      if (now - this.lastDownTapAt <= DOUBLE_TAP_S_WINDOW) {
+        c.dropDown = true;
+        this.lastDownTapAt = -99;
+      } else {
+        this.lastDownTapAt = now;
+      }
+    }
+
     c.jump = this.hit('Space');
     c.upPressed = false; // W is strictly for climbing walls/ladders, never jumping
     c.jumpHeld = this.down('Space');
@@ -82,17 +104,32 @@ export class Input {
     c.roll = this.hit('ShiftLeft', 'ShiftRight');
     c.fire = this.mouseDown;
     c.firePressed = this.mousePressed;
-    c.throwKnife = this.rightPressed || this.hit('KeyG');
+
+    const holdingGrenade = currentSlot === 3 || currentSlot === 4;
+    if (holdingGrenade && this.rightPressed) {
+      // Right Click while holding a grenade cancels and returns to Primary weapon
+      c.cancelGadget = true;
+    } else {
+      c.throwKnife = (this.rightPressed && currentSlot === 2) || this.hit('KeyG');
+    }
+
     c.throwGrenade = this.hit('KeyC');
     c.dropWeapon = this.hit('KeyX');
+    c.callNuke = this.hit('KeyN') || this.hudNukeRequested;
     c.aimX = aimX;
     c.aimY = aimY;
     c.reload = this.hit('KeyR');
+
     if (this.hit('Digit1')) c.switchSlot = 0;
     else if (this.hit('Digit2')) c.switchSlot = 1;
     else if (this.hit('Digit3', 'KeyF')) c.switchSlot = 2;
+    else if (this.hit('Digit4')) c.switchSlot = 3; // Lethal Frag Grenade in hand
+    else if (this.hit('Digit5')) c.switchSlot = 4; // Smoke Grenade in hand
     else if (this.hit('KeyQ')) c.switchSlot = currentSlot === 0 ? 1 : 0;
-    else if (this.wheel !== 0) c.switchSlot = (currentSlot + (this.wheel > 0 ? 1 : 2)) % 3;
+    else if (this.wheel !== 0) {
+      const baseSlot = currentSlot <= 2 ? currentSlot : 0;
+      c.switchSlot = (baseSlot + (this.wheel > 0 ? 1 : 2)) % 3;
+    }
     this.clearEdges();
     return c;
   }
@@ -101,6 +138,7 @@ export class Input {
     this.pressed.clear();
     this.mousePressed = false;
     this.rightPressed = false;
+    this.hudNukeRequested = false;
     this.wheel = 0;
   }
 }

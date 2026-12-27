@@ -1,4 +1,4 @@
-// Shared, serializable types. Everything that crosses the (future) network
+// Shared, serializable types. Everything that crosses the network
 // boundary lives here: commands go client -> server, events/snapshots go back.
 
 export interface Vec2 {
@@ -22,9 +22,10 @@ export type WeaponId =
   | 'revolver'
   | 'knife';
 export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher';
+export type GrenadeKind = 'frag' | 'smoke';
 
 /**
- * One tick of intent for one stickman. Local input, bots and (Phase 2)
+ * One tick of intent for one stickman. Local input, bots and
  * remote clients all produce these; the World only ever consumes commands.
  */
 export interface PlayerCommand {
@@ -32,19 +33,22 @@ export interface PlayerCommand {
   moveX: number; // -1..1
   up: boolean; // held (climb / ladder)
   down: boolean; // held (crouch / descend)
+  dropDown: boolean; // edge (double-tap S platform drop-through)
   jump: boolean; // edge
   jumpHeld: boolean; // held (variable jump height)
   spaceHeld: boolean; // held (Space specifically, for Jetpack thrust after double jump)
-  upPressed: boolean; // edge (W doubles as jump when not climbing)
+  upPressed: boolean; // edge
   roll: boolean; // edge
   fire: boolean; // held
   firePressed: boolean; // edge
+  cancelGadget: boolean; // edge (Right-Click cancels held grenade and returns to primary)
   throwKnife: boolean; // edge (Right-Click or G, when knife equipped)
-  throwGrenade: boolean; // edge (C)
+  throwGrenade: boolean; // edge (C quick-throw)
   dropWeapon: boolean; // edge (X)
+  callNuke: boolean; // edge (N or HUD nuke button when 5-kill streak nuke is ready)
   aimX: number; // world coords
   aimY: number;
-  switchSlot: number; // -1 = none, 0 primary, 1 secondary, 2 knife
+  switchSlot: number; // -1 = none, 0 primary, 1 secondary, 2 knife, 3 frag grenade (4), 4 smoke grenade (5)
   reload: boolean; // edge
 }
 
@@ -53,6 +57,7 @@ export function emptyCommand(): PlayerCommand {
     moveX: 0,
     up: false,
     down: false,
+    dropDown: false,
     jump: false,
     jumpHeld: false,
     spaceHeld: false,
@@ -60,9 +65,11 @@ export function emptyCommand(): PlayerCommand {
     roll: false,
     fire: false,
     firePressed: false,
+    cancelGadget: false,
     throwKnife: false,
     throwGrenade: false,
     dropWeapon: false,
+    callNuke: false,
     aimX: 0,
     aimY: 0,
     switchSlot: -1,
@@ -70,7 +77,7 @@ export function emptyCommand(): PlayerCommand {
   };
 }
 
-export type KillCause = WeaponId | 'lava' | 'grenade';
+export type KillCause = WeaponId | 'lava' | 'grenade' | 'nuke';
 
 /** Simulation events. Consumed by FX/audio/HUD locally, broadcast in Phase 2. */
 export type GameEvent =
@@ -82,6 +89,7 @@ export type GameEvent =
       weaponId: WeaponId;
       headshot: boolean;
       damage: number;
+      shieldHit?: boolean;
       x: number;
       y: number;
       dirX: number;
@@ -115,7 +123,10 @@ export type GameEvent =
   | { type: 'pickup'; id: number; label: string; color: string; x: number; y: number }
   | { type: 'jetpack'; id: number; x: number; y: number }
   | { type: 'knifethrow'; id: number }
-  | { type: 'explosion'; x: number; y: number; r: number };
+  | { type: 'explosion'; x: number; y: number; r: number }
+  | { type: 'smokepop'; x: number; y: number; r: number }
+  | { type: 'nukeready'; id: number }
+  | { type: 'nukecalled'; callerId: number; callerName: string };
 
 export const TEAM_COLORS: Record<TeamId, string> = {
   0: '#e8eaee',

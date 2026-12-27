@@ -781,6 +781,7 @@ export class SandboxMap extends PrebakedMap {
       { x: 1280, y: F, kind: 'jetpack' },
       { x: 1200, y: 580, kind: 'jetpack' },
       { x: 1200, y: F, kind: 'grenade' },
+      { x: 1040, y: F, kind: 'shield' },
     ];
 
     const g = [this.addNode(120, F), this.addNode(274, F), this.addNode(1200, F), this.addNode(2124, F), this.addNode(2280, F)];

@@ -1,7 +1,16 @@
 import { Projectile } from '../entities/Projectile';
 import { RUN_SPEED, Stickman, type CollisionMap } from '../entities/Stickman';
 import { WEAPONS, WeaponState } from '../entities/Weapon';
-import type { BreakableCrate, Grenade, Pickup, PickupKind, ThrownKnife } from '../entities/WorldObjects';
+import {
+  GRENADE_THROW_SPEED,
+  type BreakableCrate,
+  type Grenade,
+  type NukeBomb,
+  type Pickup,
+  type PickupKind,
+  type SmokeCloud,
+  type ThrownKnife,
+} from '../entities/WorldObjects';
 import type { KitDef } from '../data/kits';
 import type { SkinLoadout } from '../data/skins';
 import type { GameMap } from '../maps/MapBase';
@@ -9,11 +18,13 @@ import type { NetWorldSnapshot } from '../network/NetworkClient';
 import { Match } from './Match';
 import { GRAVITY, pointInSolid, raycast, segCircle, segRect, type Solid } from './Physics';
 import {
+  clamp,
   emptyCommand,
   pick,
   rand,
   type GameEvent,
   type GameMode,
+  type GrenadeKind,
   type KillCause,
   type PlayerCommand,
   type TeamId,
@@ -73,6 +84,8 @@ export class World {
   pickups: Pickup[] = [];
   knives: ThrownKnife[] = [];
   grenades: Grenade[] = [];
+  smokes: SmokeCloud[] = [];
+  nukeBombs: NukeBomb[] = [];
   events: GameEvent[] = [];
   time = 0;
   tick = 0;
@@ -109,6 +122,8 @@ export class World {
     this.pickups.length = 0;
     this.knives.length = 0;
     this.grenades.length = 0;
+    this.smokes.length = 0;
+    this.nukeBombs.length = 0;
     for (const sp of this.map.breakableSpawns) {
       this.spawnCrate(sp.x, sp.y);
     }
@@ -185,7 +200,28 @@ export class World {
   }
 
   lineOfSight(x0: number, y0: number, x1: number, y1: number): boolean {
-    return raycast(this.activeSolids, x0, y0, x1, y1) === null;
+    if (raycast(this.activeSolids, x0, y0, x1, y1) !== null) return false;
+    // Active smoke clouds block line of sight
+    for (const sc of this.smokes) {
+      if (sc.life <= 0.35) continue;
+      const grow = Math.min(1, (sc.maxLife - sc.life) / 0.36);
+      const curR = sc.r * (0.35 + 0.65 * grow) * 0.82;
+      if (segCircle(x0, y0, x1, y1, sc.x, sc.y, curR) >= 0) return false;
+    }
+    return true;
+  }
+
+  /** Returns normalized [0..1] distance along segment where an active smoke cloud occludes a laser/sightline. */
+  raycastSmoke(x0: number, y0: number, x1: number, y1: number): number {
+    let bestT = 1;
+    for (const sc of this.smokes) {
+      if (sc.life <= 0.25) continue;
+      const grow = Math.min(1, (sc.maxLife - sc.life) / 0.36);
+      const curR = sc.r * (0.35 + 0.65 * grow) * 0.84;
+      const t = segCircle(x0, y0, x1, y1, sc.x, sc.y, curR);
+      if (t >= 0 && t < bestT) bestT = t;
+    }
+    return bestT;
   }
 
   start(): void {
@@ -288,14 +324,37 @@ export class World {
   }
 
   private predictLocalCombat(p: Stickman, cmd: PlayerCommand): void {
+    if (cmd.callNuke && p.hasNuke) {
+      p.hasNuke = false;
+      p.killStreak = 0;
+    }
+
     if (cmd.switchSlot >= 0) {
       if (cmd.switchSlot === 0 && !p.hasPrimary) {
         // Primary dropped
       } else if (cmd.switchSlot === 2 && !p.hasKnife) {
         // Knife thrown
+      } else if (cmd.switchSlot === 3 && p.grenades <= 0) {
+        // Out of frag grenades
+      } else if (cmd.switchSlot === 4 && p.smokeGrenades <= 0) {
+        // Out of smoke grenades
       } else {
         p.switchTo(cmd.switchSlot, this.emit);
       }
+    }
+
+    if (p.isHoldingGrenade) {
+      if ((p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        return;
+      }
+      if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
+        if (p.slot === 3) p.grenades--;
+        else p.smokeGrenades--;
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        this.emit({ type: 'knifethrow', id: p.id });
+      }
+      return;
     }
 
     if (cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
@@ -356,13 +415,13 @@ export class World {
       const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
       let spread = d.spread + p.bloom + d.moveSpread * speedN;
       if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-      if (p.crouching) spread *= 0.5;
+      if (p.crouching) spread *= 0.34;
       for (let i = 0; i < d.pellets; i++) {
         const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
         this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
       }
-      p.bloom = Math.min(d.maxBloom, p.bloom + d.bloom);
-      p.recoil = 1;
+      p.bloom = Math.min(d.maxBloom, p.bloom + (p.crouching ? d.bloom * 0.5 : d.bloom));
+      p.recoil = p.crouching ? 0.6 : 1;
       if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
       const m = p.muzzle();
       this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
@@ -374,10 +433,19 @@ export class World {
     const solids = this.activeSolids;
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
+      const rem = pr.def.range - pr.traveled;
+      if (rem <= 0) {
+        pr.alive = false;
+        continue;
+      }
       const x0 = pr.x;
       const y0 = pr.y;
-      const x1 = x0 + pr.vx * dt;
-      const y1 = y0 + pr.vy * dt;
+      const dx = pr.vx * dt;
+      const dy = pr.vy * dt;
+      const rawLen = Math.hypot(dx, dy);
+      const cap = rawLen > rem && rawLen > 0 ? rem / rawLen : 1;
+      const x1 = x0 + dx * cap;
+      const y1 = y0 + dy * cap;
       const wall = raycast(solids, x0, y0, x1, y1);
       let bestT = wall ? wall.t : 1;
       let hitBody = false;
@@ -402,7 +470,7 @@ export class World {
         pr.alive = false;
         continue;
       }
-      const segLen = Math.hypot(x1 - x0, y1 - y0);
+      const segLen = rawLen * cap;
       if (wall) {
         const hx = x0 + (x1 - x0) * wall.t;
         const hy = y0 + (y1 - y0) * wall.t;
@@ -433,21 +501,43 @@ export class World {
       pr.x = x1;
       pr.y = y1;
       pr.traveled += segLen;
-      if (pr.traveled > pr.def.range) pr.alive = false;
+      if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
     }
     this.projectiles = this.projectiles.filter((p) => p.alive);
   }
 
   // ------------------------------------------------------------ combat
   private handleCombat(p: Stickman, cmd: PlayerCommand): void {
+    // 5-kill streak Tactical Nuke activation (Key N or HUD button)
+    if (cmd.callNuke && p.hasNuke) {
+      this.triggerNuke(p);
+    }
+
     if (cmd.switchSlot >= 0) {
       if (cmd.switchSlot === 0 && !p.hasPrimary) {
         // Primary dropped; stay on Secondary/Knife
       } else if (cmd.switchSlot === 2 && !p.hasKnife) {
         // Can't equip knife while thrown
+      } else if (cmd.switchSlot === 3 && p.grenades <= 0) {
+        // No frag grenades left
+      } else if (cmd.switchSlot === 4 && p.smokeGrenades <= 0) {
+        // No smoke grenades left
       } else {
         p.switchTo(cmd.switchSlot, this.emit);
       }
+    }
+
+    // Hand-held Frag [4] or Smoke [5] Grenade mode: LMB throws, RMB cancels back to Primary
+    if (p.isHoldingGrenade) {
+      if ((p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        return;
+      }
+      if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
+        this.launchGrenade(p, p.slot === 3 ? 'frag' : 'smoke');
+        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+      }
+      return;
     }
 
     // Manual weapon drop (X): drops current Primary onto the ground as a collectible pickup
@@ -469,9 +559,9 @@ export class World {
       return;
     }
 
-    // Dedicated throwable grenade (C)
+    // Quick Frag throw (C)
     if (cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
-      this.throwGrenade(p);
+      this.launchGrenade(p, 'frag');
       return;
     }
 
@@ -513,13 +603,13 @@ export class World {
     const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
     let spread = d.spread + p.bloom + d.moveSpread * speedN;
     if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-    if (p.crouching) spread *= 0.5;
+    if (p.crouching) spread *= 0.34;
     for (let i = 0; i < d.pellets; i++) {
       const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
       this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
     }
-    p.bloom = Math.min(d.maxBloom, p.bloom + d.bloom);
-    p.recoil = 1;
+    p.bloom = Math.min(d.maxBloom, p.bloom + (p.crouching ? d.bloom * 0.5 : d.bloom));
+    p.recoil = p.crouching ? 0.6 : 1;
     if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
     const m = p.muzzle();
     this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
@@ -587,24 +677,53 @@ export class World {
     this.emit({ type: 'knifethrow', id: p.id });
   }
 
-  private throwGrenade(p: Stickman): void {
-    p.grenades--;
+  private launchGrenade(p: Stickman, kind: GrenadeKind): void {
+    if (kind === 'frag') p.grenades = Math.max(0, p.grenades - 1);
+    else p.smokeGrenades = Math.max(0, p.smokeGrenades - 1);
     p.spawnProtect = 0;
     const sh = p.shoulder();
-    const speed = 660;
     this.grenades.push({
       id: this.nextObjId++,
+      kind,
       x: sh.x + Math.cos(p.aim) * 12,
       y: sh.y + Math.sin(p.aim) * 12,
-      vx: Math.cos(p.aim) * speed + p.vx * 0.3,
-      vy: Math.sin(p.aim) * speed - 120,
+      vx: Math.cos(p.aim) * GRENADE_THROW_SPEED + p.vx * 0.25,
+      vy: Math.sin(p.aim) * GRENADE_THROW_SPEED - 110,
       rot: 0,
       ownerId: p.id,
       team: p.team,
-      fuse: 1.6,
+      fuse: kind === 'smoke' ? 1.15 : 1.55,
       age: 0,
     });
     this.emit({ type: 'knifethrow', id: p.id });
+  }
+
+  private triggerNuke(caller: Stickman): void {
+    caller.hasNuke = false;
+    caller.killStreak = 0;
+    this.emit({ type: 'nukecalled', callerId: caller.id, callerName: caller.name });
+
+    const bombCount = 9;
+    const others = this.players.filter((s) => s.alive && s.id !== caller.id);
+    for (let i = 0; i < bombCount; i++) {
+      const spanX = 160 + ((this.map.width - 320) * i) / (bombCount - 1);
+      // Mix wide arena carpet-bombing with precision warheads aimed over live enemies
+      const target = others.length > 0 && i % 2 === 1 ? others[(i >> 1) % others.length] : null;
+      const bx = clamp(target ? target.x + rand(-45, 45) : spanX + rand(-65, 65), 110, this.map.width - 110);
+      const vx = rand(-48, 48);
+      const vy = 1080;
+      this.nukeBombs.push({
+        id: this.nextObjId++,
+        x: bx,
+        y: -50 - rand(0, 60),
+        vx,
+        vy,
+        rot: Math.atan2(vy, vx),
+        callerId: caller.id,
+        delay: 0.06 + i * 0.095,
+        isFinal: i === bombCount - 1,
+      });
+    }
   }
 
   private damageCrate(c: BreakableCrate, amount: number): void {
@@ -625,7 +744,17 @@ export class World {
       }
       const r = Math.random();
       const kind: PickupKind =
-        r < 0.22 ? 'jetpack' : r < 0.44 ? 'medkit' : r < 0.66 ? 'ammo' : r < 0.84 ? 'grenade' : 'rare_weapon';
+        r < 0.18
+          ? 'jetpack'
+          : r < 0.4
+            ? 'shield'
+            : r < 0.57
+              ? 'medkit'
+              : r < 0.72
+                ? 'ammo'
+                : r < 0.87
+                  ? 'grenade'
+                  : 'rare_weapon';
       this.spawnPickup(c.x + c.w / 2, c.y + c.h / 2, kind, false, false);
     }
   }
@@ -641,7 +770,8 @@ export class World {
         this.airdropT = this.map.id === 'sandbox' ? 14 : 22;
         if (this.pickups.length < 10) {
           const ax = rand(220, this.map.width - 220);
-          const kind: PickupKind = Math.random() < 0.55 ? 'jetpack' : Math.random() < 0.5 ? 'rare_weapon' : 'medkit';
+          const ar = Math.random();
+          const kind: PickupKind = ar < 0.42 ? 'jetpack' : ar < 0.7 ? 'shield' : ar < 0.86 ? 'rare_weapon' : 'medkit';
           this.spawnPickup(ax, 70, kind, false, true);
         }
       }
@@ -826,19 +956,20 @@ export class World {
       }
       const fy = pointInSolid(solids, g.x, ny, true);
       if (fy) {
-        g.vy = -g.vy * 0.45;
-        g.vx *= 0.78;
+        g.vy = -g.vy * (g.kind === 'smoke' ? 0.32 : 0.45);
+        g.vx *= g.kind === 'smoke' ? 0.62 : 0.78;
+        if (g.kind === 'smoke') g.fuse = Math.min(g.fuse, 0.25);
       } else {
         g.y = ny;
       }
       g.rot += g.vx * dt * 0.05;
 
       let explode = g.fuse <= 0;
-      if (!explode && g.age > 0.14) {
+      if (!explode && g.kind === 'frag' && g.age > 0.14) {
         for (const s of this.players) {
           if (!s.alive || s.id === g.ownerId) continue;
           if (this.mode === 'tdm' && s.team === g.team) continue;
-          if (Math.hypot(s.x - g.x, s.y - 28 - g.y) < 22) {
+          if (Math.hypot(s.x - g.x, s.y - 28 - g.y) < 24) {
             explode = true;
             break;
           }
@@ -847,6 +978,62 @@ export class World {
       if (explode) {
         this.detonateGrenade(g);
         this.grenades.splice(i, 1);
+      }
+    }
+
+    for (let i = this.smokes.length - 1; i >= 0; i--) {
+      this.smokes[i].life -= dt;
+      if (this.smokes[i].life <= 0) this.smokes.splice(i, 1);
+    }
+
+    for (let i = this.nukeBombs.length - 1; i >= 0; i--) {
+      const b = this.nukeBombs[i];
+      if (b.delay > 0) {
+        b.delay -= dt;
+        continue;
+      }
+      b.vy = Math.min(b.vy + 1450 * dt, 1750);
+      b.rot = Math.atan2(b.vy, b.vx);
+      const x0 = b.x;
+      const y0 = b.y;
+      const x1 = x0 + b.vx * dt;
+      const y1 = y0 + b.vy * dt;
+      const hit = y1 > 40 ? raycast(solids, x0, Math.max(0, y0), x1, y1) : null;
+      const hitBottom = y1 >= this.map.height - 95 || this.map.isInLava(x1, y1);
+
+      if (hit || hitBottom) {
+        const hx = hit ? hit.x : x1;
+        const hy = hit ? hit.y : Math.min(y1, this.map.height - 95);
+        this.detonateNukeBomb(b, hx, hy);
+        this.nukeBombs.splice(i, 1);
+      } else {
+        b.x = x1;
+        b.y = y1;
+      }
+    }
+  }
+
+  private detonateNukeBomb(b: NukeBomb, hx: number, hy: number): void {
+    this.emit({ type: 'explosion', x: hx, y: hy, r: 260 });
+    for (const c of this.crates) {
+      if (c.alive && Math.hypot(c.x + c.w / 2 - hx, c.y + c.h / 2 - hy) < 260) {
+        this.damageCrate(c, 200);
+      }
+    }
+    for (const s of this.players) {
+      if (!s.alive || s.id === b.callerId) continue;
+      const dx = s.x - hx;
+      const dy = s.y - 28 - hy;
+      const d = Math.hypot(dx, dy);
+      if (d < 360 || b.isFinal) {
+        if (d >= 360 && b.isFinal) {
+          this.emit({ type: 'explosion', x: s.x, y: s.y - 24, r: 230 });
+        }
+        const nx = d > 1 ? dx / d : rand(-0.5, 0.5);
+        const ny = d > 1 ? dy / d - 0.45 : -1;
+        s.spawnProtect = 0;
+        s.shield = 0;
+        this.kill(s, b.callerId, 'nuke', false, nx, ny, 1650);
       }
     }
   }
@@ -863,6 +1050,11 @@ export class World {
         p.hp = p.maxHp;
         this.emit({ type: 'pickup', id: p.id, label: '+FULL HP', color: '#4ade80', x: p.x, y: p.y - 56 });
         return true;
+      case 'shield':
+        if (p.shield >= p.maxShield) return false;
+        p.shield = Math.min(p.maxShield, p.shield + 50);
+        this.emit({ type: 'pickup', id: p.id, label: '+50 SHIELD', color: '#38bdf8', x: p.x, y: p.y - 56 });
+        return true;
       case 'ammo':
         for (const w of p.weapons) {
           if (!w.isMelee) {
@@ -873,8 +1065,10 @@ export class World {
         this.emit({ type: 'pickup', id: p.id, label: '+AMMO FULL', color: '#f5b942', x: p.x, y: p.y - 56 });
         return true;
       case 'grenade':
+        if (p.grenades >= 3 && p.smokeGrenades >= 3) return false;
         p.grenades = Math.min(3, p.grenades + 1);
-        this.emit({ type: 'pickup', id: p.id, label: '+1 GRENADE [C]', color: '#fb923c', x: p.x, y: p.y - 56 });
+        p.smokeGrenades = Math.min(3, p.smokeGrenades + 1);
+        this.emit({ type: 'pickup', id: p.id, label: '+1 FRAG & SMOKE [4/5]', color: '#fb923c', x: p.x, y: p.y - 56 });
         return true;
       case 'rare_weapon': {
         const wid = pk.weaponId ?? 'sniper';
@@ -894,33 +1088,64 @@ export class World {
   }
 
   private detonateGrenade(g: Grenade): void {
-    const r = 145;
+    if (g.kind === 'smoke') {
+      const r = 128;
+      this.smokes.push({
+        id: this.nextObjId++,
+        x: g.x,
+        y: g.y - 18,
+        r,
+        life: 7.5,
+        maxLife: 7.5,
+      });
+      this.emit({ type: 'smokepop', x: g.x, y: g.y - 18, r });
+      return;
+    }
+
+    // High-lethality Frag Grenade blast
+    const r = 185;
     this.emit({ type: 'explosion', x: g.x, y: g.y, r });
     for (const c of this.crates) {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - g.x, c.y + c.h / 2 - g.y) < r) {
-        this.damageCrate(c, 80);
+        this.damageCrate(c, 110);
       }
     }
     for (const s of this.players) {
-      if (!s.alive) continue;
+      if (!s.alive || s.spawnProtect > 0) continue;
       if (this.mode === 'tdm' && s.id !== g.ownerId && s.team === g.team) continue;
       const dx = s.x - g.x;
       const dy = s.y - 28 - g.y;
       const d = Math.hypot(dx, dy);
       if (d > r) continue;
-      const falloff = 1 - (d / r) * 0.72;
-      const dmg = Math.round(115 * falloff);
+      const falloff = 1 - (d / r) * 0.62;
+      const dmg = Math.round(185 * falloff);
       const nx = d > 1 ? dx / d : 0;
       const ny = d > 1 ? dy / d - 0.35 : -1;
-      s.hp -= dmg;
+      const absorbed = Math.min(s.shield, dmg);
+      s.shield -= absorbed;
+      s.hp -= dmg - absorbed;
       s.lastHitTime = s.time;
-      s.flash = 0.14;
-      s.vx += nx * 380 * falloff;
-      s.vy += ny * 380 * falloff;
-      this.emit({ type: 'hit', victimId: s.id, attackerId: g.ownerId, weaponId: 'shotgun', headshot: false, damage: dmg, x: s.x, y: s.y - 28, dirX: nx, dirY: ny, fromX: g.x, fromY: g.y });
+      s.flash = 0.16;
+      s.vx += nx * 460 * falloff;
+      s.vy += ny * 440 * falloff;
+      this.emit({
+        type: 'hit',
+        victimId: s.id,
+        attackerId: g.ownerId,
+        weaponId: 'shotgun',
+        headshot: false,
+        damage: dmg,
+        shieldHit: absorbed > 0,
+        x: s.x,
+        y: s.y - 28,
+        dirX: nx,
+        dirY: ny,
+        fromX: g.x,
+        fromY: g.y,
+      });
       if (s.hp <= 0) {
-        this.kill(s, g.ownerId, 'grenade', false, nx, ny, 1400 * falloff);
+        this.kill(s, g.ownerId, 'grenade', false, nx, ny, 1650 * falloff);
       }
     }
   }
@@ -930,10 +1155,19 @@ export class World {
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
       pr.age += dt;
+      const rem = pr.def.range - pr.traveled;
+      if (rem <= 0) {
+        pr.alive = false;
+        continue;
+      }
       const x0 = pr.x;
       const y0 = pr.y;
-      const x1 = x0 + pr.vx * dt;
-      const y1 = y0 + pr.vy * dt;
+      const dx = pr.vx * dt;
+      const dy = pr.vy * dt;
+      const rawLen = Math.hypot(dx, dy);
+      const cap = rawLen > rem && rawLen > 0 ? rem / rawLen : 1;
+      const x1 = x0 + dx * cap;
+      const y1 = y0 + dy * cap;
       const wall = raycast(solids, x0, y0, x1, y1);
       let bestT = wall ? wall.t : 1;
       let victim: Stickman | null = null;
@@ -959,7 +1193,7 @@ export class World {
       }
       const hx = x0 + (x1 - x0) * bestT;
       const hy = y0 + (y1 - y0) * bestT;
-      const segLen = Math.hypot(x1 - x0, y1 - y0);
+      const segLen = rawLen * cap;
       pr.traveled += segLen * bestT;
       const sp = pr.speed || 1;
       const dirX = pr.vx / sp;
@@ -986,7 +1220,7 @@ export class World {
         pr.py = y0;
         pr.x = x1;
         pr.y = y1;
-        if (pr.traveled > pr.def.range) pr.alive = false;
+        if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
       }
     }
     this.projectiles = this.projectiles.filter((p) => p.alive);
@@ -1009,7 +1243,9 @@ export class World {
     const def = WEAPONS[weapon];
     const attacker = this.get(attackerId);
     amount = Math.round(amount);
-    victim.hp -= amount;
+    const absorbed = Math.min(victim.shield, amount);
+    victim.shield -= absorbed;
+    victim.hp -= amount - absorbed;
     victim.lastHitTime = victim.time;
     victim.flash = 0.12;
     victim.lastAttacker = attackerId;
@@ -1019,14 +1255,30 @@ export class World {
       victim.vy += dirY * def.knockback * 0.4;
     }
     if (attacker) attacker.damageDealt += amount;
-    this.emit({ type: 'hit', victimId: victim.id, attackerId, weaponId: weapon, headshot, damage: amount, x, y, dirX, dirY, fromX, fromY });
-    if (victim.hp <= 0) this.kill(victim, attackerId, weapon, headshot, dirX, dirY, def.killForce * (headshot ? 1.15 : 1));
+    this.emit({
+      type: 'hit',
+      victimId: victim.id,
+      attackerId,
+      weaponId: weapon,
+      headshot,
+      damage: amount,
+      shieldHit: absorbed > 0,
+      x,
+      y,
+      dirX,
+      dirY,
+      fromX,
+      fromY,
+    });
+    if (victim.hp <= 0) this.kill(victim, attackerId, weapon, headshot, dirX, dirY, def.killForce * (headshot ? 1.25 : 1));
   }
 
   kill(victim: Stickman, killerId: number, cause: KillCause, headshot: boolean, dirX: number, dirY: number, force: number): void {
     if (!victim.alive) return;
     victim.alive = false;
     victim.hp = 0;
+    victim.shield = 0;
+    victim.killStreak = 0;
     victim.deaths++;
     victim.killedBy = killerId;
     if (victim.hasJetpack) {
@@ -1038,6 +1290,13 @@ export class World {
     if (killer && killer !== victim) {
       killer.kills++;
       if (headshot) killer.headshots++;
+      if (cause !== 'nuke') {
+        killer.killStreak++;
+        if (killer.killStreak >= 5 && killer.killStreak % 5 === 0 && !killer.hasNuke) {
+          killer.hasNuke = true;
+          this.emit({ type: 'nukeready', id: killer.id });
+        }
+      }
     }
     this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
     this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
@@ -1063,6 +1322,7 @@ export class World {
         aim: Math.round(p.aim * 1000) / 1000,
         facing: p.facing,
         hp: Math.ceil(p.hp),
+        shield: Math.ceil(p.shield),
         alive: p.alive,
         slot: p.slot,
         ammo: p.weapon.ammo,
@@ -1094,6 +1354,9 @@ export class World {
         hasPrimary: p.hasPrimary,
         hasKnife: p.hasKnife,
         grenades: p.grenades,
+        smokeGrenades: p.smokeGrenades,
+        killStreak: p.killStreak,
+        hasNuke: p.hasNuke,
         primaryWeaponId: p.weapons[0].def.id,
         kills: p.kills,
         deaths: p.deaths,
@@ -1142,11 +1405,28 @@ export class World {
       })),
       grenades: this.grenades.map((g) => ({
         id: g.id,
+        kind: g.kind,
         x: Math.round(g.x),
         y: Math.round(g.y),
         rot: Math.round(g.rot * 100) / 100,
         fuse: Math.round(g.fuse * 100) / 100,
       })),
+      smokes: this.smokes.map((sc) => ({
+        id: sc.id,
+        x: Math.round(sc.x),
+        y: Math.round(sc.y),
+        r: sc.r,
+        life: Math.round(sc.life * 100) / 100,
+        maxLife: sc.maxLife,
+      })),
+      nukeBombs: this.nukeBombs
+        .filter((b) => b.delay <= 0)
+        .map((b) => ({
+          id: b.id,
+          x: Math.round(b.x),
+          y: Math.round(b.y),
+          rot: Math.round(b.rot * 100) / 100,
+        })),
     };
   }
 
@@ -1187,10 +1467,13 @@ export class World {
         // --- Local predicted non-host player: seq-matched history comparison & replay reconciliation
         const wasAlive = p.alive;
         p.hp = ps.hp;
+        p.shield = ps.shield;
         p.alive = ps.alive;
         p.kills = ps.kills;
         p.deaths = ps.deaths;
         p.headshots = ps.headshots;
+        p.killStreak = ps.killStreak;
+        p.hasNuke = ps.hasNuke;
         p.respawnT = ps.respawnT;
         p.spawnProtect = ps.spawnProtect;
         if (ps.flash > p.flash) p.flash = ps.flash;
@@ -1199,11 +1482,17 @@ export class World {
         p.hasPrimary = ps.hasPrimary;
         p.hasKnife = ps.hasKnife;
         p.grenades = ps.grenades;
+        p.smokeGrenades = ps.smokeGrenades;
         if (p.weapons[0].def.id !== ps.primaryWeaponId) {
           p.weapons[0] = new WeaponState(ps.primaryWeaponId);
           p.slot = ps.slot;
         }
-        if ((!ps.hasPrimary && p.slot === 0) || (!ps.hasKnife && p.slot === 2)) {
+        if (
+          (!ps.hasPrimary && p.slot === 0) ||
+          (!ps.hasKnife && p.slot === 2) ||
+          (ps.grenades <= 0 && p.slot === 3) ||
+          (ps.smokeGrenades <= 0 && p.slot === 4)
+        ) {
           p.slot = ps.slot;
         }
         p.weapon.reserve = ps.reserve;
@@ -1245,6 +1534,7 @@ export class World {
       p.vy = ps.vy;
       p.facing = ps.facing;
       p.hp = ps.hp;
+      p.shield = ps.shield;
       p.alive = ps.alive;
       if (p.weapons[0].def.id !== ps.primaryWeaponId) {
         p.weapons[0] = new WeaponState(ps.primaryWeaponId);
@@ -1272,6 +1562,9 @@ export class World {
       p.hasPrimary = ps.hasPrimary;
       p.hasKnife = ps.hasKnife;
       p.grenades = ps.grenades;
+      p.smokeGrenades = ps.smokeGrenades;
+      p.killStreak = ps.killStreak;
+      p.hasNuke = ps.hasNuke;
       p.kills = ps.kills;
       p.deaths = ps.deaths;
       p.headshots = ps.headshots;
@@ -1324,6 +1617,15 @@ export class World {
       ownerId: -1,
       team: 0,
       age: 0.2,
+    }));
+    this.smokes = snap.smokes.map((sc) => ({ ...sc }));
+    this.nukeBombs = snap.nukeBombs.map((b) => ({
+      ...b,
+      vx: 0,
+      vy: 1100,
+      callerId: -1,
+      delay: 0,
+      isFinal: false,
     }));
   }
 
@@ -1386,12 +1688,14 @@ export class World {
     const savedFacing = p.facing;
     const savedHp = p.hp;
     const savedFlash = p.flash;
+    const savedSlot = p.slot;
 
-    // Load authoritative movement state at `ps.ackSeq`
+    // Load authoritative movement state at `ps.ackSeq` (including slot for weapon-weight speed parity)
     p.x = ps.x;
     p.y = ps.y;
     p.vx = ps.vx;
     p.vy = ps.vy;
+    p.slot = ps.slot;
     p.grounded = ps.grounded;
     p.crouching = ps.crouching;
     p.rolling = ps.rollT > 0;
@@ -1415,12 +1719,15 @@ export class World {
 
     // Replay unacknowledged frames (`seq > ps.ackSeq`) using exact fixed-step physics
     for (const frame of this.inputHistory) {
+      if (frame.cmd.switchSlot >= 0 && frame.cmd.switchSlot <= 4) p.slot = frame.cmd.switchSlot;
+      else if (frame.cmd.cancelGadget && (p.slot === 3 || p.slot === 4)) p.slot = p.hasPrimary ? 0 : 1;
       p.update(frame.cmd, frame.dt, this.collisionMap, NOOP_EMIT);
       frame.x = p.x;
       frame.y = p.y;
     }
 
     // Restore visual/aim state
+    p.slot = savedSlot;
     p.time = savedTime;
     p.runPhase = savedRunPhase;
     p.climbPhase = savedClimbPhase;

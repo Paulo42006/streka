@@ -9,7 +9,16 @@ import {
   type Rect,
   type Solid,
 } from '../core/Physics';
-import { TEAM_COLORS, clamp, type GameEvent, type PlayerCommand, type TeamId, type Vec2, type WeaponId } from '../core/types';
+import {
+  TEAM_COLORS,
+  clamp,
+  type GameEvent,
+  type GrenadeKind,
+  type PlayerCommand,
+  type TeamId,
+  type Vec2,
+  type WeaponId,
+} from '../core/types';
 import type { KitDef } from '../data/kits';
 import { isFullFaceMask, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
 import { WEAPONS, WeaponState, drawWeapon } from './Weapon';
@@ -64,6 +73,8 @@ export class Stickman implements Body {
   alive = false;
   hp = 100;
   maxHp = 100;
+  shield = 0;
+  maxShield = 100;
   lastHitTime = -99;
   spawnProtect = 0;
   respawnT = 0;
@@ -104,7 +115,10 @@ export class Stickman implements Body {
   private jetpackEmitT = 0;
   hasPrimary = true;
   hasKnife = true;
-  grenades = 0;
+  grenades = 1;
+  smokeGrenades = 1;
+  killStreak = 0;
+  hasNuke = false;
 
   facing = 1;
   aim = 0;
@@ -142,7 +156,19 @@ export class Stickman implements Body {
   }
 
   get weapon(): WeaponState {
-    return this.weapons[this.slot];
+    return this.weapons[this.slot <= 2 ? this.slot : 0];
+  }
+
+  get isHoldingGrenade(): boolean {
+    return this.slot === 3 || this.slot === 4;
+  }
+
+  get heldGrenadeKind(): GrenadeKind | null {
+    return this.slot === 3 ? 'frag' : this.slot === 4 ? 'smoke' : null;
+  }
+
+  get moveSpeedMult(): number {
+    return this.isHoldingGrenade ? 1.08 : this.weapon.def.moveMult;
   }
 
   spawn(x: number, y: number): void {
@@ -152,6 +178,7 @@ export class Stickman implements Body {
     this.vy = 0;
     this.alive = true;
     this.hp = this.maxHp;
+    this.shield = 0;
     this.spawnProtect = 1.5;
     this.h = STAND_H;
     this.crouching = false;
@@ -175,7 +202,9 @@ export class Stickman implements Body {
     this.jetpackOverheated = false;
     this.hasPrimary = true;
     this.hasKnife = true;
-    this.grenades = 0;
+    this.grenades = 1;
+    this.smokeGrenades = 1;
+    this.killStreak = 0;
     this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
   }
 
@@ -432,7 +461,7 @@ export class Stickman implements Body {
           this.h = STAND_H;
         }
 
-        const speed = this.crouching ? CROUCH_SPEED : RUN_SPEED * this.weapon.def.moveMult;
+        const speed = (this.crouching ? CROUCH_SPEED : RUN_SPEED) * this.moveSpeedMult;
         // Briefly dampen air-control BACK toward the kicked wall so the wall-jump arc clears cleanly
         const pushingBackToWall = this.wallJumpLock > 0 && moveDir === this.wallJumpLockDir;
         const target = pushingBackToWall ? this.vx : cmd.moveX * speed;
@@ -481,6 +510,15 @@ export class Stickman implements Body {
         if (this.vy < -200 && !cmd.jumpHeld && !this.jumpCut) {
           this.vy *= 0.5;
           this.jumpCut = true;
+        }
+
+        // Double-tap S drop-through on one-way platforms (keeps classic S + Space right below intact!)
+        if (cmd.dropDown && this.grounded && this.ground?.oneWay) {
+          this.dropT = 0.22;
+          this.y += 1;
+          ignoreOneWay = true;
+          this.crouching = false;
+          this.h = STAND_H;
         }
 
         if (this.jumpBuf > 0) {
@@ -540,8 +578,9 @@ export class Stickman implements Body {
       this.slashT += dt / SLASH_TIME;
       if (this.slashT >= 1) this.slashT = -1;
     }
-    this.recoil = Math.max(0, this.recoil - dt * 9);
-    this.bloom = Math.max(0, this.bloom - dt * 0.14);
+    this.recoil = Math.max(0, this.recoil - dt * (this.crouching ? 12 : 9));
+    this.bloom = Math.max(0, this.bloom - dt * (this.crouching ? 0.25 : 0.14));
+    if (this.isHoldingGrenade) return;
     const w = this.weapon;
     if (w.reloading) {
       w.reloadT -= dt;
@@ -553,16 +592,19 @@ export class Stickman implements Body {
   }
 
   switchTo(slot: number, emit: Emit): void {
-    if (slot === this.slot || slot < 0 || slot > 2) return;
-    this.weapon.cancelReload();
+    if (slot === this.slot || slot < 0 || slot > 4) return;
+    if (slot === 3 && this.grenades <= 0) return;
+    if (slot === 4 && this.smokeGrenades <= 0) return;
+    if (!this.isHoldingGrenade) this.weapon.cancelReload();
     this.slot = slot;
-    this.switchT = this.weapon.def.draw;
+    this.switchT = slot >= 3 ? 0.15 : this.weapon.def.draw;
     this.slashT = -1;
     emit({ type: 'switch', id: this.id });
   }
 
   poseInput(): PoseInput {
     const w = this.weapon;
+    const drawDur = this.isHoldingGrenade ? 0.15 : w.def.draw;
     return {
       x: this.x,
       y: this.y,
@@ -584,10 +626,11 @@ export class Stickman implements Body {
       holster: this.holstered,
       climbPhase: this.climbPhase,
       weapon: w.def.id,
+      heldGrenade: !this.holstered && !this.rolling ? this.heldGrenadeKind : null,
       slash: this.slashT,
       recoil: this.recoil,
-      reload: w.reloading ? w.reloadProgress : -1,
-      switching: this.switchT > 0 ? clamp(this.switchT / w.def.draw, 0, 1) : 0,
+      reload: !this.isHoldingGrenade && w.reloading ? w.reloadProgress : -1,
+      switching: this.switchT > 0 ? clamp(this.switchT / drawDur, 0, 1) : 0,
       jumpsUsed: this.jumpsUsed,
       time: this.time,
       vx: this.vx,
@@ -622,6 +665,7 @@ export interface PoseInput {
   holster: boolean;
   climbPhase: number;
   weapon: WeaponId;
+  heldGrenade?: GrenadeKind | null;
   slash: number;
   recoil: number;
   reload: number;
@@ -649,6 +693,7 @@ export interface Pose {
   gun: Vec2;
   gunAngle: number;
   weapon: WeaponId;
+  heldGrenade?: GrenadeKind | null;
   vx: number;
   vy?: number;
   time: number;
@@ -704,6 +749,7 @@ function lerpPose(a: Pose, b: Pose, t: number): Pose {
     gun: lerpV(a.gun, b.gun, t),
     gunAngle: b.gunAngle,
     weapon: b.weapon,
+    heldGrenade: b.heldGrenade,
     vx: b.vx,
     vy: b.vy,
     time: b.time,
@@ -919,7 +965,13 @@ export function computePose(p: PoseInput): Pose {
   let showGun = true;
   const armBend = Math.cos(p.aim) >= 0 ? 1 : -1;
 
-  if (def.kind === 'knife') {
+  if (p.heldGrenade) {
+    showGun = false;
+    // Throwing hand cocked back holding the grenade; lead hand sighting along throw vector
+    handF = v(shoulder.x - dir.x * 5 - f * 5, shoulder.y - 7 - dir.y * 3);
+    handB = v(shoulder.x + dir.x * 16, shoulder.y + dir.y * 16);
+    gun = handF;
+  } else if (def.kind === 'knife') {
     if (p.slash >= 0) {
       const e = 1 - Math.pow(1 - p.slash, 3);
       const sa = p.aim + (-1.7 + 3.2 * e) * armBend;
@@ -973,6 +1025,7 @@ export function computePose(p: PoseInput): Pose {
     gun,
     gunAngle,
     weapon: p.weapon,
+    heldGrenade: p.heldGrenade,
     vx: p.vx,
     vy: p.vy,
     time: p.time,
@@ -1172,6 +1225,25 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   ctx.arc(pose.handF.x, pose.handF.y, 2.6, 0, Math.PI * 2);
   ctx.arc(pose.handB.x, pose.handB.y, 2.6, 0, Math.PI * 2);
   ctx.fill();
+
+  // Held Frag [4] or Smoke [5] grenade in throwing hand
+  if (pose.heldGrenade) {
+    const gx = pose.handF.x;
+    const gy = pose.handF.y - 1.5;
+    if (pose.heldGrenade === 'smoke') {
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(gx - 3.2, gy - 5, 6.4, 10);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(gx - 3.2, gy - 1.2, 6.4, 2.4);
+    } else {
+      ctx.fillStyle = '#36472e';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f5b942';
+      ctx.fillRect(gx - 3.2, gy - 0.9, 6.4, 1.8);
+    }
+  }
 
   // Blonde Girl back-hair layer drapes naturally behind neck & shoulders before head circle draws
   if (look.skin.head === 'blonde_girl') {
@@ -1809,11 +1881,17 @@ export function drawNameTag(
   ctx.lineTo(s.x, top + 1.5);
   ctx.closePath();
   ctx.fill();
-  if (s.hp < s.maxHp && !isLocal) {
+  if ((s.hp < s.maxHp || s.shield > 0) && !isLocal) {
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(s.x - 13, top - 22, 26, 3);
     ctx.fillStyle = s.hp > 50 ? '#4ade80' : s.hp > 25 ? '#ffb020' : '#ff4d4f';
     ctx.fillRect(s.x - 13, top - 22, 26 * (s.hp / s.maxHp), 3);
+    if (s.shield > 0) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(s.x - 13, top - 26, 26, 2.5);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(s.x - 13, top - 26, 26 * Math.min(1, s.shield / s.maxShield), 2.5);
+    }
   }
   ctx.restore();
 }
