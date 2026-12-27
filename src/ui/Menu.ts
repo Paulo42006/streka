@@ -170,12 +170,12 @@ export class Menu {
     const modeButtons = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
       .map((m) => {
         const info = MODE_INFO[m];
-        return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}" style="padding:6px 8px;">
-          <div class="mode-btn-head" style="font-size:13px;">
+        return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}">
+          <div class="mode-btn-head">
             <span>${info.name}</span>
             <span class="mode-tag">${info.short}</span>
           </div>
-          <div class="mode-desc" style="font-size:10.5px;">${info.desc}</div>
+          <div class="mode-desc">${info.desc}</div>
         </button>`;
       })
       .join('');
@@ -186,11 +186,11 @@ export class Menu {
 
     const visibleMaps = mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
     const mapButtons = visibleMaps.map((m) => {
-      return `<button class="mode-btn ${curMap === m.id ? 'active' : ''}" data-map="${m.id}" style="padding:5px 7px;">
-        <div class="mode-btn-head" style="font-size:12px;gap:4px;">
-          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.name}</span>
+      return `<button class="mode-btn map-card-btn ${curMap === m.id ? 'active' : ''}" data-map="${m.id}">
+        <div class="mode-btn-head">
+          <span class="map-card-name">${m.name}</span>
         </div>
-        <span class="mode-tag" style="font-size:9px;padding:1px 5px;display:inline-block;margin-top:2px;">${m.tag}</span>
+        <span class="mode-tag map-card-tag">${m.tag}</span>
       </button>`;
     }).join('');
 
@@ -275,12 +275,12 @@ export class Menu {
       </div>
 
       <div class="menu-grid">
-        <div class="panel">
+        <div class="panel panel-left">
           <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : `${curDur}s Round`}</span></div>
           <div class="mode-list">${modeButtons}</div>
-          <div class="panel-title" style="margin-top:1px;"><span>Match Length</span><span>${curDur}s</span></div>
+          <div class="panel-title" style="margin-top:0;"><span>Match Length</span><span>${curDur}s</span></div>
           <div class="dur-row">${durButtons}</div>
-          <div class="panel-title" style="margin-top:1px;"><span>Arena Map</span><span>${mode === 'ctf' ? '3 CTF Maps' : '4 Maps'}</span></div>
+          <div class="panel-title" style="margin-top:0;"><span>Arena Map</span><span>${mode === 'ctf' ? '3 CTF Maps' : '4 Maps'}</span></div>
           <div class="map-grid-compact">${mapButtons}</div>
         </div>
 
