@@ -256,20 +256,37 @@ export class HUD {
       ctx.restore();
     }
 
-    // Subtle corner tags (matches concept art; offset below always-visible FPS counter)
-    ctx.font = '700 12px "Chakra Petch", Rajdhani, sans-serif';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = 'rgba(232,236,242,0.55)';
+    // Subtle high-contrast corner pills (readable on dark Industrial AND bright Meadow/Sandbox)
+    ctx.font = '700 11.5px "Chakra Petch", Rajdhani, sans-serif';
+    ctx.textBaseline = 'middle';
+    const netLabel = (onlinePingMs > 0 ? `ONLINE (${onlinePingMs}ms) • ` : 'LOCAL • ') + world.mode.toUpperCase();
+    const nlW = ctx.measureText(netLabel).width + 14;
+    ctx.fillStyle = 'rgba(10,12,18,0.74)';
+    ctx.fillRect(10, 24, nlW, 19);
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeRect(10, 24, nlW, 19);
+    ctx.fillStyle = 'rgba(236,240,245,0.88)';
     ctx.textAlign = 'left';
-    const netLabel = onlinePingMs > 0 ? `ONLINE (${onlinePingMs}ms)  •  ` : 'LOCAL MATCH  •  ';
-    ctx.fillText(netLabel + world.mode.toUpperCase(), 12, 26);
+    ctx.fillText(netLabel, 17, 34);
+
     if (world.map.id === 'sandbox') {
-      ctx.fillStyle = 'rgba(245,185,66,0.78)';
-      ctx.fillText('[B] SPAWN CRATE   •   [M] RESPAWN BOTS', 12, 42);
+      const sbTxt = '[B] SPAWN CRATE  •  [M] RESPAWN BOTS';
+      const sbW = ctx.measureText(sbTxt).width + 14;
+      ctx.fillStyle = 'rgba(10,12,18,0.78)';
+      ctx.fillRect(10, 46, sbW, 18);
+      ctx.fillStyle = '#f5b942';
+      ctx.fillText(sbTxt, 17, 55.5);
     }
-    ctx.fillStyle = 'rgba(232,236,242,0.55)';
+
+    const mapTxt = world.map.name.toUpperCase();
+    const mapW = ctx.measureText(mapTxt).width + 16;
+    ctx.fillStyle = 'rgba(10,12,18,0.74)';
+    ctx.fillRect(cssW - 18 - mapW, 12, mapW, 20);
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeRect(cssW - 18 - mapW, 12, mapW, 20);
+    ctx.fillStyle = 'rgba(236,240,245,0.88)';
     ctx.textAlign = 'right';
-    ctx.fillText(world.map.name.toUpperCase(), cssW - 20, 14);
+    ctx.fillText(mapTxt, cssW - 26, 22.5);
 
     this.drawTopCenter(ctx, cssW, world, local);
     this.drawKillFeed(ctx, cssW);
@@ -284,10 +301,10 @@ export class HUD {
       const a = Math.min(1, this.nukeBannerT * 2.2);
       ctx.save();
       ctx.globalAlpha = a;
-      const bw = 420;
-      const bh = 32;
+      const bw = 430;
+      const bh = 30;
       const bx = cssW / 2 - bw / 2;
-      const by = 92;
+      const by = world.mode === 'ctf' ? 108 : 88;
       ctx.fillStyle = this.nukeBannerIncoming ? 'rgba(127, 18, 22, 0.88)' : 'rgba(20, 24, 32, 0.9)';
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeStyle = this.nukeBannerIncoming ? '#ff4d4f' : '#f5b942';
@@ -539,10 +556,19 @@ export class HUD {
     const y = cssH - 96;
     ctx.save();
 
-    // Blue Shield bar (above HP bar when shield > 0, or subtle 5px armor track)
+    // High-contrast backing strip behind HP & Shield bars (stays sharp on Meadow/Desert/Sandbox)
     const barW = 160;
     const barH = 14;
-    if (local.shield > 0) {
+    const hasSh = local.shield > 0;
+    const vitTop = hasSh ? y - 16 : y - 4;
+    const vitH = hasSh ? 36 : 22;
+    ctx.fillStyle = 'rgba(10,12,18,0.8)';
+    ctx.fillRect(x - 4, vitTop, 286, vitH);
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeRect(x - 4, vitTop, 286, vitH);
+
+    // Blue Shield bar (above HP bar when shield > 0)
+    if (hasSh) {
       const shRatio = clamp(local.shield / local.maxShield, 0, 1);
       ctx.fillStyle = '#38bdf8';
       ctx.beginPath();
@@ -555,18 +581,18 @@ export class HUD {
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(12,14,19,0.85)';
+      ctx.fillStyle = 'rgba(12,14,19,0.9)';
       ctx.fillRect(x + 20, y - 12, barW, 8);
       ctx.fillStyle = '#38bdf8';
       ctx.fillRect(x + 20, y - 12, barW * shRatio, 8);
       ctx.strokeStyle = 'rgba(125,211,252,0.55)';
       ctx.strokeRect(x + 20, y - 12, barW, 8);
 
-      ctx.font = '700 12px "Chakra Petch", sans-serif';
+      ctx.font = '700 11.5px "Chakra Petch", sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#7dd3fc';
-      ctx.fillText(`+${Math.ceil(local.shield)} SHIELD`, x + 190, y - 7.5);
+      ctx.fillText(`+${Math.ceil(local.shield)} SHIELD`, x + 188, y - 7.5);
     }
 
     // HP bar row
@@ -596,10 +622,18 @@ export class HUD {
     const cur = local.weapon;
 
     // Main active ammo + kit block
-    ctx.fillStyle = 'rgba(12,14,19,0.88)';
+    ctx.fillStyle = 'rgba(12,14,19,0.9)';
     ctx.fillRect(x, sy, primaryW, slotH);
     ctx.strokeStyle = local.slot === 4 ? 'rgba(56,189,248,0.65)' : local.slot === 3 ? 'rgba(251,146,60,0.65)' : 'rgba(245,185,66,0.45)';
     ctx.strokeRect(x, sy, primaryW, slotH);
+
+    // Subtle weapon-switch draw bar along the top edge of the active panel
+    if (local.switchT > 0) {
+      const drawDur = local.isHoldingGrenade ? 0.15 : Math.max(0.12, cur.def.draw);
+      const drawProg = clamp(1 - local.switchT / drawDur, 0, 1);
+      ctx.fillStyle = '#f5b942';
+      ctx.fillRect(x + 1, sy + 1, (primaryW - 2) * drawProg, 2.5);
+    }
 
     if (local.isHoldingGrenade) {
       const isSmoke = local.slot === 4;
@@ -752,21 +786,33 @@ export class HUD {
     const y = cssH - 74;
     ctx.save();
 
-    // Strekas pill above roll box (hexagonal badge with sliced tactical "S")
+    // High-contrast Strekas & Nuke Streak pill above roll box
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.font = '700 18px "Chakra Petch", sans-serif';
-    ctx.fillStyle = '#f5b942';
+    ctx.font = '700 17px "Chakra Petch", sans-serif';
     const coinText = String(coins);
     const cw = ctx.measureText(coinText).width;
-    ctx.fillText(coinText, xRight, y - 16);
-    drawStrekasBadge(ctx, xRight - cw - 13, y - 16.5, 8.5);
+    const showStreak = local.killStreak > 0 && !local.hasNuke;
+    const streakTxt = showStreak ? `☢ ${local.killStreak}/5` : '';
+    ctx.font = '700 12px "Chakra Petch", sans-serif';
+    const sw = showStreak ? ctx.measureText(streakTxt).width + 14 : 0;
+    const pillW = cw + 34 + sw;
+    const pillX = xRight - pillW;
+    const pillY = y - 28;
+    ctx.fillStyle = 'rgba(10,12,18,0.82)';
+    ctx.fillRect(pillX, pillY, pillW, 22);
+    ctx.strokeStyle = 'rgba(245,185,66,0.34)';
+    ctx.strokeRect(pillX, pillY, pillW, 22);
 
-    // Subtle 5-kill Nuke streak progress tag left of Strekas counter
-    if (local.killStreak > 0 && !local.hasNuke) {
-      ctx.font = '700 11.5px "Chakra Petch", sans-serif';
-      ctx.fillStyle = local.killStreak >= 4 ? '#facc15' : 'rgba(232,236,242,0.68)';
-      ctx.fillText(`☢ STREAK ${local.killStreak}/5`, xRight - cw - 30, y - 16);
+    ctx.font = '700 17px "Chakra Petch", sans-serif';
+    ctx.fillStyle = '#f5b942';
+    ctx.fillText(coinText, xRight - 7, pillY + 11.5);
+    drawStrekasBadge(ctx, xRight - cw - 19, pillY + 11, 8);
+
+    if (showStreak) {
+      ctx.font = '700 12px "Chakra Petch", sans-serif';
+      ctx.fillStyle = local.killStreak >= 4 ? '#facc15' : '#cbd5e1';
+      ctx.fillText(streakTxt, xRight - cw - 34, pillY + 11.5);
     }
 
     // Dodge Roll indicator

@@ -1649,32 +1649,42 @@ export class Game {
 
   /** Subtle pulsing downward chevron beneath player's feet when standing on a drop-through platform. */
   private renderDropThroughCue(ctx: CanvasRenderingContext2D, p: Stickman, time: number): void {
-    const bob = Math.sin(time * 5.2) * 1.6;
-    const baseAlpha = p.crouching ? 0.56 : 0.28 + 0.14 * Math.sin(time * 5.2);
+    const bob = Math.sin(time * 5.2) * 1.5;
+    const baseAlpha = p.crouching ? 0.72 : 0.36 + 0.16 * Math.sin(time * 5.2);
     const cx = p.x;
     const cy = p.y + 5.5 + bob;
 
     ctx.save();
     ctx.globalAlpha = baseAlpha;
-    ctx.strokeStyle = p.crouching ? '#ffd166' : '#cbd5e1';
-    ctx.lineWidth = 1.5;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(cx - 4.5, cy - 2);
-    ctx.lineTo(cx, cy + 2.2);
-    ctx.lineTo(cx + 4.5, cy - 2);
-    ctx.moveTo(cx - 3.2, cy + 1.8);
-    ctx.lineTo(cx, cy + 5);
-    ctx.lineTo(cx + 3.2, cy + 1.8);
-    ctx.stroke();
+    const drawChevrons = () => {
+      ctx.beginPath();
+      ctx.moveTo(cx - 4.5, cy - 2);
+      ctx.lineTo(cx, cy + 2.2);
+      ctx.lineTo(cx + 4.5, cy - 2);
+      ctx.moveTo(cx - 3.2, cy + 1.8);
+      ctx.lineTo(cx, cy + 5);
+      ctx.lineTo(cx + 3.2, cy + 1.8);
+      ctx.stroke();
+    };
+    // Crisp dark outline so the subtle cue stays visible on bright Meadow & Sandbox surfaces
+    ctx.strokeStyle = 'rgba(8,10,14,0.85)';
+    ctx.lineWidth = 3;
+    drawChevrons();
+    ctx.strokeStyle = p.crouching ? '#ffd166' : '#e2e8f0';
+    ctx.lineWidth = 1.4;
+    drawChevrons();
 
     if (this.dropHintT > 0) {
-      ctx.globalAlpha = Math.min(0.5, this.dropHintT * 0.22);
+      ctx.globalAlpha = Math.min(0.68, this.dropHintT * 0.25);
       ctx.font = '700 8.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillStyle = '#e2e8f0';
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = 'rgba(8,10,14,0.9)';
+      ctx.strokeText('S×2 DROP', cx, cy + 7);
+      ctx.fillStyle = '#f8fafc';
       ctx.fillText('S×2 DROP', cx, cy + 7);
     }
     ctx.restore();

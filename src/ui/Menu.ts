@@ -325,9 +325,18 @@ export class Menu {
           <span>Kills <b>${s.kills}</b></span>
           <span>HS <b>${s.headshots}</b></span>
           <span>K/D <b>${kd}</b></span>
-          ${p.isGuest ? `<span style="color:#f5b942;font-weight:700;">GUEST (NO SAVE)</span>` : ''}
+          ${p.isGuest ? `<span class="guest-strip-tag">GUEST • NO SAVE</span>` : ''}
         </div>
-        ${playBtnHtml}
+        <div class="play-cluster">
+          <div class="match-ready-pill" title="Current match configuration">
+            <span class="mr-mode">${MODE_INFO[mode].short} • ${curDur}s</span>
+            <span class="mr-sep">/</span>
+            <span class="mr-map">${escapeAttr(MAP_LIST.find((m) => m.id === curMap)?.name ?? 'Arena')}</span>
+            <span class="mr-sep">/</span>
+            <span class="mr-kit">★ ${escapeAttr(getKit(p.data.kit).name)}</span>
+          </div>
+          ${playBtnHtml}
+        </div>
       </div>
       ${this.social.renderAuthModalHtml()}
     `;
@@ -517,33 +526,50 @@ export class Menu {
   private buildCollectionHtml(): string {
     const p = this.profile;
     const section = (cat: SkinCategory, title: string) => {
-      const cards = SKIN_ITEMS.filter((s) => s.category === cat)
+      const items = SKIN_ITEMS.filter((s) => s.category === cat);
+      const ownedCat = items.filter((s) => p.hasSkin(s.id)).length;
+      const cards = items
         .map((item) => {
           const owned = p.hasSkin(item.id);
           const count = p.skinCount(item.id);
           const active = p.isEquipped(item);
           const meta = RARITY_META[item.rarity];
           const isLeg = item.rarity === 'legendary';
+          const isMask = cat === 'head' && isFullFaceMask(item.value);
           const swatch =
             cat === 'color' || cat === 'weapon' || item.value === 'rainbow_visor'
               ? `<span class="swatch ${item.value === 'rainbow' || item.value === 'rainbow_visor' ? 'rainbow' : ''}" style="${item.value === 'rainbow' || item.value === 'rainbow_visor' ? '' : `background:${item.value === 'default' ? '#2c323b' : item.value}`}"></span>`
-              : '';
-          const tag = active ? '★' : owned ? (count > 1 ? `×${count}` : '') : '🔒';
-          return `<button class="collection-card ${owned ? '' : 'locked'} ${active ? 'active' : ''}" style="border-left-color:${meta.color}" data-equip="${item.id}" title="${meta.label}${owned ? '' : ' — Drop in Contraband Crate or buy on Black Market'}">
+              : isMask
+                ? `<span class="mask-mini-tag">MASK</span>`
+                : '';
+          const tag = active
+            ? '<span class="col-tag eq">★</span>'
+            : owned
+              ? count > 1
+                ? `<span class="col-tag dup">×${count}</span>`
+                : '<span class="col-tag own">✓</span>'
+              : '<span class="col-tag lck">🔒</span>';
+          return `<button class="collection-card ${owned ? 'owned' : 'locked'} ${active ? 'active' : ''}" style="--rar-col:${meta.color};--rar-bg:${meta.bg};border-left-color:${meta.color}" data-equip="${item.id}" title="${meta.label}${owned ? ' • Click to equip' : ' • Unlock in Contraband Crates or Black Market'}">
             ${swatch}
             <span class="${isLeg ? 'rarity-legendary-text' : ''}">${item.name}</span>
-            <span style="font-size:10px;color:${active ? '#f5b942' : '#94a3b8'};margin-left:2px;">${tag}</span>
+            ${tag}
           </button>`;
         })
         .join('');
-      return `<div><div class="skin-cat-title">${title}</div><div class="skin-chips">${cards}</div></div>`;
+      return `<div><div class="skin-cat-title"><span>${title}</span><span class="skin-cat-count">${ownedCat}/${items.length}</span></div><div class="skin-chips">${cards}</div></div>`;
     };
 
     const ownedTotal = SKIN_ITEMS.filter((s) => p.hasSkin(s.id)).length;
+    const eqHead = SKIN_ITEMS.find((s) => s.category === 'head' && s.value === p.data.equipped.head)?.name ?? 'Bare';
+    const eqVisor = SKIN_ITEMS.find((s) => s.category === 'visor' && s.value === p.data.equipped.visor)?.name ?? 'None';
     return `<div class="skin-layout">
       <div class="skin-preview-box">
-        <canvas id="skinPreview" width="132" height="180"></canvas>
+        <canvas id="skinPreview" width="132" height="172"></canvas>
         <div class="skin-preview-label">${ownedTotal} / ${SKIN_ITEMS.length} OWNED</div>
+        <div class="skin-equipped-mini">
+          <span>Head: <b>${escapeAttr(eqHead)}</b></span>
+          <span>Optic: <b>${escapeAttr(eqVisor)}</b></span>
+        </div>
       </div>
       <div class="skin-lists">
         ${section('color', 'Accent Color')}

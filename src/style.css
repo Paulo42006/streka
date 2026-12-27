@@ -2317,3 +2317,257 @@ body,
   color: var(--muted);
   opacity: 0.72;
 }
+
+/* ==================== COHESIVE UI/UX POLISH & RESPONSIVE REFINEMENTS ==================== */
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid rgba(245, 185, 66, 0.78);
+  outline-offset: 1px;
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none !important;
+}
+
+/* Crisp dark tactical scrollbars (zero horizontal overflow) */
+.panel-left::-webkit-scrollbar,
+.kits-grid::-webkit-scrollbar,
+.skin-lists::-webkit-scrollbar,
+.market-wrap::-webkit-scrollbar,
+.profile-wrap::-webkit-scrollbar,
+.friends-list-scroll::-webkit-scrollbar,
+.dm-messages::-webkit-scrollbar,
+.room-players::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.panel-left::-webkit-scrollbar-track,
+.kits-grid::-webkit-scrollbar-track,
+.skin-lists::-webkit-scrollbar-track,
+.market-wrap::-webkit-scrollbar-track,
+.profile-wrap::-webkit-scrollbar-track,
+.friends-list-scroll::-webkit-scrollbar-track,
+.dm-messages::-webkit-scrollbar-track,
+.room-players::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 3px;
+}
+
+.panel-left::-webkit-scrollbar-thumb,
+.kits-grid::-webkit-scrollbar-thumb,
+.skin-lists::-webkit-scrollbar-thumb,
+.market-wrap::-webkit-scrollbar-thumb,
+.profile-wrap::-webkit-scrollbar-thumb,
+.friends-list-scroll::-webkit-scrollbar-thumb,
+.dm-messages::-webkit-scrollbar-thumb,
+.room-players::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+}
+
+.panel-left::-webkit-scrollbar-thumb:hover,
+.kits-grid::-webkit-scrollbar-thumb:hover,
+.skin-lists::-webkit-scrollbar-thumb:hover,
+.market-wrap::-webkit-scrollbar-thumb:hover,
+.profile-wrap::-webkit-scrollbar-thumb:hover,
+.friends-list-scroll::-webkit-scrollbar-thumb:hover,
+.dm-messages::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 185, 66, 0.45);
+}
+
+/* Modal crisp entrance (no blur) */
+.modal-card,
+.auth-card {
+  animation: modalIn 0.15s ease-out;
+}
+
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Bottom bar: Active match summary pill + Play CTA */
+.play-cluster {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.match-ready-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px;
+  background: var(--panel);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.match-ready-pill .mr-mode {
+  color: var(--gold);
+}
+
+.match-ready-pill .mr-map {
+  color: var(--text);
+}
+
+.match-ready-pill .mr-kit {
+  color: var(--cyan);
+}
+
+.match-ready-pill .mr-sep {
+  color: rgba(255, 255, 255, 0.24);
+}
+
+.guest-strip-tag {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(245, 185, 66, 0.14);
+  border: 1px solid rgba(245, 185, 66, 0.4);
+  color: var(--gold);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Collection Armory polish */
+.skin-cat-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.skin-cat-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.collection-card.owned {
+  background: linear-gradient(90deg, var(--rar-bg, rgba(255, 255, 255, 0.05)) 0%, rgba(255, 255, 255, 0.03) 100%);
+}
+
+.collection-card.owned:hover {
+  border-color: rgba(255, 255, 255, 0.34);
+  transform: translateY(-1px);
+}
+
+.collection-card.locked {
+  opacity: 0.56;
+  cursor: default;
+}
+
+.collection-card.active {
+  border-color: var(--gold);
+  background: rgba(245, 185, 66, 0.16);
+}
+
+.mask-mini-tag {
+  font-family: var(--font-display);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(245, 185, 66, 0.18);
+  color: var(--gold);
+}
+
+.col-tag {
+  font-size: 10px;
+  font-weight: 700;
+  margin-left: 2px;
+}
+
+.col-tag.eq {
+  color: var(--gold);
+}
+.col-tag.own {
+  color: var(--green);
+}
+.col-tag.dup {
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+}
+.col-tag.lck {
+  color: #64748b;
+}
+
+.skin-equipped-mini {
+  margin-top: 6px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.skin-equipped-mini b {
+  color: var(--text);
+}
+
+/* Crisp dark contrast outline on GPU DOM crosshair so it stays visible on Meadow & Sandbox */
+.ch-line {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.85);
+}
+
+.ch-dot {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.9);
+}
+
+/* Graceful scaling on 720p laptops & narrower desktop windows */
+@media (max-height: 760px) {
+  .menu-root {
+    padding: 14px 24px 14px;
+  }
+  .brand-title {
+    font-size: 40px;
+  }
+  .brand-sub {
+    margin-top: 3px;
+    font-size: 12.5px;
+  }
+  .menu-grid {
+    max-height: calc(100vh - 134px);
+    gap: 11px;
+  }
+  .play-btn {
+    padding: 10px 30px;
+    font-size: 17px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .menu-grid {
+    grid-template-columns: 256px 1fr 248px;
+    gap: 10px;
+  }
+  .match-ready-pill {
+    display: none;
+  }
+  .profile-stats-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .friends-split {
+    grid-template-columns: 205px 1fr;
+  }
+}
