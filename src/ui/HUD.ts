@@ -213,11 +213,11 @@ export class HUD {
     if (local && local.alive) {
       const w = local.weapon;
       const moveN = Math.min(1, Math.abs(local.vx) / RUN_SPEED);
+      const standSpread = w.def.spread + local.bloom + w.def.moveSpread * moveN;
       const rawSpread =
-        (w.def.spread * 240 + local.bloom * 240 + w.def.moveSpread * moveN * 260 + (local.grounded ? 0 : 10)) *
-        (local.crouching ? 0.45 : 1);
+        (standSpread * 290 + (local.grounded ? 0 : 12)) * (local.crouching ? 0.32 : 1) + (local.crouching ? 0 : 1.5);
       const k = 1 - Math.exp(-dt * 14);
-      this.crosshairSpread += (Math.max(3.2, Math.min(34, rawSpread)) - this.crosshairSpread) * k;
+      this.crosshairSpread += (Math.max(3.2, Math.min(40, rawSpread)) - this.crosshairSpread) * k;
     }
   }
 

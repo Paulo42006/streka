@@ -415,7 +415,7 @@ export class World {
       const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
       let spread = d.spread + p.bloom + d.moveSpread * speedN;
       if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-      if (p.crouching) spread *= 0.34;
+      if (p.crouching) spread *= 0.27;
       for (let i = 0; i < d.pellets; i++) {
         const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
         this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
@@ -603,7 +603,7 @@ export class World {
     const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
     let spread = d.spread + p.bloom + d.moveSpread * speedN;
     if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-    if (p.crouching) spread *= 0.34;
+    if (p.crouching) spread *= 0.27;
     for (let i = 0; i < d.pellets; i++) {
       const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
       this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
