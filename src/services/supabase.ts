@@ -1,0 +1,743 @@
+import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
+import type { KitId } from '../core/types';
+import { KITS } from '../data/kits';
+import { DEFAULT_SKIN, FREE_SKIN_IDS, type SkinLoadout } from '../data/skins';
+import {
+  computeFavoriteKit,
+  defaultKitUsage,
+  type MarketHistoryEntry,
+  type MarketListing,
+  type Profile,
+} from '../data/storage';
+
+const SUPABASE_URL = ((import.meta.env.VITE_SUPABASE_URL as string | undefined) || '').trim();
+const SUPABASE_ANON_KEY = ((import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) || '').trim();
+
+export function isSupabaseConfigured(): boolean {
+  return (
+    SUPABASE_URL.length > 0 &&
+    SUPABASE_ANON_KEY.length > 0 &&
+    !SUPABASE_URL.includes('your-project-ref') &&
+    !SUPABASE_ANON_KEY.includes('your-supabase-anon')
+  );
+}
+
+let client: SupabaseClient | null = null;
+
+export function getSupabase(): SupabaseClient | null {
+  if (!isSupabaseConfigured()) return null;
+  if (!client) {
+    client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+      },
+    });
+  }
+  return client;
+}
+
+const USERNAME_RE = /^[A-Za-z0-9_-]{3,16}$/;
+
+export function validateUsername(raw: string): string | null {
+  const u = raw.trim();
+  if (u.length < 3 || u.length > 16) return 'Username must be 3–16 characters.';
+  if (!USERNAME_RE.test(u)) return 'Use only letters, numbers, underscores (_), or hyphens (-).';
+  return null;
+}
+
+/** Deterministic internal email so users register/login purely with username + password. */
+function usernameToEmail(username: string): string {
+  return `${username.trim().toLowerCase()}@auth.streka.app`;
+}
+
+export interface AccountSummary {
+  userId: string;
+  username: string;
+  accessToken: string;
+  createdAt: string;
+}
+
+export interface FriendProfile {
+  userId: string;
+  username: string;
+  level: number;
+}
+
+export interface AcceptedFriend extends FriendProfile {
+  friendshipId: string;
+  since: string;
+}
+
+export interface FriendRequestItem extends FriendProfile {
+  friendshipId: string;
+  createdAt: string;
+}
+
+export interface FriendshipsBundle {
+  accepted: AcceptedFriend[];
+  incoming: FriendRequestItem[];
+  outgoing: FriendRequestItem[];
+}
+
+export interface DirectMessage {
+  id: string;
+  senderId: string;
+  receiverId: string;
+  body: string;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface SearchUserResult extends FriendProfile {
+  relation: 'none' | 'friends' | 'outgoing' | 'incoming';
+  friendshipId?: string;
+}
+
+export interface OnlineMatchStatsPayload {
+  kills: number;
+  deaths: number;
+  headshots: number;
+  nukes: number;
+  timePlayedSec: number;
+  kit: KitId;
+  won: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// AUTH & PROFILE HYDRATION
+// ---------------------------------------------------------------------------
+
+async function loadAndHydrateAccount(
+  sb: SupabaseClient,
+  userId: string,
+  fallbackUsername: string,
+  accessToken: string,
+  profile: Profile,
+): Promise<AccountSummary> {
+  // Fetch profile, stats, and inventory in parallel
+  const [profRes, statsRes, invRes] = await Promise.all([
+    sb.from('profiles').select('*').eq('id', userId).maybeSingle(),
+    sb.from('player_stats').select('*').eq('user_id', userId).maybeSingle(),
+    sb.from('player_inventory').select('*').eq('user_id', userId).maybeSingle(),
+  ]);
+
+  let prof = profRes.data as Record<string, unknown> | null;
+  if (!prof) {
+    // Defensive provision in case trigger wasn't installed yet
+    const cleanName = fallbackUsername.slice(0, 16) || `Op_${userId.slice(0, 6)}`;
+    const ins = await sb
+      .from('profiles')
+      .upsert({
+        id: userId,
+        username: cleanName,
+        level: 1,
+        xp: 0,
+        coins: 250,
+        equipped: DEFAULT_SKIN,
+        selected_kit: 'assault',
+      })
+      .select('*')
+      .maybeSingle();
+    prof = (ins.data as Record<string, unknown> | null) ?? {
+      id: userId,
+      username: cleanName,
+      level: 1,
+      xp: 0,
+      coins: 250,
+      equipped: DEFAULT_SKIN,
+      selected_kit: 'assault',
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  let statsRow = statsRes.data as Record<string, unknown> | null;
+  if (!statsRow) {
+    await sb.from('player_stats').upsert({ user_id: userId });
+    statsRow = {};
+  }
+
+  let invRow = invRes.data as Record<string, unknown> | null;
+  if (!invRow) {
+    const starterCounts: Record<string, number> = {};
+    for (const id of FREE_SKIN_IDS) starterCounts[id] = 1;
+    await sb.from('player_inventory').upsert({
+      user_id: userId,
+      strekas: Number(prof.coins ?? 250),
+      unlocked_kits: ['assault', 'flanker'],
+      unlocked_skins: [...FREE_SKIN_IDS],
+      skin_counts: starterCounts,
+    });
+    invRow = {
+      strekas: Number(prof.coins ?? 250),
+      unlocked_kits: ['assault', 'flanker'],
+      unlocked_skins: [...FREE_SKIN_IDS],
+      skin_counts: starterCounts,
+    };
+  }
+
+  const username = String(prof.username || fallbackUsername || 'Operator');
+  const createdAt = String(prof.created_at || new Date().toISOString());
+  const rawKitUsage = (statsRow.kit_usage as Partial<Record<KitId, number>> | null) ?? {};
+  const kitUsage: Record<KitId, number> = { ...defaultKitUsage(), ...rawKitUsage };
+  const favRaw = String(statsRow.favorite_kit || '');
+  const favoriteKit: KitId = KITS.some((k) => k.id === favRaw)
+    ? (favRaw as KitId)
+    : computeFavoriteKit(kitUsage, 'assault');
+
+  const coinsVal =
+    typeof invRow.strekas === 'number'
+      ? invRow.strekas
+      : typeof prof.coins === 'number'
+        ? prof.coins
+        : 250;
+
+  profile.hydrateFromAccount({
+    userId,
+    username,
+    createdAt,
+    level: Number(prof.level ?? 1),
+    xp: Number(prof.xp ?? 0),
+    coins: Number(coinsVal),
+    equipped: (prof.equipped as Partial<SkinLoadout> | null) ?? DEFAULT_SKIN,
+    selectedKit: String(prof.selected_kit || 'assault'),
+    unlockedKits: Array.isArray(invRow.unlocked_kits) ? (invRow.unlocked_kits as string[]) : undefined,
+    unlockedSkins: Array.isArray(invRow.unlocked_skins) ? (invRow.unlocked_skins as string[]) : undefined,
+    skinCounts: (invRow.skin_counts as Record<string, number> | null) ?? undefined,
+    playerListings: Array.isArray(invRow.player_listings) ? (invRow.player_listings as MarketListing[]) : [],
+    marketHistory: Array.isArray(invRow.market_history) ? (invRow.market_history as MarketHistoryEntry[]) : [],
+    stats: {
+      matches: Number(statsRow.matches_played ?? 0),
+      wins: Number(statsRow.wins ?? 0),
+      kills: Number(statsRow.kills ?? 0),
+      deaths: Number(statsRow.deaths ?? 0),
+      headshots: Number(statsRow.headshots ?? 0),
+      nukes: Number(statsRow.nukes_called ?? 0),
+      timePlayedSec: Number(statsRow.time_played_seconds ?? 0),
+      kitUsage,
+      favoriteKit,
+    },
+  });
+
+  return { userId, username, accessToken, createdAt };
+}
+
+export async function registerWithUsername(
+  rawUsername: string,
+  password: string,
+  profile: Profile,
+): Promise<AccountSummary> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.');
+
+  const username = rawUsername.trim();
+  const uErr = validateUsername(username);
+  if (uErr) throw new Error(uErr);
+  if (password.length < 6) throw new Error('Password must be at least 6 characters.');
+
+  // Check case-insensitive username availability before creating auth user
+  const availRpc = await sb.rpc('is_username_available', { p_username: username });
+  if (!availRpc.error && availRpc.data === false) {
+    throw new Error('That username is already taken.');
+  } else if (availRpc.error) {
+    const existing = await sb
+      .from('profiles')
+      .select('id')
+      .ilike('username', username)
+      .limit(1);
+    if (existing.data && existing.data.length > 0) {
+      throw new Error('That username is already taken.');
+    }
+  }
+
+  const email = usernameToEmail(username);
+  const { data, error } = await sb.auth.signUp({
+    email,
+    password,
+    options: {
+      data: { username },
+    },
+  });
+
+  if (error) {
+    if (/already registered|already exists/i.test(error.message)) {
+      throw new Error('That username is already registered. Try logging in instead.');
+    }
+    throw new Error(error.message);
+  }
+
+  if (!data.user) {
+    throw new Error('Registration failed. Please try again.');
+  }
+
+  if (!data.session) {
+    throw new Error(
+      'Account created, but "Confirm email" is still ON in Supabase Auth settings. Disable "Confirm email" under Authentication -> Providers -> Email.',
+    );
+  }
+
+  return loadAndHydrateAccount(sb, data.user.id, username, data.session.access_token, profile);
+}
+
+export async function loginWithUsername(
+  rawUsername: string,
+  password: string,
+  profile: Profile,
+): Promise<AccountSummary> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.');
+
+  const username = rawUsername.trim();
+  if (!username || !password) throw new Error('Enter both username and password.');
+
+  const email = usernameToEmail(username);
+  const { data, error } = await sb.auth.signInWithPassword({ email, password });
+  if (error || !data.user || !data.session) {
+    throw new Error('Invalid username or password.');
+  }
+
+  const metaName = (data.user.user_metadata?.username as string | undefined) || username;
+  return loadAndHydrateAccount(sb, data.user.id, metaName, data.session.access_token, profile);
+}
+
+export async function restoreAccountSession(profile: Profile): Promise<AccountSummary | null> {
+  const sb = getSupabase();
+  if (!sb) return null;
+  try {
+    const { data } = await sb.auth.getSession();
+    const session = data.session;
+    if (!session?.user) return null;
+    const metaName = (session.user.user_metadata?.username as string | undefined) || 'Operator';
+    return await loadAndHydrateAccount(sb, session.user.id, metaName, session.access_token, profile);
+  } catch {
+    return null;
+  }
+}
+
+export async function logoutAccount(): Promise<void> {
+  const sb = getSupabase();
+  if (!sb) return;
+  await sb.auth.signOut();
+}
+
+// ---------------------------------------------------------------------------
+// CLOUD SYNC (INVENTORY, STREKAS, COSMETICS & MATCH STATS)
+// ---------------------------------------------------------------------------
+
+let syncTimer = 0;
+
+export function scheduleCloudProfileSync(profile: Profile): void {
+  if (profile.isGuest || !profile.userId || !isSupabaseConfigured()) return;
+  if (syncTimer) window.clearTimeout(syncTimer);
+  syncTimer = window.setTimeout(() => {
+    syncTimer = 0;
+    void flushCloudProfileSync(profile);
+  }, 420);
+}
+
+export async function flushCloudProfileSync(profile: Profile): Promise<void> {
+  const sb = getSupabase();
+  const uid = profile.userId;
+  if (!sb || !uid || profile.isGuest) return;
+
+  const d = profile.data;
+  await Promise.all([
+    sb
+      .from('profiles')
+      .update({
+        level: d.level,
+        xp: d.xp,
+        coins: d.coins,
+        equipped: d.equipped,
+        selected_kit: d.kit,
+      })
+      .eq('id', uid),
+    sb.from('player_inventory').upsert({
+      user_id: uid,
+      strekas: d.coins,
+      unlocked_kits: d.unlockedKits,
+      unlocked_skins: d.unlockedSkins,
+      skin_counts: d.skinCounts,
+      player_listings: d.playerListings,
+      market_history: d.marketHistory.slice(0, 40),
+    }),
+  ]);
+}
+
+/**
+ * Persists end-of-match stats (kills, deaths, headshots, nukes, time played, kit usage)
+ * to Supabase at the end of online matches for logged-in users.
+ */
+export async function persistOnlineMatchStats(
+  profile: Profile,
+  payload: OnlineMatchStatsPayload,
+): Promise<void> {
+  const sb = getSupabase();
+  const uid = profile.userId;
+  if (!sb || !uid || profile.isGuest) return;
+
+  const rpcRes = await sb.rpc('record_online_match_stats', {
+    p_kills: Math.max(0, Math.round(payload.kills)),
+    p_deaths: Math.max(0, Math.round(payload.deaths)),
+    p_headshots: Math.max(0, Math.round(payload.headshots)),
+    p_nukes: Math.max(0, Math.round(payload.nukes)),
+    p_time_seconds: Math.max(1, Math.round(payload.timePlayedSec)),
+    p_kit: payload.kit,
+    p_won: payload.won,
+    p_level: profile.level,
+    p_xp: profile.xp,
+    p_coins: profile.coins,
+  });
+
+  if (rpcRes.error) {
+    // Fallback direct upsert if RPC wasn't created yet
+    const s = profile.data.stats;
+    await Promise.all([
+      sb.from('player_stats').upsert({
+        user_id: uid,
+        matches_played: s.matches,
+        wins: s.wins,
+        kills: s.kills,
+        deaths: s.deaths,
+        headshots: s.headshots,
+        nukes_called: s.nukes,
+        time_played_seconds: s.timePlayedSec,
+        kit_usage: s.kitUsage,
+        favorite_kit: s.favoriteKit,
+      }),
+      flushCloudProfileSync(profile),
+    ]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FRIENDS SYSTEM
+// ---------------------------------------------------------------------------
+
+export async function fetchFriendships(myUserId: string): Promise<FriendshipsBundle> {
+  const sb = getSupabase();
+  if (!sb || !myUserId) return { accepted: [], incoming: [], outgoing: [] };
+
+  const { data: rows, error } = await sb
+    .from('friendships')
+    .select('id, requester_id, addressee_id, status, created_at')
+    .or(`requester_id.eq.${myUserId},addressee_id.eq.${myUserId}`)
+    .neq('status', 'declined')
+    .order('created_at', { ascending: false });
+
+  if (error || !rows || rows.length === 0) {
+    return { accepted: [], incoming: [], outgoing: [] };
+  }
+
+  const otherIds = Array.from(
+    new Set(
+      rows.map((r) => (r.requester_id === myUserId ? (r.addressee_id as string) : (r.requester_id as string))),
+    ),
+  );
+
+  const profMap = new Map<string, { username: string; level: number }>();
+  if (otherIds.length > 0) {
+    const { data: profs } = await sb.from('profiles').select('id, username, level').in('id', otherIds);
+    for (const p of profs ?? []) {
+      profMap.set(p.id as string, {
+        username: String(p.username || 'Operator'),
+        level: Number(p.level ?? 1),
+      });
+    }
+  }
+
+  const accepted: AcceptedFriend[] = [];
+  const incoming: FriendRequestItem[] = [];
+  const outgoing: FriendRequestItem[] = [];
+
+  for (const r of rows) {
+    const isRequester = r.requester_id === myUserId;
+    const otherId = (isRequester ? r.addressee_id : r.requester_id) as string;
+    const info = profMap.get(otherId) ?? { username: 'Operator', level: 1 };
+
+    if (r.status === 'accepted') {
+      accepted.push({
+        friendshipId: r.id as string,
+        userId: otherId,
+        username: info.username,
+        level: info.level,
+        since: r.created_at as string,
+      });
+    } else if (r.status === 'pending') {
+      if (isRequester) {
+        outgoing.push({
+          friendshipId: r.id as string,
+          userId: otherId,
+          username: info.username,
+          level: info.level,
+          createdAt: r.created_at as string,
+        });
+      } else {
+        incoming.push({
+          friendshipId: r.id as string,
+          userId: otherId,
+          username: info.username,
+          level: info.level,
+          createdAt: r.created_at as string,
+        });
+      }
+    }
+  }
+
+  accepted.sort((a, b) => a.username.localeCompare(b.username));
+  return { accepted, incoming, outgoing };
+}
+
+export async function searchPlayersByUsername(
+  rawQuery: string,
+  myUserId: string,
+  currentFriends: FriendshipsBundle,
+): Promise<SearchUserResult[]> {
+  const sb = getSupabase();
+  const q = rawQuery.trim();
+  if (!sb || !myUserId || q.length < 2) return [];
+
+  const { data, error } = await sb
+    .from('profiles')
+    .select('id, username, level')
+    .neq('id', myUserId)
+    .ilike('username', `%${q}%`)
+    .order('level', { ascending: false })
+    .limit(12);
+
+  if (error || !data) return [];
+
+  return data.map((row) => {
+    const uid = row.id as string;
+    const acc = currentFriends.accepted.find((f) => f.userId === uid);
+    const inc = currentFriends.incoming.find((f) => f.userId === uid);
+    const out = currentFriends.outgoing.find((f) => f.userId === uid);
+
+    let relation: SearchUserResult['relation'] = 'none';
+    let friendshipId: string | undefined;
+    if (acc) {
+      relation = 'friends';
+      friendshipId = acc.friendshipId;
+    } else if (inc) {
+      relation = 'incoming';
+      friendshipId = inc.friendshipId;
+    } else if (out) {
+      relation = 'outgoing';
+      friendshipId = out.friendshipId;
+    }
+
+    return {
+      userId: uid,
+      username: String(row.username || 'Operator'),
+      level: Number(row.level ?? 1),
+      relation,
+      friendshipId,
+    };
+  });
+}
+
+export async function sendFriendRequest(myUserId: string, targetUserId: string): Promise<void> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured.');
+  if (myUserId === targetUserId) throw new Error('Cannot add yourself.');
+
+  // Check if a pair row already exists (e.g., declined or simultaneous incoming request)
+  const { data: existing } = await sb
+    .from('friendships')
+    .select('id, requester_id, addressee_id, status')
+    .or(
+      `and(requester_id.eq.${myUserId},addressee_id.eq.${targetUserId}),and(requester_id.eq.${targetUserId},addressee_id.eq.${myUserId})`,
+    )
+    .maybeSingle();
+
+  if (existing) {
+    if (existing.status === 'accepted') return;
+    if (existing.status === 'pending' && existing.addressee_id === myUserId) {
+      // Mutual request -> auto-accept!
+      const { error } = await sb.from('friendships').update({ status: 'accepted' }).eq('id', existing.id);
+      if (error) throw new Error(error.message);
+      return;
+    }
+    if (existing.status === 'declined') {
+      await sb.from('friendships').delete().eq('id', existing.id);
+    } else {
+      return;
+    }
+  }
+
+  const { error } = await sb.from('friendships').insert({
+    requester_id: myUserId,
+    addressee_id: targetUserId,
+    status: 'pending',
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function respondToFriendRequest(friendshipId: string, accept: boolean): Promise<void> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured.');
+  if (accept) {
+    const { error } = await sb.from('friendships').update({ status: 'accepted' }).eq('id', friendshipId);
+    if (error) throw new Error(error.message);
+  } else {
+    // Delete declined request so either player can send a fresh request in the future
+    const { error } = await sb.from('friendships').delete().eq('id', friendshipId);
+    if (error) throw new Error(error.message);
+  }
+}
+
+export async function removeFriendship(friendshipId: string): Promise<void> {
+  const sb = getSupabase();
+  if (!sb) return;
+  await sb.from('friendships').delete().eq('id', friendshipId);
+}
+
+// ---------------------------------------------------------------------------
+// 1-ON-1 PRIVATE MESSAGES (DM)
+// ---------------------------------------------------------------------------
+
+function mapMessageRow(row: Record<string, unknown>): DirectMessage {
+  return {
+    id: String(row.id),
+    senderId: String(row.sender_id),
+    receiverId: String(row.receiver_id),
+    body: String(row.body || ''),
+    readAt: row.read_at ? String(row.read_at) : null,
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+export async function fetchDirectMessages(
+  myUserId: string,
+  friendUserId: string,
+  limit = 80,
+): Promise<DirectMessage[]> {
+  const sb = getSupabase();
+  if (!sb || !myUserId || !friendUserId) return [];
+
+  const { data, error } = await sb
+    .from('private_messages')
+    .select('id, sender_id, receiver_id, body, read_at, created_at')
+    .or(
+      `and(sender_id.eq.${myUserId},receiver_id.eq.${friendUserId}),and(sender_id.eq.${friendUserId},receiver_id.eq.${myUserId})`,
+    )
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (error || !data) return [];
+  return (data as Record<string, unknown>[]).map(mapMessageRow).reverse();
+}
+
+export async function fetchUnreadCounts(myUserId: string): Promise<Record<string, number>> {
+  const sb = getSupabase();
+  if (!sb || !myUserId) return {};
+
+  const { data, error } = await sb
+    .from('private_messages')
+    .select('sender_id')
+    .eq('receiver_id', myUserId)
+    .is('read_at', null);
+
+  if (error || !data) return {};
+  const counts: Record<string, number> = {};
+  for (const r of data) {
+    const sid = String(r.sender_id);
+    counts[sid] = (counts[sid] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export async function sendDirectMessage(
+  myUserId: string,
+  friendUserId: string,
+  rawBody: string,
+): Promise<DirectMessage> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured.');
+  const body = rawBody.trim().slice(0, 500);
+  if (!body) throw new Error('Message cannot be empty.');
+
+  const { data, error } = await sb
+    .from('private_messages')
+    .insert({
+      sender_id: myUserId,
+      receiver_id: friendUserId,
+      body,
+    })
+    .select('id, sender_id, receiver_id, body, read_at, created_at')
+    .single();
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Failed to send private message.');
+  }
+  return mapMessageRow(data as Record<string, unknown>);
+}
+
+export async function markThreadRead(myUserId: string, friendUserId: string): Promise<void> {
+  const sb = getSupabase();
+  if (!sb || !myUserId || !friendUserId) return;
+  await sb
+    .from('private_messages')
+    .update({ read_at: new Date().toISOString() })
+    .eq('receiver_id', myUserId)
+    .eq('sender_id', friendUserId)
+    .is('read_at', null);
+}
+
+// ---------------------------------------------------------------------------
+// SUPABASE REALTIME SUBSCRIPTION (Backup alongside Socket.io live delivery)
+// ---------------------------------------------------------------------------
+
+export function subscribeSocialRealtime(
+  myUserId: string,
+  callbacks: {
+    onIncomingMessage: (msg: DirectMessage) => void;
+    onFriendshipsChanged: () => void;
+  },
+): () => void {
+  const sb = getSupabase();
+  if (!sb || !myUserId) return () => {};
+
+  const channel: RealtimeChannel = sb
+    .channel(`streka-social-${myUserId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'private_messages',
+        filter: `receiver_id=eq.${myUserId}`,
+      },
+      (payload) => {
+        if (payload.new) {
+          callbacks.onIncomingMessage(mapMessageRow(payload.new as Record<string, unknown>));
+        }
+      },
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'friendships',
+        filter: `addressee_id=eq.${myUserId}`,
+      },
+      () => callbacks.onFriendshipsChanged(),
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'friendships',
+        filter: `requester_id=eq.${myUserId}`,
+      },
+      () => callbacks.onFriendshipsChanged(),
+    )
+    .subscribe();
+
+  return () => {
+    void sb.removeChannel(channel);
+  };
+}

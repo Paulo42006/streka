@@ -10,6 +10,7 @@ import { drawBreakableCrate, drawGrenade, drawPickup, drawThrownKnife } from '..
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { NetworkClient, type MatchRosterEntry, type NetWorldSnapshot, type OnlineRoom } from '../network/NetworkClient';
+import { persistOnlineMatchStats } from '../services/supabase';
 import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
@@ -17,7 +18,7 @@ import { AudioSys } from './Audio';
 import { Camera } from './Camera';
 import { Input } from './Input';
 import { raycast } from './Physics';
-import { clamp, emptyCommand, pick, type GameEvent, type PlayerCommand, type TeamId } from './types';
+import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
 
 type AppState = 'menu' | 'playing' | 'paused';
@@ -110,6 +111,9 @@ export class Game {
   private menu: Menu;
   private chat: Chat;
   private pickupXp = 0;
+  private matchStartedAt = 0;
+  private matchNukes = 0;
+  private matchKitUsed: KitId = 'assault';
 
   private world: World;
   private bots: BotController[] = [];
@@ -490,6 +494,9 @@ export class Game {
     this.menu.hide();
     this.hud.hideModal();
     this.pickupXp = 0;
+    this.matchStartedAt = performance.now();
+    this.matchNukes = 0;
+    this.matchKitUsed = this.profile.data.kit;
     this.chat.clear();
     this.chat.setVisible(true);
     this.world = this.createWorld(this.profile.data.mode, false);
@@ -558,6 +565,10 @@ export class Game {
     this.world = world;
     this.spectateId = -1;
     this.pickupXp = 0;
+    this.matchStartedAt = performance.now();
+    this.matchNukes = 0;
+    const myHostMember = room.players.find((m) => m.socketId === this.net.socketId);
+    this.matchKitUsed = myHostMember?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
     this.tabHeld = false;
@@ -605,6 +616,10 @@ export class Game {
     this.world = world;
     this.spectateId = -1;
     this.pickupXp = 0;
+    this.matchStartedAt = performance.now();
+    this.matchNukes = 0;
+    const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
+    this.matchKitUsed = myClientEntry?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
     this.tabHeld = false;
@@ -1012,6 +1027,10 @@ export class Game {
     }
   }
 
+  recordLocalNuke(): void {
+    this.matchNukes++;
+  }
+
   private awardMatchRewards(local: Stickman | undefined, res: NonNullable<World['match']['result']>): CoinBreakdown {
     const kills = local?.kills ?? 0;
     const headshots = local?.headshots ?? 0;
@@ -1028,13 +1047,37 @@ export class Game {
 
     const xpEarned = kills * XP_KILL + headshots * XP_HS + this.pickupXp + (won ? XP_WIN : 0) + XP_MATCH;
     const xpRes = this.profile.addXp(xpEarned);
-
-    this.profile.data.stats.matches++;
-    this.profile.data.stats.kills += kills;
-    this.profile.data.stats.deaths += deaths;
-    this.profile.data.stats.headshots += headshots;
-    if (won) this.profile.data.stats.wins++;
     this.profile.addCoins(total);
+
+    const durationSec =
+      this.matchStartedAt > 0
+        ? Math.max(1, Math.round((performance.now() - this.matchStartedAt) / 1000))
+        : 60;
+    const isOnlineMatch = this.netRole === 'host' || this.netRole === 'client';
+    const isLoggedIn = !this.profile.isGuest && Boolean(this.profile.userId);
+
+    // For logged-in accounts, online matches persist authoritative combat stats to Supabase.
+    // Guests accumulate stats in memory only (Profile.save() skips persistence when isGuest = true).
+    if (isOnlineMatch || !isLoggedIn) {
+      this.profile.data.stats.matches++;
+      this.profile.data.stats.kills += kills;
+      this.profile.data.stats.deaths += deaths;
+      this.profile.data.stats.headshots += headshots;
+      if (won) this.profile.data.stats.wins++;
+      this.profile.recordKitPlay(this.matchKitUsed, durationSec, this.matchNukes);
+    }
+
+    if (isOnlineMatch && isLoggedIn) {
+      void persistOnlineMatchStats(this.profile, {
+        kills,
+        deaths,
+        headshots,
+        nukes: this.matchNukes,
+        timePlayedSec: durationSec,
+        kit: this.matchKitUsed,
+        won,
+      });
+    }
 
     // Occasional bot GG message in chat at round end
     const bot = this.world.players.find((p) => p.isBot);

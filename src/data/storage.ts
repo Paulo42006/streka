@@ -23,9 +23,22 @@ export interface MarketHistoryEntry {
   at: number;
 }
 
+export interface PlayerStatsData {
+  kills: number;
+  deaths: number;
+  headshots: number;
+  wins: number;
+  matches: number;
+  nukes: number;
+  timePlayedSec: number;
+  kitUsage: Record<KitId, number>;
+  favoriteKit: KitId;
+}
+
 export interface SaveData {
   version: 1;
   name: string;
+  createdAt: string;
   coins: number;
   xp: number;
   level: number;
@@ -40,19 +53,37 @@ export interface SaveData {
   marketListings: MarketListing[];
   playerListings: MarketListing[];
   marketHistory: MarketHistoryEntry[];
-  stats: { kills: number; deaths: number; headshots: number; wins: number; matches: number };
+  stats: PlayerStatsData;
 }
 
 export function xpForLevel(level: number): number {
   return Math.round(120 + (level - 1) * 55);
 }
 
-function defaults(): SaveData {
+export function defaultKitUsage(): Record<KitId, number> {
+  return { assault: 0, flanker: 0, sniper: 0, breacher: 0 };
+}
+
+export function computeFavoriteKit(usage: Partial<Record<KitId, number>>, fallback: KitId = 'assault'): KitId {
+  let bestKit: KitId = fallback;
+  let bestCount = -1;
+  for (const k of KITS) {
+    const c = usage[k.id] ?? 0;
+    if (c > bestCount) {
+      bestCount = c;
+      bestKit = k.id;
+    }
+  }
+  return bestCount > 0 ? bestKit : fallback;
+}
+
+export function createGuestSaveData(): SaveData {
   const skinCounts: Record<string, number> = {};
   for (const id of FREE_SKIN_IDS) skinCounts[id] = 1;
   return {
     version: 1,
-    name: 'Player_1',
+    name: `Guest_${Math.floor(100 + Math.random() * 900)}`,
+    createdAt: new Date().toISOString(),
     coins: 250,
     xp: 0,
     level: 1,
@@ -67,13 +98,36 @@ function defaults(): SaveData {
     marketListings: [],
     playerListings: [],
     marketHistory: [],
-    stats: { kills: 0, deaths: 0, headshots: 0, wins: 0, matches: 0 },
+    stats: {
+      kills: 0,
+      deaths: 0,
+      headshots: 0,
+      wins: 0,
+      matches: 0,
+      nukes: 0,
+      timePlayedSec: 0,
+      kitUsage: defaultKitUsage(),
+      favoriteKit: 'assault',
+    },
   };
 }
 
-/** Persistent player profile (coins, XP/level, unlocks, cosmetics, Black Market) backed by localStorage. */
+function defaults(): SaveData {
+  const d = createGuestSaveData();
+  d.name = 'Player_1';
+  return d;
+}
+
+/**
+ * Player profile (coins/strekas, XP/level, unlocks, cosmetics, stats, Black Market).
+ * - Logged-in mode: syncs to Supabase (and caches locally).
+ * - Guest mode (`isGuest = true`): ephemeral in-memory session; skips saving progress.
+ */
 export class Profile {
   data: SaveData;
+  isGuest = false;
+  userId: string | null = null;
+  onSaveCloud?: () => void;
 
   constructor() {
     this.data = Profile.load();
@@ -85,7 +139,23 @@ export class Profile {
       const raw = localStorage.getItem(KEY);
       if (!raw) return d;
       const parsed = JSON.parse(raw) as Partial<SaveData>;
-      const merged: SaveData = { ...d, ...parsed, stats: { ...d.stats, ...(parsed.stats ?? {}) } };
+      const kitUsage: Record<KitId, number> = {
+        ...defaultKitUsage(),
+        ...(parsed.stats?.kitUsage ?? {}),
+      };
+      const merged: SaveData = {
+        ...d,
+        ...parsed,
+        createdAt: parsed.createdAt || d.createdAt,
+        stats: {
+          ...d.stats,
+          ...(parsed.stats ?? {}),
+          nukes: parsed.stats?.nukes ?? 0,
+          timePlayedSec: parsed.stats?.timePlayedSec ?? 0,
+          kitUsage,
+          favoriteKit: parsed.stats?.favoriteKit || computeFavoriteKit(kitUsage, parsed.kit ?? 'assault'),
+        },
+      };
       merged.equipped = { ...d.equipped, ...(parsed.equipped ?? {}) };
       merged.unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...(merged.unlockedSkins ?? [])]));
       merged.unlockedKits = Array.from(new Set([...d.unlockedKits, ...(merged.unlockedKits ?? [])]));
@@ -105,12 +175,114 @@ export class Profile {
     }
   }
 
-  save(): void {
+  /** Switch into ephemeral Guest mode ("Play as Guest" skips saving progress). */
+  enterGuestMode(): void {
+    const muted = this.data.muted;
+    this.isGuest = true;
+    this.userId = null;
+    this.data = createGuestSaveData();
+    this.data.muted = muted;
+  }
+
+  /** Hydrate profile from an authenticated Supabase account. */
+  hydrateFromAccount(payload: {
+    userId: string;
+    username: string;
+    createdAt: string;
+    level: number;
+    xp: number;
+    coins: number;
+    equipped?: Partial<SkinLoadout>;
+    selectedKit?: string;
+    unlockedKits?: string[];
+    unlockedSkins?: string[];
+    skinCounts?: Record<string, number>;
+    playerListings?: MarketListing[];
+    marketHistory?: MarketHistoryEntry[];
+    stats?: Partial<PlayerStatsData>;
+  }): void {
+    const muted = this.data.muted;
+    const mode = this.data.mode;
+    const map = this.data.map;
+    const d = defaults();
+
+    this.isGuest = false;
+    this.userId = payload.userId;
+
+    const unlockedKits = Array.from(
+      new Set([
+        ...d.unlockedKits,
+        ...((payload.unlockedKits ?? []).filter((k): k is KitId => KITS.some((x) => x.id === k))),
+      ]),
+    );
+    const unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...(payload.unlockedSkins ?? [])]));
+    const skinCounts: Record<string, number> = { ...(payload.skinCounts ?? {}) };
+    for (const id of unlockedSkins) {
+      if (!skinCounts[id] || skinCounts[id] < 1) skinCounts[id] = 1;
+    }
+    const reqKit = (payload.selectedKit as KitId | undefined) ?? 'assault';
+    const validKit: KitId = unlockedKits.includes(reqKit) ? reqKit : 'assault';
+    const kitUsage: Record<KitId, number> = {
+      ...defaultKitUsage(),
+      ...(payload.stats?.kitUsage ?? {}),
+    };
+
+    this.data = {
+      ...d,
+      name: payload.username,
+      createdAt: payload.createdAt || d.createdAt,
+      level: Math.max(1, payload.level || 1),
+      xp: Math.max(0, payload.xp || 0),
+      coins: Math.max(0, payload.coins ?? 250),
+      equipped: { ...DEFAULT_SKIN, ...(payload.equipped ?? {}) },
+      kit: validKit,
+      mode,
+      map,
+      muted,
+      unlockedKits,
+      unlockedSkins,
+      skinCounts,
+      marketListings: this.data.marketListings,
+      playerListings: Array.isArray(payload.playerListings) ? payload.playerListings : [],
+      marketHistory: Array.isArray(payload.marketHistory) ? payload.marketHistory : [],
+      stats: {
+        kills: payload.stats?.kills ?? 0,
+        deaths: payload.stats?.deaths ?? 0,
+        headshots: payload.stats?.headshots ?? 0,
+        wins: payload.stats?.wins ?? 0,
+        matches: payload.stats?.matches ?? 0,
+        nukes: payload.stats?.nukes ?? 0,
+        timePlayedSec: payload.stats?.timePlayedSec ?? 0,
+        kitUsage,
+        favoriteKit: payload.stats?.favoriteKit || computeFavoriteKit(kitUsage, validKit),
+      },
+    };
+    this.writeLocalCache();
+  }
+
+  private writeLocalCache(): void {
     try {
       localStorage.setItem(KEY, JSON.stringify(this.data));
     } catch {
       /* storage unavailable */
     }
+  }
+
+  save(): void {
+    // Guest sessions intentionally skip saving progress
+    if (this.isGuest) return;
+    this.writeLocalCache();
+    if (this.userId) {
+      this.onSaveCloud?.();
+    }
+  }
+
+  recordKitPlay(kit: KitId, durationSec: number, nukes = 0): void {
+    this.data.stats.timePlayedSec = Math.max(0, Math.round(this.data.stats.timePlayedSec + durationSec));
+    this.data.stats.nukes = Math.max(0, Math.round(this.data.stats.nukes + nukes));
+    this.data.stats.kitUsage[kit] = (this.data.stats.kitUsage[kit] ?? 0) + 1;
+    this.data.stats.favoriteKit = computeFavoriteKit(this.data.stats.kitUsage, kit);
+    this.save();
   }
 
   get coins(): number {

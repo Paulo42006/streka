@@ -5,6 +5,8 @@ import { Server } from 'socket.io';
 
 const PORT = Number(process.env.PORT) || 3001;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
 const MAX_ROOM_PLAYERS = 6;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -16,6 +18,7 @@ app.get('/health', (_req, res) => {
     ok: true,
     service: 'streka-server',
     rooms: rooms.size,
+    onlineUsers: userSockets.size,
     uptimeSec: Math.round(process.uptime()),
   });
 });
@@ -53,6 +56,51 @@ const io = new Server(httpServer, {
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
+
+/**
+ * Social Presence Maps (userId <-> active socketIds)
+ * Used for real-time Friends online indicators and instant 1-on-1 DM delivery.
+ */
+/** @type {Map<string, Set<string>>} */
+const userSockets = new Map();
+/** @type {Map<string, { userId: string; username: string }>} */
+const socketIdentity = new Map();
+
+/**
+ * Optional server-side Supabase JWT validation when SUPABASE_URL + SUPABASE_ANON_KEY
+ * (or SUPABASE_SERVICE_ROLE_KEY) are set in Render environment variables.
+ */
+async function verifySupabaseUser(expectedUserId, accessToken) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return true;
+  if (!accessToken) return false;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        apikey: SUPABASE_KEY,
+      },
+    });
+    if (!resp.ok) return false;
+    const user = await resp.json();
+    return Boolean(user && user.id === expectedUserId);
+  } catch {
+    return false;
+  }
+}
+
+function detachPresence(socketId) {
+  const ident = socketIdentity.get(socketId);
+  if (!ident) return;
+  socketIdentity.delete(socketId);
+
+  const set = userSockets.get(ident.userId);
+  if (!set) return;
+  set.delete(socketId);
+  if (set.size === 0) {
+    userSockets.delete(ident.userId);
+    io.emit('presence_update', { userId: ident.userId, online: false });
+  }
+}
 
 function makeCode() {
   for (let tries = 0; tries < 40; tries++) {
@@ -135,6 +183,97 @@ io.on('connection', (socket) => {
     if (typeof ack === 'function') ack(ts);
   });
 
+  // --------------------------------------------------------------------------
+  // Social Presence & Real-Time 1-on-1 DM / Friend Request Relay
+  // --------------------------------------------------------------------------
+  socket.on('presence_identify', async (payload, ack) => {
+    const userId = String(payload?.userId || '').trim();
+    const username = String(payload?.username || 'Operator').slice(0, 16);
+    const accessToken = String(payload?.accessToken || '');
+    if (!userId) {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+
+    const valid = await verifySupabaseUser(userId, accessToken);
+    if (!valid) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Invalid session token.' });
+      return;
+    }
+
+    detachPresence(socket.id);
+    socketIdentity.set(socket.id, { userId, username });
+
+    let set = userSockets.get(userId);
+    const wasOffline = !set || set.size === 0;
+    if (!set) {
+      set = new Set();
+      userSockets.set(userId, set);
+    }
+    set.add(socket.id);
+
+    if (wasOffline) {
+      io.emit('presence_update', { userId, online: true });
+    }
+    if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  socket.on('presence_logout', () => {
+    detachPresence(socket.id);
+  });
+
+  socket.on('presence_query', (payload, ack) => {
+    const ids = Array.isArray(payload?.userIds) ? payload.userIds : [];
+    const onlineIds = ids.filter((id) => {
+      const s = userSockets.get(String(id));
+      return Boolean(s && s.size > 0);
+    });
+    if (typeof ack === 'function') ack({ onlineIds });
+  });
+
+  socket.on('dm_relay', (payload) => {
+    const sender = socketIdentity.get(socket.id);
+    if (!sender) return;
+    const toUserId = String(payload?.toUserId || '').trim();
+    const msg = payload?.message;
+    if (!toUserId || !msg || msg.senderId !== sender.userId) return;
+
+    const targetSockets = userSockets.get(toUserId);
+    if (targetSockets) {
+      for (const sid of targetSockets) {
+        io.to(sid).emit('dm_incoming', msg);
+      }
+    }
+    // Also keep any second open tab of the sender synced
+    const mySockets = userSockets.get(sender.userId);
+    if (mySockets) {
+      for (const sid of mySockets) {
+        if (sid !== socket.id) io.to(sid).emit('dm_incoming', msg);
+      }
+    }
+  });
+
+  socket.on('friend_signal', (payload) => {
+    const sender = socketIdentity.get(socket.id);
+    if (!sender) return;
+    const toUserId = String(payload?.toUserId || '').trim();
+    const kind = String(payload?.kind || 'refresh');
+    if (!toUserId) return;
+    const targetSockets = userSockets.get(toUserId);
+    if (targetSockets) {
+      for (const sid of targetSockets) {
+        io.to(sid).emit('friend_update', {
+          fromUserId: sender.userId,
+          fromUsername: sender.username,
+          kind,
+        });
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Private Rooms & Host-Authoritative Match Flow (Untouched)
+  // --------------------------------------------------------------------------
   socket.on('create_room', (payload, ack) => {
     removeFromRoom(socket);
     const code = makeCode();
@@ -288,6 +427,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    detachPresence(socket.id);
     removeFromRoom(socket, 'disconnect');
   });
 });

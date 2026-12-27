@@ -18,6 +18,7 @@ import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient } from '../network/NetworkClient';
+import { SocialPanel } from './SocialPanel';
 
 export interface MenuCallbacks {
   onPlay: () => void;
@@ -27,7 +28,7 @@ export interface MenuCallbacks {
   onCoinSound: () => void;
 }
 
-type MenuTab = 'kits' | 'crates' | 'collection' | 'market';
+type MenuTab = 'kits' | 'crates' | 'collection' | 'market' | 'profile' | 'friends';
 type MarketSubTab = 'owned' | 'market' | 'listings' | 'history';
 
 /**
@@ -58,12 +59,21 @@ export class Menu {
   private marketMsg = '';
   private marketSeed = 1;
   private sellPriceDraft: Record<string, string> = {};
+  private social: SocialPanel;
 
   constructor(overlay: HTMLElement, profile: Profile, net: NetworkClient, cb: MenuCallbacks) {
     this.overlay = overlay;
     this.profile = profile;
     this.net = net;
     this.cb = cb;
+    this.social = new SocialPanel(profile, net, {
+      onRender: () => {
+        if (this.visible) this.render();
+      },
+      onUiSound: () => this.cb.onUiSound(),
+      onAccountChanged: () => ensureMarketListings(this.profile),
+    });
+    void this.social.init();
   }
 
   setRoomMessage(msg: string): void {
@@ -107,6 +117,9 @@ export class Menu {
     const prevSkinScroll = this.root?.querySelector<HTMLElement>('.skin-lists')?.scrollTop ?? 0;
     const prevMarketScroll = this.root?.querySelector<HTMLElement>('.market-wrap')?.scrollTop ?? 0;
     const prevKitScroll = this.root?.querySelector<HTMLElement>('.kits-grid')?.scrollTop ?? 0;
+    const prevProfileScroll = this.root?.querySelector<HTMLElement>('.profile-wrap')?.scrollTop ?? 0;
+    const prevFriendsScroll = this.root?.querySelector<HTMLElement>('.friends-list-scroll')?.scrollTop ?? 0;
+    const prevDmScroll = this.root?.querySelector<HTMLElement>('.dm-messages')?.scrollTop ?? 0;
 
     if (!this.root) {
       this.root = document.createElement('div');
@@ -151,7 +164,11 @@ export class Menu {
           ? this.buildCratesHtml()
           : this.tab === 'collection'
             ? this.buildCollectionHtml()
-            : this.buildMarketHtml();
+            : this.tab === 'market'
+              ? this.buildMarketHtml()
+              : this.tab === 'profile'
+                ? this.social.renderProfileTabHtml()
+                : this.social.renderFriendsTabHtml();
 
     const s = p.data.stats;
     const kd = (s.kills / Math.max(1, s.deaths)).toFixed(2);
@@ -210,6 +227,7 @@ export class Menu {
           <div class="brand-sub">2D Tactical Stickman Shooter</div>
         </div>
         <div class="top-right-bar">
+          ${this.social.renderTopBarAccountHtml()}
           <div class="xp-pill">
             <div class="xp-pill-head"><span>LV. ${p.level}</span><span>${p.xp}/${p.xpNeeded} XP</span></div>
             <div class="xp-bar"><i style="width:${xpPct}%"></i></div>
@@ -232,16 +250,18 @@ export class Menu {
             <button class="tab-btn ${this.tab === 'kits' ? 'active' : ''}" data-tab="kits">Kits</button>
             <button class="tab-btn ${this.tab === 'crates' ? 'active' : ''}" data-tab="crates">Crates</button>
             <button class="tab-btn ${this.tab === 'collection' ? 'active' : ''}" data-tab="collection">Collection</button>
-            <button class="tab-btn ${this.tab === 'market' ? 'active' : ''}" data-tab="market">Black Market</button>
+            <button class="tab-btn ${this.tab === 'market' ? 'active' : ''}" data-tab="market">Market</button>
+            <button class="tab-btn ${this.tab === 'profile' ? 'active' : ''}" data-tab="profile">Profile</button>
+            <button class="tab-btn ${this.tab === 'friends' ? 'active' : ''}" data-tab="friends">Friends${this.social.badgeCount > 0 ? `<span class="tab-badge">${this.social.badgeCount}</span>` : ''}</button>
           </div>
           ${centerContent}
         </div>
 
         <div class="panel">
-          <div class="panel-title"><span>Operator</span><span>Lv. ${p.level}</span></div>
+          <div class="panel-title"><span>Operator</span><span>${p.isGuest ? 'GUEST' : `Lv. ${p.level}`}</span></div>
           <div>
-            <label class="field-label" for="callsign">Callsign</label>
-            <input id="callsign" class="text-input" maxlength="14" value="${escapeAttr(p.data.name)}" placeholder="Player_1" />
+            <label class="field-label" for="callsign">${p.isGuest ? 'Guest Callsign' : 'Account Username'}</label>
+            <input id="callsign" class="text-input" maxlength="16" value="${escapeAttr(p.data.name)}" placeholder="Player_1" ${!p.isGuest && this.social.account ? 'readonly title="Signed-in account username"' : ''} />
           </div>
 
           ${roomPanelHtml}
@@ -266,12 +286,19 @@ export class Menu {
           <span>Kills <b>${s.kills}</b></span>
           <span>HS <b>${s.headshots}</b></span>
           <span>K/D <b>${kd}</b></span>
+          ${p.isGuest ? `<span style="color:#f5b942;font-weight:700;">GUEST (NO SAVE)</span>` : ''}
         </div>
         ${playBtnHtml}
       </div>
+      ${this.social.renderAuthModalHtml()}
     `;
 
     this.bindEvents();
+    this.social.bindEvents(this.root, (t) => {
+      this.tab = t;
+      if (t === 'friends') void this.social.refreshFriends();
+      this.render();
+    });
     this.paintKitIcons();
 
     // Restore scroll positions
@@ -279,13 +306,19 @@ export class Menu {
     const skinEl = this.root.querySelector<HTMLElement>('.skin-lists');
     const marketEl = this.root.querySelector<HTMLElement>('.market-wrap');
     const kitEl = this.root.querySelector<HTMLElement>('.kits-grid');
+    const profEl = this.root.querySelector<HTMLElement>('.profile-wrap');
+    const friendsEl = this.root.querySelector<HTMLElement>('.friends-list-scroll');
+    const dmEl = this.root.querySelector<HTMLElement>('.dm-messages');
     if (leftEl) leftEl.scrollTop = prevLeftScroll;
     if (skinEl) skinEl.scrollTop = prevSkinScroll;
     if (marketEl) marketEl.scrollTop = prevMarketScroll;
     if (kitEl) kitEl.scrollTop = prevKitScroll;
+    if (profEl) profEl.scrollTop = prevProfileScroll;
+    if (friendsEl) friendsEl.scrollTop = prevFriendsScroll;
+    if (dmEl && prevDmScroll > 0) dmEl.scrollTop = prevDmScroll;
 
     cancelAnimationFrame(this.previewRaf);
-    if (this.tab === 'collection') this.startSkinPreview();
+    if (this.tab === 'collection' || this.tab === 'profile') this.startSkinPreview();
   }
 
   private buildKitsHtml(): string {
@@ -526,6 +559,7 @@ export class Menu {
       el.addEventListener('click', () => {
         this.tab = el.dataset.tab as MenuTab;
         if (this.tab === 'market') ensureMarketListings(this.profile);
+        if (this.tab === 'friends') void this.social.refreshFriends();
         this.cb.onUiSound();
         this.render();
       });
@@ -651,7 +685,8 @@ export class Menu {
 
     const nameInput = r.querySelector<HTMLInputElement>('#callsign');
     nameInput?.addEventListener('input', () => {
-      const cleaned = nameInput.value.trim().slice(0, 14);
+      if (!this.profile.isGuest && this.social.account) return;
+      const cleaned = nameInput.value.trim().slice(0, 16);
       this.profile.data.name = cleaned || 'Player_1';
       this.profile.save();
       if (this.net.inRoom) this.net.updateMember({ name: this.profile.data.name });
@@ -770,13 +805,16 @@ export class Menu {
     if (!ctx) return;
 
     const tick = () => {
-      if (!this.root || this.tab !== 'collection') return;
+      if (!this.root || (this.tab !== 'collection' && this.tab !== 'profile')) return;
       this.previewT += 0.016;
       ctx.clearRect(0, 0, c.width, c.height);
 
+      const floorY = c.height - 22;
+      const sc = c.height < 165 ? 1.88 : 2.15;
+
       ctx.fillStyle = 'rgba(0,0,0,0.4)';
       ctx.beginPath();
-      ctx.ellipse(c.width / 2, 152, 28, 6, 0, 0, Math.PI * 2);
+      ctx.ellipse(c.width / 2, floorY + 2, 26, 5.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
       const kit = getKit(this.profile.data.kit);
@@ -807,8 +845,8 @@ export class Menu {
       });
 
       ctx.save();
-      ctx.translate(c.width / 2 - 4, 150);
-      ctx.scale(2.15, 2.15);
+      ctx.translate(c.width / 2 - 4, floorY);
+      ctx.scale(sc, sc);
       drawStickman(ctx, pose, { skin: this.profile.data.equipped, team: 0 });
       ctx.restore();
 

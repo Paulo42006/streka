@@ -3,6 +3,7 @@ import type { MatchResult } from '../core/Match';
 import type { GameEvent, GameMode, KitId, MapId, PlayableMapId, PlayerCommand, TeamId, WeaponId } from '../core/types';
 import type { SkinLoadout } from '../data/skins';
 import type { PickupKind } from '../entities/WorldObjects';
+import type { DirectMessage } from '../services/supabase';
 import type { ChatMessage } from '../ui/Chat';
 
 export const SERVER_URL = (import.meta.env.VITE_SERVER_URL as string | undefined) || 'http://localhost:3001';
@@ -131,14 +132,23 @@ export interface NetworkHandlers {
   onDisconnect?: (reason: string) => void;
 }
 
+export interface SocialHandlers {
+  onPresenceUpdate?: (userId: string, online: boolean) => void;
+  onDirectMessage?: (msg: DirectMessage) => void;
+  onFriendUpdate?: (data: { fromUserId: string; fromUsername: string; kind: string }) => void;
+}
+
 /**
- * Clean Socket.io client for Phase 2 multiplayer.
- * Connects on demand when creating/joining a room so offline play stays zero-overhead.
+ * Clean Socket.io client for Phase 2 multiplayer + Social Presence / DMs.
+ * Room flow remains strictly on-demand via `inRoom` (`room !== null && connected`).
  */
 export class NetworkClient {
   private socket: Socket | null = null;
   private handlers: NetworkHandlers = {};
+  private socialHandlers: SocialHandlers = {};
+  private socialIdentity: { userId: string; username: string; accessToken: string } | null = null;
   private pingTimer = 0;
+  private reconnectTimer = 0;
 
   room: OnlineRoom | null = null;
   pingMs = 0;
@@ -160,6 +170,10 @@ export class NetworkClient {
     this.handlers = h;
   }
 
+  setSocialHandlers(h: SocialHandlers): void {
+    this.socialHandlers = h;
+  }
+
   private ensureSocket(): Promise<Socket> {
     if (this.socket && this.socket.connected) return Promise.resolve(this.socket);
     return new Promise((resolve, reject) => {
@@ -179,6 +193,9 @@ export class NetworkClient {
         s.off('connect_error', onErr);
         this.connected = true;
         this.startPingLoop();
+        if (this.socialIdentity) {
+          s.emit('presence_identify', this.socialIdentity);
+        }
         resolve(s);
       };
       const onErr = (err: Error) => {
@@ -213,14 +230,90 @@ export class NetworkClient {
       this.handlers.onReturnToRoom?.(room);
     });
     s.on('player_left', (data: { socketId: string }) => this.handlers.onPlayerLeft?.(data.socketId));
+
+    // Social Presence & Real-Time 1-on-1 DM events
+    s.on('presence_update', (data: { userId: string; online: boolean }) => {
+      if (data?.userId) this.socialHandlers.onPresenceUpdate?.(data.userId, Boolean(data.online));
+    });
+    s.on('dm_incoming', (msg: DirectMessage) => {
+      if (msg?.id) this.socialHandlers.onDirectMessage?.(msg);
+    });
+    s.on('friend_update', (data: { fromUserId: string; fromUsername: string; kind: string }) => {
+      if (data?.fromUserId) this.socialHandlers.onFriendUpdate?.(data);
+    });
+
     s.on('disconnect', (reason: string) => {
       this.connected = false;
       this.stopPingLoop();
       const wasInRoom = this.room !== null;
       this.room = null;
       if (wasInRoom) this.handlers.onDisconnect?.(reason);
+      // Quietly reconnect social presence if user is logged in
+      if (this.socialIdentity && !this.reconnectTimer) {
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = 0;
+          if (this.socialIdentity) void this.connectSocial(this.socialIdentity);
+        }, 4000);
+      }
     });
   }
+
+  // --------------------------------------------------------------------------
+  // Social Presence & Real-Time DM / Friend Signal Helpers
+  // --------------------------------------------------------------------------
+
+  async connectSocial(identity: { userId: string; username: string; accessToken: string }): Promise<void> {
+    this.socialIdentity = identity;
+    try {
+      const s = await this.ensureSocket();
+      s.emit('presence_identify', identity);
+    } catch {
+      // Server may be offline during purely local dev; retry quietly later
+    }
+  }
+
+  clearSocialIdentity(): void {
+    this.socialIdentity = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = 0;
+    }
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('presence_logout');
+    }
+  }
+
+  async queryOnlineUsers(userIds: string[]): Promise<string[]> {
+    if (userIds.length === 0) return [];
+    try {
+      const s = await this.ensureSocket();
+      return await new Promise<string[]>((resolve) => {
+        const timer = window.setTimeout(() => resolve([]), 2500);
+        s.emit('presence_query', { userIds }, (res: { onlineIds?: string[] }) => {
+          clearTimeout(timer);
+          resolve(Array.isArray(res?.onlineIds) ? res.onlineIds : []);
+        });
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  relayDirectMessage(toUserId: string, message: DirectMessage): void {
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('dm_relay', { toUserId, message });
+    }
+  }
+
+  sendFriendSignal(toUserId: string, kind: 'request' | 'accepted' | 'removed'): void {
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('friend_signal', { toUserId, kind });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Room & Match Flow (Untouched)
+  // --------------------------------------------------------------------------
 
   private startPingLoop(): void {
     this.stopPingLoop();
@@ -332,6 +425,10 @@ export class NetworkClient {
 
   destroy(): void {
     this.stopPingLoop();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = 0;
+    }
     this.socket?.disconnect();
     this.socket = null;
   }
