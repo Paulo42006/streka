@@ -53,7 +53,7 @@ export class Match {
 
     if (this.mode !== 'lms') {
       for (const p of world.players) {
-        if (p.alive) continue;
+        if (p.alive || p.disconnected) continue;
         p.respawnT -= dt;
         if (p.respawnT <= 0) {
           const s = this.pickSpawn(world, p);

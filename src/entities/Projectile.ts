@@ -16,8 +16,10 @@ export class Projectile {
   traveled = 0;
   alive = true;
   age = 0;
+  /** Clamped host lag-compensation rewind offset (seconds) for remote non-host shooters; 0 for host/bots. */
+  rewindSec = 0;
 
-  constructor(ownerId: number, team: TeamId, x: number, y: number, angle: number, def: WeaponDef) {
+  constructor(ownerId: number, team: TeamId, x: number, y: number, angle: number, def: WeaponDef, rewindSec = 0) {
     this.ownerId = ownerId;
     this.team = team;
     this.x = this.px = x;
@@ -27,6 +29,7 @@ export class Projectile {
     this.vy = Math.sin(angle) * sp;
     this.weaponId = def.id;
     this.def = def;
+    this.rewindSec = rewindSec;
   }
 
   /** Damage after range falloff. */

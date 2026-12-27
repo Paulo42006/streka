@@ -3,6 +3,34 @@ import { emptyCommand, type PlayerCommand } from './types';
 /** Max interval (seconds) between two S / Down presses to trigger double-tap platform drop-through. */
 const DOUBLE_TAP_S_WINDOW = 0.28;
 
+const BLOCKED_CTRL_CODES = new Set(['KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyP', 'KeyA', 'KeyR', 'KeyW']);
+const BLOCKED_MATCH_KEYS = new Set([
+  'Tab',
+  'Space',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Backspace',
+  'AltLeft',
+  'AltRight',
+  'F1',
+  'F3',
+  'F5',
+  'F7',
+]);
+
+/** Returns true when keyboard focus is inside a text input, textarea, select, or contentEditable field. */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target.isContentEditable
+  );
+}
+
 /** Raw keyboard/mouse state -> PlayerCommand for the local player. */
 export class Input {
   private keys = new Set<string>();
@@ -15,17 +43,25 @@ export class Input {
   private wheel = 0;
   private lastDownTapAt = -99;
   private hudNukeRequested = false;
-  enabled = true;
+  enabled = false;
+  /** True strictly while actively in a match (not in lobby/menu) to suppress disruptive browser shortcuts. */
+  matchActive = false;
   onEscape: (() => void) | null = null;
 
   constructor(target: HTMLCanvasElement) {
     window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement) return;
+      if (isEditableTarget(e.target)) return;
       const k = e.code;
+
+      if (this.matchActive) {
+        if (((e.ctrlKey || e.metaKey) && BLOCKED_CTRL_CODES.has(k)) || BLOCKED_MATCH_KEYS.has(k) || e.key === 'Alt') {
+          e.preventDefault();
+        }
+      }
+
       if (!this.keys.has(k)) this.pressed.add(k);
       this.keys.add(k);
       if (k === 'Escape') this.onEscape?.();
-      if (this.enabled && ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(k)) e.preventDefault();
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => {
@@ -49,11 +85,18 @@ export class Input {
       if (e.button === 0) this.mouseDown = false;
     });
     target.addEventListener('contextmenu', (e) => e.preventDefault());
+    window.addEventListener('contextmenu', (e) => {
+      if (this.matchActive && !isEditableTarget(e.target)) {
+        e.preventDefault();
+      }
+    });
     target.addEventListener(
       'wheel',
       (e) => {
-        this.wheel += Math.sign(e.deltaY);
-        e.preventDefault();
+        if (this.matchActive) {
+          this.wheel += Math.sign(e.deltaY);
+          e.preventDefault();
+        }
       },
       { passive: false },
     );

@@ -130,6 +130,8 @@ export class Profile {
   data: SaveData;
   isGuest = false;
   userId: string | null = null;
+  /** False only if `player_inventory` failed to load on login, preventing partial-read fallback from overwriting DB unlocks. */
+  cloudInventoryHydrated = true;
   onSaveCloud?: () => void;
 
   constructor() {
@@ -184,6 +186,7 @@ export class Profile {
     const muted = this.data.muted;
     this.isGuest = true;
     this.userId = null;
+    this.cloudInventoryHydrated = true;
     this.data = createGuestSaveData();
     this.data.muted = muted;
   }
@@ -196,6 +199,7 @@ export class Profile {
     level: number;
     xp: number;
     coins: number;
+    inventoryHydrated?: boolean;
     equipped?: Partial<SkinLoadout>;
     selectedKit?: string;
     unlockedKits?: string[];
@@ -213,6 +217,7 @@ export class Profile {
 
     this.isGuest = false;
     this.userId = payload.userId;
+    this.cloudInventoryHydrated = payload.inventoryHydrated ?? true;
 
     const unlockedKits = Array.from(
       new Set([

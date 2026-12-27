@@ -26,7 +26,7 @@ import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
 import { Camera } from './Camera';
-import { Input } from './Input';
+import { Input, isEditableTarget } from './Input';
 import { GRAVITY, pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
@@ -156,6 +156,19 @@ export class Game {
   private spectateId = -1;
   private tabHeld = false;
   private tabUpdateT = 0;
+  private beforeUnloadAttached = false;
+  private keyboardLocked = false;
+
+  private readonly onBeforeUnload = (e: BeforeUnloadEvent): void => {
+    if (this.state === 'playing' || this.state === 'paused') {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  };
+
+  private readonly onFullscreenChange = (): void => {
+    this.syncKeyboardLock();
+  };
 
   // Zero-lag GPU-composited DOM crosshair
   private chEl: HTMLDivElement;
@@ -234,12 +247,12 @@ export class Game {
         }
       },
       onWorldState: (snap) => {
-        if (this.netRole === 'client' && this.state === 'playing') {
+        if (this.netRole === 'client' && (this.state === 'playing' || this.state === 'paused')) {
           this.applyClientSnapshot(snap);
         }
       },
       onWorldEvents: (events) => {
-        if (this.netRole === 'client' && this.state === 'playing') {
+        if (this.netRole === 'client' && (this.state === 'playing' || this.state === 'paused')) {
           for (const e of events) {
             // Skip local shooter's shot & movement events already predicted at 0ms on the non-host client
             if (e.type === 'shot' && e.shooterId === this.localId) continue;
@@ -309,7 +322,10 @@ export class Game {
           this.socketToPlayerId.delete(socketId);
           this.remoteQueues.delete(pid);
           const pl = this.world.get(pid);
-          if (pl && pl.alive) this.world.kill(pl, -1, 'lava', false, 0, -1, 100);
+          if (pl) {
+            pl.disconnected = true;
+            if (pl.alive) this.world.kill(pl, -1, 'lava', false, 0, -1, 100);
+          }
         }
       },
       onDisconnect: () => {
@@ -343,15 +359,23 @@ export class Game {
     });
     window.addEventListener('keydown', (e) => {
       this.audio.unlock();
+      if (isEditableTarget(e.target) || this.chat.typing) return;
       if (e.code === 'Tab' && this.state === 'playing') {
         e.preventDefault();
         if (!this.tabHeld) {
           this.tabHeld = true;
-          this.hud.setTabBoard(true, this.world, this.localId, this.profile.level);
+          this.hud.setTabBoard(
+            true,
+            this.world,
+            this.localId,
+            this.profile.level,
+            this.netRole === 'offline' ? 0 : this.net.pingMs,
+            this.playerLevels,
+          );
         }
         return;
       }
-      if (e.target instanceof HTMLInputElement || e.repeat) return;
+      if (e.repeat) return;
       if (this.state === 'playing' && (e.code === 'Enter' || e.code === 'KeyY')) {
         e.preventDefault();
         this.chat.openInput();
@@ -408,18 +432,71 @@ export class Game {
     document.addEventListener('visibilitychange', () => {
       this.syncBackgroundHostTick();
     });
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
+  }
+
+  /** Enables/disables in-match shortcut blocking, `beforeunload` confirmation, and fullscreen keyboard lock. */
+  private setMatchProtection(inMatch: boolean): void {
+    this.input.matchActive = inMatch && this.state === 'playing';
+    if (inMatch && !this.beforeUnloadAttached) {
+      window.addEventListener('beforeunload', this.onBeforeUnload);
+      this.beforeUnloadAttached = true;
+    } else if (!inMatch && this.beforeUnloadAttached) {
+      window.removeEventListener('beforeunload', this.onBeforeUnload);
+      this.beforeUnloadAttached = false;
+    }
+    this.syncKeyboardLock();
+  }
+
+  /** Captures system/browser keys in Chromium fullscreen during active gameplay; releases cleanly on exit. */
+  private syncKeyboardLock(): void {
+    const kb = (
+      navigator as Navigator & {
+        keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
+      }
+    ).keyboard;
+    if (!kb) return;
+    const shouldLock =
+      (this.state === 'playing' || this.state === 'paused') && Boolean(document.fullscreenElement);
+    if (shouldLock && !this.keyboardLocked) {
+      try {
+        const p = kb.lock?.(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'Tab', 'Escape']);
+        if (p) {
+          this.keyboardLocked = true;
+          p.catch(() => {
+            this.keyboardLocked = false;
+          });
+        }
+      } catch {
+        this.keyboardLocked = false;
+      }
+    } else if (!shouldLock && this.keyboardLocked) {
+      this.keyboardLocked = false;
+      try {
+        kb.unlock?.();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   private syncBackgroundHostTick(): void {
-    const needBg = document.hidden && this.netRole === 'host' && this.state === 'playing';
+    const needBg =
+      document.hidden && this.netRole === 'host' && (this.state === 'playing' || this.state === 'paused');
     if (needBg && !this.bgTimerActive) {
       this.bgTimerActive = true;
       if (!this.bgWorker) {
         try {
           const blob = new Blob(['setInterval(() => postMessage(0), 16);'], { type: 'application/javascript' });
-          this.bgWorker = new Worker(URL.createObjectURL(blob));
+          const workerUrl = URL.createObjectURL(blob);
+          this.bgWorker = new Worker(workerUrl);
+          URL.revokeObjectURL(workerUrl);
           this.bgWorker.onmessage = () => {
-            if (this.bgTimerActive && this.netRole === 'host' && this.state === 'playing') {
+            if (
+              this.bgTimerActive &&
+              this.netRole === 'host' &&
+              (this.state === 'playing' || this.state === 'paused')
+            ) {
               this.fixedUpdate(FIXED_DT);
             }
           };
@@ -435,6 +512,9 @@ export class Game {
 
   destroy(): void {
     cancelAnimationFrame(this.raf);
+    this.state = 'menu';
+    this.setMatchProtection(false);
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     this.bgTimerActive = false;
     this.bgWorker?.terminate();
     this.bgWorker = null;
@@ -542,6 +622,7 @@ export class Game {
     this.world = this.createWorld(this.profile.data.mode, false);
     this.state = 'playing';
     this.input.enabled = true;
+    this.setMatchProtection(true);
     this.canvas.classList.add('playing');
   }
 
@@ -630,6 +711,7 @@ export class Game {
     this.chat.setVisible(true);
     this.state = 'playing';
     this.input.enabled = true;
+    this.setMatchProtection(true);
     this.canvas.classList.add('playing');
     this.syncBackgroundHostTick();
 
@@ -682,6 +764,7 @@ export class Game {
     this.chat.setVisible(true);
     this.state = 'playing';
     this.input.enabled = true;
+    this.setMatchProtection(true);
     this.canvas.classList.add('playing');
   }
 
@@ -713,19 +796,27 @@ export class Game {
   private pause(): void {
     this.state = 'paused';
     this.input.enabled = false;
+    this.input.matchActive = false;
     this.canvas.classList.remove('playing');
     this.renderDirty = true;
-    this.hud.showPauseOverlay({
-      onResume: () => this.resume(),
-      onRestart: () => this.startMatch(false),
-      onLobby: () => this.toLobby(),
-    });
+    this.hud.showPauseOverlay(
+      {
+        onResume: () => this.resume(),
+        onRestart: () => {
+          if (this.netRole === 'host') this.startOnlineAsHost(false);
+          else this.startMatch(false);
+        },
+        onLobby: () => this.toLobby(),
+      },
+      this.netRole,
+    );
   }
 
   private resume(): void {
     this.hud.hideModal();
     this.state = 'playing';
-    this.input.enabled = true;
+    this.input.enabled = !this.chat.typing;
+    this.setMatchProtection(true);
     this.canvas.classList.add('playing');
     this.renderDirty = true;
   }
@@ -751,6 +842,8 @@ export class Game {
     this.syncBackgroundHostTick();
     this.state = 'menu';
     this.input.enabled = false;
+    this.setMatchProtection(false);
+    this.audio.muted = this.profile.data.muted;
     this.canvas.classList.remove('playing');
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
@@ -780,7 +873,7 @@ export class Game {
       this.fpsFrames = 0;
     }
 
-    if (this.state === 'paused') {
+    if (this.state === 'paused' && this.netRole === 'offline') {
       this.syncCrosshair();
       if (this.renderDirty) {
         this.render();
@@ -839,10 +932,10 @@ export class Game {
   private fixedUpdate(dt: number): void {
     const local = this.world.get(this.localId);
 
-    if (this.netRole === 'client' && this.state === 'playing') {
+    if (this.netRole === 'client' && (this.state === 'playing' || this.state === 'paused')) {
       // Non-host online client: sequence-numbered prediction + 1-to-1 active input stream + remote interpolation
       let cmd = emptyCommand();
-      if (local && this.world.match.phase !== 'ended') {
+      if (local && this.state === 'playing' && this.world.match.phase !== 'ended') {
         const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
         cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
         cmd.seq = ++this.clientInputSeq;
@@ -897,6 +990,7 @@ export class Game {
           const out: PlayerCommand = {
             ...cmd,
             seq: cmd.seq,
+            rttMs: this.net.pingMs,
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
             jump: ce.jump,
@@ -1018,7 +1112,11 @@ export class Game {
     this.particles.motes({ x: this.camera.left, y: this.camera.top, w: this.camera.viewW, h: this.camera.viewH }, dt);
     this.particles.update(dt);
     for (const r of this.ragdolls) r.update(dt, this.map.solids, this.map.lava);
-    this.ragdolls = this.ragdolls.filter((r) => !r.dead);
+    let ragWrite = 0;
+    for (let i = 0; i < this.ragdolls.length; i++) {
+      if (!this.ragdolls[i].dead) this.ragdolls[ragWrite++] = this.ragdolls[i];
+    }
+    this.ragdolls.length = ragWrite;
 
     // Camera tracking
     if (this.state === 'menu') {
@@ -1073,21 +1171,35 @@ export class Game {
     }
 
     // Match end handling & coin payout
-    if (this.state === 'playing' && this.world.match.phase === 'ended' && !this.endedHandled && this.world.match.result) {
+    if (
+      (this.state === 'playing' || this.state === 'paused') &&
+      this.world.match.phase === 'ended' &&
+      !this.endedHandled &&
+      this.world.match.result
+    ) {
       this.endedHandled = true;
+      if (this.state === 'paused') this.state = 'playing';
       this.input.enabled = false;
+      this.input.matchActive = false;
       this.canvas.classList.remove('playing');
       const res = this.world.match.result;
       const breakdown = this.awardMatchRewards(local, res);
       this.audio.coin();
-      this.hud.showEndOverlay(this.world, res, this.localId, breakdown, {
-        onPlayAgain: () => {
-          if (this.netRole === 'host') this.startOnlineAsHost(false);
-          else if (this.netRole === 'offline') this.startMatch(false);
-          else this.toLobby();
+      this.hud.showEndOverlay(
+        this.world,
+        res,
+        this.localId,
+        breakdown,
+        {
+          onPlayAgain: () => {
+            if (this.netRole === 'host') this.startOnlineAsHost(false);
+            else if (this.netRole === 'offline') this.startMatch(false);
+            else this.toLobby();
+          },
+          onLobby: () => this.toLobby(),
         },
-        onLobby: () => this.toLobby(),
-      });
+        this.netRole === 'client',
+      );
     }
   }
 
@@ -1597,9 +1709,7 @@ export class Game {
     let gvx = Math.cos(p.aim) * GRENADE_THROW_SPEED + p.vx * 0.25;
     let gvy = Math.sin(p.aim) * GRENADE_THROW_SPEED - 110;
     const stepDt = 0.032;
-    const solids = this.world.crates.some((c) => c.alive)
-      ? [...this.map.solids, ...this.world.crates.filter((c) => c.alive).map((c) => c.solid)]
-      : this.map.solids;
+    const solids = this.world.getSolids();
 
     ctx.save();
     ctx.fillStyle = col;

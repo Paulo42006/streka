@@ -961,7 +961,14 @@ export class HUD {
   }
 
   // ==================== DOM End-of-Round / Pause ====================
-  showEndOverlay(world: World, result: MatchResult, localId: number, coins: CoinBreakdown, cb: EndOverlayCallbacks): void {
+  showEndOverlay(
+    world: World,
+    result: MatchResult,
+    localId: number,
+    coins: CoinBreakdown,
+    cb: EndOverlayCallbacks,
+    isOnlineClient = false,
+  ): void {
     this.hideModal();
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
@@ -1031,16 +1038,18 @@ export class HUD {
           <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
         </div>
         <div class="modal-actions">
-          <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">Lobby</button>
-          <button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;">Play Again</button>
+          <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">${isOnlineClient ? 'Leave Room' : 'Lobby'}</button>
+          <button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;" ${isOnlineClient ? 'disabled' : ''}>${isOnlineClient ? 'Waiting for Host...' : 'Play Again'}</button>
         </div>
       </div>
     `;
 
-    wrap.querySelector('[data-act="again"]')?.addEventListener('click', () => {
-      this.hideModal();
-      cb.onPlayAgain();
-    });
+    if (!isOnlineClient) {
+      wrap.querySelector('[data-act="again"]')?.addEventListener('click', () => {
+        this.hideModal();
+        cb.onPlayAgain();
+      });
+    }
     wrap.querySelector('[data-act="lobby"]')?.addEventListener('click', () => {
       this.hideModal();
       cb.onLobby();
@@ -1050,17 +1059,22 @@ export class HUD {
     this.modalEl = wrap;
   }
 
-  showPauseOverlay(cb: { onResume: () => void; onRestart: () => void; onLobby: () => void }): void {
+  showPauseOverlay(
+    cb: { onResume: () => void; onRestart: () => void; onLobby: () => void },
+    netRole: 'offline' | 'host' | 'client' = 'offline',
+  ): void {
     this.hideModal();
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
+    const lobbyLabel =
+      netRole === 'client' ? 'Leave Room' : netRole === 'host' ? 'End Match to Room' : 'Back to Lobby';
     wrap.innerHTML = `
       <div class="modal-card" style="width:min(380px,90vw);text-align:center;">
-        <div class="end-title gold" style="font-size:32px;">PAUSED</div>
+        <div class="end-title gold" style="font-size:32px;">${netRole === 'offline' ? 'PAUSED' : 'MATCH MENU'}</div>
         <div class="modal-actions" style="flex-direction:column;gap:8px;margin-top:6px;">
           <button class="play-btn" data-act="resume" style="width:100%;padding:11px;font-size:17px;">Resume</button>
-          <button class="btn-secondary" data-act="restart" style="padding:10px;">Restart Round</button>
-          <button class="btn-secondary" data-act="lobby" style="padding:10px;">Back to Lobby</button>
+          ${netRole !== 'client' ? '<button class="btn-secondary" data-act="restart" style="padding:10px;">Restart Round</button>' : ''}
+          <button class="btn-secondary" data-act="lobby" style="padding:10px;">${lobbyLabel}</button>
         </div>
       </div>
     `;

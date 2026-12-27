@@ -72,6 +72,7 @@ export class Stickman implements Body {
   vy = 0;
 
   alive = false;
+  disconnected = false;
   hp = 100;
   maxHp = 100;
   shield = 0;

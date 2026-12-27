@@ -41,9 +41,32 @@ interface PredictedInputFrame {
   y: number;
 }
 
+interface HitboxPoseSnap {
+  id: number;
+  x: number;
+  y: number;
+  h: number;
+  facing: number;
+  crouching: boolean;
+  rolling: boolean;
+  alive: boolean;
+}
+
+interface HitboxHistoryFrame {
+  time: number;
+  count: number;
+  poses: HitboxPoseSnap[];
+}
+
 const RECONCILE_DEADZONE_PX = 7;
 const RECONCILE_HARDSNAP_PX = 115;
 const MAX_INPUT_HISTORY = 150;
+/** ~333 ms hitbox ring buffer at 60 Hz for host-side lag compensation. */
+const MAX_HITBOX_HISTORY = 20;
+/** Effective remote client interpolation lag (~24 Hz snapshots + exponential smoothing). */
+const REMOTE_INTERP_DELAY_SEC = 0.032;
+/** Strict upper bound on lag-compensation rewind (165 ms) to prevent lag-switch / behind-cover abuse. */
+const MAX_LAG_COMP_SEC = 0.165;
 const NOOP_EMIT = (_e: GameEvent): void => {};
 
 /** Plain-data snapshot of the authoritative state (for Phase 2 netcode). */
@@ -99,6 +122,19 @@ export class World {
   private collisionMap: CollisionMap;
   private airdropT = 18;
   private lastAckSeq = new Map<number, number>();
+  private playerRewindSec = new Map<number, number>();
+  private hitboxHistory: HitboxHistoryFrame[] = [];
+  private hitboxHead = 0;
+  private hitboxCount = 0;
+  private savedPoses: {
+    p: Stickman;
+    x: number;
+    y: number;
+    h: number;
+    facing: number;
+    crouching: boolean;
+    rolling: boolean;
+  }[] = [];
   private inputHistory: PredictedInputFrame[] = [];
   private highestAckSeq = 0;
   /** Purely visual smoothing offset decayed each tick so physics reconciliation never micro-snaps on screen. */
@@ -112,6 +148,10 @@ export class World {
     this.match = new Match(mode, duration);
     this.collisionMap = { solids: this.activeSolids, ladders: map.ladders };
     this.spawnInitialObjects();
+  }
+
+  getSolids(): Solid[] {
+    return this.activeSolids;
   }
 
   private rebuildSolids(): void {
@@ -128,6 +168,9 @@ export class World {
     this.smokes.length = 0;
     this.nukeBombs.length = 0;
     this.flags.length = 0;
+    this.hitboxHead = 0;
+    this.hitboxCount = 0;
+    this.playerRewindSec.clear();
     if (this.mode === 'ctf') {
       const bases = this.map.flagBases ?? {
         1: { x: 155, y: this.map.spawns[0]?.y ?? 1000 },
@@ -264,6 +307,12 @@ export class World {
         const prev = this.lastAckSeq.get(p.id) ?? 0;
         if (cmd.seq > prev) this.lastAckSeq.set(p.id, cmd.seq);
       }
+      if (!p.isBot && cmd.seq && cmd.seq > 0 && typeof cmd.rttMs === 'number') {
+        const rttSec = clamp(cmd.rttMs, 0, 300) * 0.001;
+        this.playerRewindSec.set(p.id, clamp(rttSec + REMOTE_INTERP_DELAY_SEC, 0, MAX_LAG_COMP_SEC));
+      } else {
+        this.playerRewindSec.set(p.id, 0);
+      }
       if (!live) {
         const c = emptyCommand();
         c.aimX = cmd.aimX;
@@ -283,6 +332,138 @@ export class World {
     this.updateProjectiles(dt);
     this.updateWorldObjects(dt, live);
     if (live && this.mode === 'ctf') this.updateFlags(dt);
+    this.recordHitboxSnapshot();
+  }
+
+  /** Records a zero-churn circular snapshot of player hitboxes for clamped host-side lag compensation. */
+  private recordHitboxSnapshot(): void {
+    let slot = this.hitboxHistory[this.hitboxHead];
+    if (!slot) {
+      slot = { time: this.time, count: 0, poses: [] };
+      this.hitboxHistory[this.hitboxHead] = slot;
+    }
+    slot.time = this.time;
+    slot.count = this.players.length;
+    for (let i = 0; i < this.players.length; i++) {
+      const p = this.players[i];
+      let ps = slot.poses[i];
+      if (!ps) {
+        ps = {
+          id: p.id,
+          x: p.x,
+          y: p.y,
+          h: p.h,
+          facing: p.facing,
+          crouching: p.crouching,
+          rolling: p.rolling,
+          alive: p.alive,
+        };
+        slot.poses[i] = ps;
+      } else {
+        ps.id = p.id;
+        ps.x = p.x;
+        ps.y = p.y;
+        ps.h = p.h;
+        ps.facing = p.facing;
+        ps.crouching = p.crouching;
+        ps.rolling = p.rolling;
+        ps.alive = p.alive;
+      }
+    }
+    this.hitboxHead = (this.hitboxHead + 1) % MAX_HITBOX_HISTORY;
+    if (this.hitboxCount < MAX_HITBOX_HISTORY) this.hitboxCount++;
+  }
+
+  /**
+   * Temporarily rewinds OTHER alive players' hitboxes to `this.time - clamp(rewindSec, 0, 165ms)`
+   * (interpolating between the two closest historical frames) while keeping map walls, crates,
+   * and smoke clouds 100% static and authoritative, then restores live poses in `finally`.
+   */
+  private withRewoundHitboxes<T>(shooterId: number, rewindSec: number, fn: () => T): T {
+    const clamped = clamp(rewindSec, 0, MAX_LAG_COMP_SEC);
+    if (clamped <= 0.004 || this.hitboxCount < 2) return fn();
+
+    const targetTime = this.time - clamped;
+    const oldestIdx = (this.hitboxHead - this.hitboxCount + MAX_HITBOX_HISTORY) % MAX_HITBOX_HISTORY;
+    const newestIdx = (this.hitboxHead - 1 + MAX_HITBOX_HISTORY) % MAX_HITBOX_HISTORY;
+
+    let f0 = this.hitboxHistory[oldestIdx];
+    let f1 = this.hitboxHistory[newestIdx];
+
+    if (targetTime <= f0.time) {
+      f1 = f0;
+    } else if (targetTime >= f1.time) {
+      return fn();
+    } else {
+      for (let i = 0; i < this.hitboxCount - 1; i++) {
+        const idxA = (oldestIdx + i) % MAX_HITBOX_HISTORY;
+        const idxB = (oldestIdx + i + 1) % MAX_HITBOX_HISTORY;
+        const a = this.hitboxHistory[idxA];
+        const b = this.hitboxHistory[idxB];
+        if (a.time <= targetTime && targetTime <= b.time) {
+          f0 = a;
+          f1 = b;
+          break;
+        }
+      }
+    }
+
+    const span = f1.time - f0.time;
+    const alpha = span > 1e-5 ? clamp((targetTime - f0.time) / span, 0, 1) : 0;
+
+    this.savedPoses.length = 0;
+    try {
+      for (const s of this.players) {
+        if (s.id === shooterId || !s.alive || s.spawnProtect > 0) continue;
+        let p0: HitboxPoseSnap | undefined;
+        let p1: HitboxPoseSnap | undefined;
+        for (let i = 0; i < f0.count; i++) {
+          if (f0.poses[i].id === s.id) {
+            p0 = f0.poses[i];
+            break;
+          }
+        }
+        for (let i = 0; i < f1.count; i++) {
+          if (f1.poses[i].id === s.id) {
+            p1 = f1.poses[i];
+            break;
+          }
+        }
+        if (!p0 || !p1 || !p0.alive || !p1.alive) continue;
+        // Skip rewind across large respawn/teleport discontinuities
+        if (Math.hypot(p1.x - p0.x, p1.y - p0.y) > 220) continue;
+
+        this.savedPoses.push({
+          p: s,
+          x: s.x,
+          y: s.y,
+          h: s.h,
+          facing: s.facing,
+          crouching: s.crouching,
+          rolling: s.rolling,
+        });
+
+        const pickLater = alpha >= 0.5;
+        s.x = p0.x + (p1.x - p0.x) * alpha;
+        s.y = p0.y + (p1.y - p0.y) * alpha;
+        s.h = p0.h + (p1.h - p0.h) * alpha;
+        s.facing = pickLater ? p1.facing : p0.facing;
+        s.crouching = pickLater ? p1.crouching : p0.crouching;
+        s.rolling = pickLater ? p1.rolling : p0.rolling;
+      }
+      return fn();
+    } finally {
+      for (let i = 0; i < this.savedPoses.length; i++) {
+        const sv = this.savedPoses[i];
+        sv.p.x = sv.x;
+        sv.p.y = sv.y;
+        sv.p.h = sv.h;
+        sv.p.facing = sv.facing;
+        sv.p.crouching = sv.crouching;
+        sv.p.rolling = sv.rolling;
+      }
+      this.savedPoses.length = 0;
+    }
   }
 
   /**
@@ -518,7 +699,11 @@ export class World {
       pr.traveled += segLen;
       if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
     }
-    this.projectiles = this.projectiles.filter((p) => p.alive);
+    let writeIdx = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      if (this.projectiles[i].alive) this.projectiles[writeIdx++] = this.projectiles[i];
+    }
+    this.projectiles.length = writeIdx;
   }
 
   // ------------------------------------------------------------ combat
@@ -619,9 +804,10 @@ export class World {
     let spread = d.spread + p.bloom + d.moveSpread * speedN;
     if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
     if (p.crouching) spread *= 0.27;
+    const rewindSec = this.playerRewindSec.get(p.id) ?? 0;
     for (let i = 0; i < d.pellets; i++) {
       const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
-      this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
+      this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d, rewindSec));
     }
     p.bloom = Math.min(d.maxBloom, p.bloom + (p.crouching ? d.bloom * 0.5 : d.bloom));
     p.recoil = p.crouching ? 0.6 : 1;
@@ -639,22 +825,29 @@ export class World {
     p.spawnProtect = 0;
     this.emit({ type: 'slash', id: p.id });
     const sh = p.shoulder();
-    for (const s of this.players) {
-      if (!s.alive || !this.hostile(p, s)) continue;
-      const r = s.bodyHit();
-      const cx = Math.max(r.x, Math.min(sh.x, r.x + r.w));
-      const cy = Math.max(r.y, Math.min(sh.y, r.y + r.h));
-      const dx = cx - sh.x;
-      const dy = cy - sh.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > d.range) continue;
-      let diff = Math.abs(Math.atan2(dy, dx) - p.aim);
-      if (diff > Math.PI) diff = Math.PI * 2 - diff;
-      if (dist > 18 && diff > 1.15) continue;
-      if (!this.lineOfSight(sh.x, sh.y, cx, cy)) continue;
-      const backstab = s.facing === p.facing && Math.sign(s.x - p.x) === p.facing;
-      const dirX = Math.sign(s.x - p.x) || p.facing;
-      this.damage(s, backstab ? 100 : d.damage, p.id, 'knife', false, dirX, -0.3, cx, cy, sh.x, sh.y);
+    const rewindSec = this.playerRewindSec.get(p.id) ?? 0;
+    const meleeHits: { victim: Stickman; dmg: number; dirX: number; cx: number; cy: number }[] = [];
+    this.withRewoundHitboxes(p.id, rewindSec, () => {
+      for (const s of this.players) {
+        if (!s.alive || !this.hostile(p, s)) continue;
+        const r = s.bodyHit();
+        const cx = Math.max(r.x, Math.min(sh.x, r.x + r.w));
+        const cy = Math.max(r.y, Math.min(sh.y, r.y + r.h));
+        const dx = cx - sh.x;
+        const dy = cy - sh.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > d.range) continue;
+        let diff = Math.abs(Math.atan2(dy, dx) - p.aim);
+        if (diff > Math.PI) diff = Math.PI * 2 - diff;
+        if (dist > 18 && diff > 1.15) continue;
+        if (!this.lineOfSight(sh.x, sh.y, cx, cy)) continue;
+        const backstab = s.facing === p.facing && Math.sign(s.x - p.x) === p.facing;
+        const dirX = Math.sign(s.x - p.x) || p.facing;
+        meleeHits.push({ victim: s, dmg: backstab ? 100 : d.damage, dirX, cx, cy });
+      }
+    });
+    for (const h of meleeHits) {
+      this.damage(h.victim, h.dmg, p.id, 'knife', false, h.dirX, -0.3, h.cx, h.cy, sh.x, sh.y);
     }
     for (const c of this.crates) {
       if (!c.alive) continue;
@@ -1187,25 +1380,27 @@ export class World {
       let bestT = wall ? wall.t : 1;
       let victim: Stickman | null = null;
       let head = false;
-      for (const s of this.players) {
-        if (!s.alive || s.id === pr.ownerId) continue;
-        if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
-        const hd = s.head();
-        if (hd) {
-          const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
-          if (t >= 0 && t < bestT) {
-            bestT = t;
+      this.withRewoundHitboxes(pr.ownerId, pr.rewindSec, () => {
+        for (const s of this.players) {
+          if (!s.alive || s.id === pr.ownerId) continue;
+          if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
+          const hd = s.head();
+          if (hd) {
+            const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
+            if (t >= 0 && t < bestT) {
+              bestT = t;
+              victim = s;
+              head = true;
+            }
+          }
+          const hit = segRect(x0, y0, x1, y1, s.bodyHit());
+          if (hit && hit.t < bestT - 1e-4) {
+            bestT = hit.t;
             victim = s;
-            head = true;
+            head = false;
           }
         }
-        const hit = segRect(x0, y0, x1, y1, s.bodyHit());
-        if (hit && hit.t < bestT - 1e-4) {
-          bestT = hit.t;
-          victim = s;
-          head = false;
-        }
-      }
+      });
       const hx = x0 + (x1 - x0) * bestT;
       const hy = y0 + (y1 - y0) * bestT;
       const segLen = rawLen * cap;
@@ -1217,9 +1412,10 @@ export class World {
       const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
       const fromX = hx - dirX * tail;
       const fromY = hy - dirY * tail;
-      if (victim) {
+      const hitVictim = victim as Stickman | null;
+      if (hitVictim) {
         const dmg = pr.damage() * (head ? pr.def.headMult : 1);
-        this.damage(victim, dmg, pr.ownerId, pr.weaponId, head, dirX, dirY, hx, hy, fromX, fromY);
+        this.damage(hitVictim, dmg, pr.ownerId, pr.weaponId, head, dirX, dirY, hx, hy, fromX, fromY);
         pr.alive = false;
       } else if (wall) {
         for (const c of this.crates) {
@@ -1238,7 +1434,11 @@ export class World {
         if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
       }
     }
-    this.projectiles = this.projectiles.filter((p) => p.alive);
+    let writeIdx = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      if (this.projectiles[i].alive) this.projectiles[writeIdx++] = this.projectiles[i];
+    }
+    this.projectiles.length = writeIdx;
   }
 
   damage(

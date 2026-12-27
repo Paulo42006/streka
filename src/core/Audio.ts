@@ -5,6 +5,8 @@ export class AudioSys {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
+  private lastExplosionAt = -10;
+  private lastSirenAt = -10;
   muted = false;
   volume = 0.5;
 
@@ -244,8 +246,12 @@ export class AudioSys {
   }
 
   explosion(vol: number, pan: number): void {
-    const d = this.out(vol * 0.95, pan);
+    const now = this.ctx?.currentTime ?? 0;
+    const dt = now - this.lastExplosionAt;
+    const polyScale = dt < 0.045 ? 0.36 : dt < 0.12 ? 0.55 : 1;
+    const d = this.out(vol * 0.95 * polyScale, pan);
     if (!d) return;
+    this.lastExplosionAt = now;
     this.burst(d, 0.45, 420, 0.5, 'lowpass', 1.0);
     this.tone(d, 110, 28, 0.38, 0.95, 'sine');
   }
@@ -266,8 +272,11 @@ export class AudioSys {
   }
 
   nukeSiren(): void {
+    const now = this.ctx?.currentTime ?? 0;
+    if (now - this.lastSirenAt < 1.2) return;
     const d = this.out(0.42, 0);
     if (!d) return;
+    this.lastSirenAt = now;
     this.tone(d, 440, 880, 0.42, 0.34, 'sawtooth', 0);
     this.tone(d, 880, 460, 0.42, 0.3, 'sawtooth', 0.43);
     this.tone(d, 460, 920, 0.42, 0.34, 'sawtooth', 0.86);

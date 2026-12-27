@@ -187,6 +187,7 @@ async function loadAndHydrateAccount(
   }
 
   let invRow = invRes.data as Record<string, unknown> | null;
+  let inventoryHydrated = !invRes.error;
   const profCoins = parseBalance(prof.coins);
   if (!invRow && !invRes.error) {
     // Only create player_inventory when the SELECT succeeded and genuinely had no row
@@ -206,6 +207,7 @@ async function loadAndHydrateAccount(
       .maybeSingle();
     if (iIns.error) {
       console.warn('[Streka Supabase] Failed to provision player_inventory row:', iIns.error);
+      inventoryHydrated = false;
     }
     invRow = (iIns.data as Record<string, unknown> | null) ?? {
       strekas: initStrekas,
@@ -214,8 +216,9 @@ async function loadAndHydrateAccount(
       skin_counts: starterCounts,
     };
   } else if (!invRow) {
-    // SELECT errored (e.g. RLS or missing table) — NEVER overwrite DB with STARTING_STREKAS!
+    // SELECT errored (e.g. RLS or transient network hiccup) — NEVER overwrite DB with starter inventory!
     invRow = {};
+    inventoryHydrated = false;
   }
 
   const username = String(prof.username || fallbackUsername || 'Operator');
@@ -234,9 +237,11 @@ async function loadAndHydrateAccount(
     );
   }
   const coinsVal = invStrekas ?? profCoins ?? STARTING_STREKAS;
-  console.info(
-    `[Streka Supabase] Hydrated ${username}: strekas=${coinsVal} (inventory=${invStrekas ?? 'null'}, profile=${profCoins ?? 'null'})`,
-  );
+  if (import.meta.env.DEV) {
+    console.info(
+      `[Streka Supabase] Hydrated ${username}: strekas=${coinsVal} (inventory=${invStrekas ?? 'null'}, profile=${profCoins ?? 'null'})`,
+    );
+  }
 
   profile.hydrateFromAccount({
     userId,
@@ -245,6 +250,7 @@ async function loadAndHydrateAccount(
     level: Number(prof.level ?? 1),
     xp: Number(prof.xp ?? 0),
     coins: Number(coinsVal),
+    inventoryHydrated,
     equipped: (prof.equipped as Partial<SkinLoadout> | null) ?? DEFAULT_SKIN,
     selectedKit: String(prof.selected_kit || 'assault'),
     unlockedKits: Array.isArray(invRow.unlocked_kits) ? (invRow.unlocked_kits as string[]) : undefined,
@@ -392,6 +398,21 @@ export async function flushCloudProfileSync(profile: Profile): Promise<boolean> 
   if (!sb || !uid || profile.isGuest) return false;
 
   const d = profile.data;
+  const invOp = profile.cloudInventoryHydrated
+    ? sb.from('player_inventory').upsert(
+        {
+          user_id: uid,
+          strekas: d.coins,
+          unlocked_kits: d.unlockedKits,
+          unlocked_skins: d.unlockedSkins,
+          skin_counts: d.skinCounts,
+          player_listings: d.playerListings,
+          market_history: d.marketHistory.slice(0, 40),
+        },
+        { onConflict: 'user_id' },
+      )
+    : sb.from('player_inventory').update({ strekas: d.coins }).eq('user_id', uid);
+
   const [profRes, invRes] = await Promise.all([
     sb
       .from('profiles')
@@ -403,18 +424,7 @@ export async function flushCloudProfileSync(profile: Profile): Promise<boolean> 
         selected_kit: d.kit,
       })
       .eq('id', uid),
-    sb.from('player_inventory').upsert(
-      {
-        user_id: uid,
-        strekas: d.coins,
-        unlocked_kits: d.unlockedKits,
-        unlocked_skins: d.unlockedSkins,
-        skin_counts: d.skinCounts,
-        player_listings: d.playerListings,
-        market_history: d.marketHistory.slice(0, 40),
-      },
-      { onConflict: 'user_id' },
-    ),
+    invOp,
   ]);
 
   let ok = true;

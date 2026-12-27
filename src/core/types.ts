@@ -31,6 +31,7 @@ export type GrenadeKind = 'frag' | 'smoke';
  */
 export interface PlayerCommand {
   seq?: number; // monotonically increasing client input sequence number
+  rttMs?: number; // client-measured Socket.io RTT (ms) used for host lag compensation (clamped)
   moveX: number; // -1..1
   up: boolean; // held (climb / ladder)
   down: boolean; // held (crouch / descend)
