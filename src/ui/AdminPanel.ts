@@ -61,6 +61,12 @@ function fmtAgo(iso: string | null): string {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+function fmtConnectedFor(iso: string): string {
+  const ms = Date.now() - Date.parse(iso);
+  if (Number.isNaN(ms) || ms < 0) return '0s';
+  return fmtDur(Math.round(ms / 1000));
+}
+
 /**
  * In-game Developer & "God Mode" Admin Panel (`DEV` topbar button + `F9`).
  * Shown only when authenticated as `Paulo42006`; every operation is independently
@@ -209,7 +215,7 @@ export class AdminPanel {
 
         <div class="dev-tabs">
           <button type="button" class="dev-tab ${this.tab === 'analytics' ? 'active' : ''}" data-dev-tab="analytics">Analytics</button>
-          <button type="button" class="dev-tab ${this.tab === 'rooms' ? 'active' : ''}" data-dev-tab="rooms">Live Rooms${this.liveStats ? ` <span class="dev-count">${this.liveStats.activeRooms}</span>` : ''}</button>
+          <button type="button" class="dev-tab ${this.tab === 'rooms' ? 'active' : ''}" data-dev-tab="rooms">Live Rooms${this.liveStats ? ` <span class="dev-count">${this.liveStats.onlineNonAdmin ?? this.liveStats.onlinePlayers} online • ${this.liveStats.activeRooms} rm</span>` : ''}</button>
           <button type="button" class="dev-tab ${this.tab === 'players' ? 'active' : ''}" data-dev-tab="players">Players${this.players.length ? ` <span class="dev-count">${this.players.length}</span>` : ''}</button>
         </div>
 
@@ -232,7 +238,11 @@ export class AdminPanel {
   private renderAnalyticsHtml(): string {
     const a = this.analytics;
     const live = this.liveStats;
-    const onlineNow = live ? String(live.onlinePlayers) : '—';
+    const nonAdmin = live ? (live.onlineNonAdmin ?? live.onlinePlayers) : null;
+    const onlineNow = nonAdmin !== null ? String(nonAdmin) : '—';
+    const onlineSub = live
+      ? `Excl. Admin • ${live.onlinePlayers} Total Socket${live.onlinePlayers === 1 ? '' : 's'}`
+      : 'Render Socket.io';
     const activeRooms = live ? String(live.activeRooms) : '—';
     const sessionsToday = a ? String(a.sessionsToday) : '—';
     const guestSplit = a ? `${a.guestCount}G / ${a.accountCount}A` : '—';
@@ -277,7 +287,7 @@ export class AdminPanel {
 
     return `
       <div class="dev-kpi-grid">
-        <div class="dev-kpi"><div class="dev-kpi-lbl">Online Now</div><div class="dev-kpi-val green">${onlineNow}</div><div class="dev-kpi-sub">Render Socket.io</div></div>
+        <div class="dev-kpi"><div class="dev-kpi-lbl">Online Now</div><div class="dev-kpi-val green">${onlineNow}</div><div class="dev-kpi-sub">${esc(onlineSub)}</div></div>
         <div class="dev-kpi"><div class="dev-kpi-lbl">Active Rooms</div><div class="dev-kpi-val gold">${activeRooms}</div><div class="dev-kpi-sub">Private &amp; Live</div></div>
         <div class="dev-kpi"><div class="dev-kpi-lbl">Sessions Today</div><div class="dev-kpi-val">${sessionsToday}</div><div class="dev-kpi-sub">Local Midnight+</div></div>
         <div class="dev-kpi"><div class="dev-kpi-lbl">Guests vs Accounts</div><div class="dev-kpi-val cyan">${guestSplit}</div><div class="dev-kpi-sub">${esc(sourceSplit)}</div></div>
@@ -421,22 +431,77 @@ export class AdminPanel {
             })
             .join('');
 
-    const idle = (live?.idlePlayers ?? []).filter((p) => p.socketId !== mySid);
-    const idleHtml =
-      idle.length > 0
-        ? `<div class="dev-section-head" style="margin-top:12px;">Connected in Lobby (Outside Rooms)</div>
-           <div class="dev-idle-list">
-             ${idle
-               .map(
-                 (u) => `<div class="dev-idle-chip">
-                   <span><b>${esc(u.callsign)}</b></span>
-                   <button type="button" class="dev-act-btn" data-pull-sid="${esc(u.socketId)}" ${!myRoomCode ? 'disabled title="Create or join a room first"' : ''}>Pull to Me</button>
-                   <button type="button" class="dev-act-btn danger" data-kick-sid="${esc(u.socketId)}" data-kick-name="${esc(u.callsign)}">Kick</button>
-                 </div>`,
-               )
-               .join('')}
-           </div>`
-        : '';
+    const clients = live?.connectedClients ?? [];
+    const totalConns = live?.onlinePlayers ?? clients.length;
+    const nonAdminConns = live?.onlineNonAdmin ?? clients.filter((c) => !c.isAdmin).length;
+
+    const connectedRowsHtml =
+      clients.length === 0
+        ? `<tr><td colspan="7" class="dev-empty-cell">${
+            live
+              ? 'No active Socket.io connections.'
+              : 'Waiting for streka-server... Ensure ADMIN_USER_ID, SUPABASE_URL, and SUPABASE_ANON_KEY are set on Render.'
+          }</td></tr>`
+        : clients
+            .map((c) => {
+              const isSelf = c.socketId === mySid;
+              const canJoin = c.status === 'IN_ROOM' && Boolean(c.roomCode) && c.roomCode !== myRoomCode;
+              const canPull = !isSelf && Boolean(myRoomCode) && c.roomCode !== myRoomCode;
+              const statusBadge =
+                c.status === 'IN_ROOM' && c.roomCode
+                  ? `<span class="dev-tag live">IN ROOM: ${esc(c.roomCode)}</span>`
+                  : `<span class="dev-tag">LOBBY</span>`;
+
+              return `<tr class="${c.isAdmin ? 'dev-row-admin' : ''}">
+                <td>
+                  <b>${esc(c.callsign)}</b>
+                  ${c.isAdmin ? '<span class="dev-tag admin">ADMIN</span>' : ''}
+                  ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
+                </td>
+                <td><span class="dev-tag ${c.isGuest ? 'guest' : 'acct'}">${c.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
+                <td>${statusBadge}</td>
+                <td><span class="dev-tag ${c.source === 'itch' ? 'gold' : ''}">${esc(c.source)}</span></td>
+                <td class="mono">${c.ping > 0 ? `${c.ping}ms` : '—'}</td>
+                <td class="mono">${fmtConnectedFor(c.connectedAt)}</td>
+                <td class="dev-actions-cell">
+                  ${
+                    isSelf
+                      ? '<span class="dev-muted">Active Admin Tab</span>'
+                      : `${
+                          c.status === 'IN_ROOM' && c.roomCode
+                            ? `<button type="button" class="dev-act-btn primary" data-join-room="${esc(c.roomCode)}" ${canJoin ? '' : 'disabled'}>Join</button>`
+                            : ''
+                        }
+                        <button type="button" class="dev-act-btn" data-pull-sid="${esc(c.socketId)}" ${canPull ? '' : `disabled title="${myRoomCode ? 'Already in your room' : 'Create or join a room first'}"`}>Pull to Me</button>
+                        <button type="button" class="dev-act-btn danger" data-kick-sid="${esc(c.socketId)}" data-kick-name="${esc(c.callsign)}">Kick</button>`
+                  }
+                </td>
+              </tr>`;
+            })
+            .join('');
+
+    const connectedNowHtml = `
+      <div class="dev-section-head dev-row-between">
+        <span>Connected Now — <b style="color:#4ade80">${nonAdminConns}</b> Player${nonAdminConns === 1 ? '' : 's'} <span class="dev-muted">(${totalConns} total incl. Admin)</span></span>
+        <span class="dev-muted">${live ? `${live.activeRooms} Active Room${live.activeRooms === 1 ? '' : 's'}` : ''}</span>
+      </div>
+      <div class="dev-table-wrap" style="margin-bottom:14px;">
+        <table class="dev-table compact">
+          <thead>
+            <tr>
+              <th>Callsign</th>
+              <th>Type</th>
+              <th>Status</th>
+              <th>Source</th>
+              <th>Ping</th>
+              <th>Connected</th>
+              <th style="text-align:right;">Quick Actions</th>
+            </tr>
+          </thead>
+          <tbody>${connectedRowsHtml}</tbody>
+        </table>
+      </div>
+    `;
 
     return `
       <form class="dev-announce-bar" id="devAnnounceForm">
@@ -445,8 +510,9 @@ export class AdminPanel {
         <button type="submit" class="dev-act-btn gold" ${this.busy ? 'disabled' : ''}>⚡ Broadcast</button>
       </form>
       ${localArenaControls}
+      ${connectedNowHtml}
+      <div class="dev-section-head">Active Rooms (${rooms.length})</div>
       ${roomsHtml}
-      ${idleHtml}
     `;
   }
 

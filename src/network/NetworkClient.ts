@@ -14,6 +14,7 @@ import type {
 } from '../core/types';
 import type { SkinLoadout } from '../data/skins';
 import type { PickupKind } from '../entities/WorldObjects';
+import { detectClientSource } from '../services/analytics';
 import type { DirectMessage } from '../services/supabase';
 import type { ChatMessage } from '../ui/Chat';
 
@@ -173,6 +174,15 @@ export class NetworkClient {
   private handlers: NetworkHandlers = {};
   private socialHandlers: SocialHandlers = {};
   private socialIdentity: { userId: string; username: string; accessToken: string } | null = null;
+  private clientHello: {
+    callsign: string;
+    isGuest: boolean;
+    source: 'itch' | 'web';
+    level: number;
+    kit: KitId;
+    skin: SkinLoadout;
+  } | null = null;
+  private kickedSuppressUntil = 0;
   private pingTimer = 0;
   private reconnectTimer = 0;
 
@@ -219,8 +229,11 @@ export class NetworkClient {
         s.off('connect_error', onErr);
         this.connected = true;
         this.startPingLoop();
+        if (this.clientHello) {
+          s.emit('client_hello', { ...this.clientHello, ping: this.pingMs });
+        }
         if (this.socialIdentity) {
-          s.emit('presence_identify', this.socialIdentity);
+          s.emit('presence_identify', { ...this.socialIdentity, source: detectClientSource() });
         }
         resolve(s);
       };
@@ -259,8 +272,11 @@ export class NetworkClient {
     s.on('admin_announce', (data: { message?: string }) => {
       if (data?.message) this.handlers.onAdminAnnounce?.(data.message);
     });
-    s.on('admin_kicked', (data: { reason?: string }) => {
+    s.on('admin_kicked', (data: { reason?: string; disconnect?: boolean }) => {
       this.room = null;
+      if (data?.disconnect) {
+        this.kickedSuppressUntil = Date.now() + 60_000;
+      }
       this.handlers.onAdminKicked?.(data?.reason || 'Removed by an admin.');
     });
     s.on('admin_moved', (data: { room?: OnlineRoom; reason?: string }) => {
@@ -295,25 +311,51 @@ export class NetworkClient {
       const wasInRoom = this.room !== null;
       this.room = null;
       if (wasInRoom) this.handlers.onDisconnect?.(reason);
-      // Quietly reconnect social presence if user is logged in
-      if (this.socialIdentity && !this.reconnectTimer) {
+      // Quietly keep lobby/social presence connected (both Guests and Accounts) unless recently kicked
+      if ((this.socialIdentity || this.clientHello) && Date.now() >= this.kickedSuppressUntil && !this.reconnectTimer) {
         this.reconnectTimer = window.setTimeout(() => {
           this.reconnectTimer = 0;
+          if (Date.now() < this.kickedSuppressUntil) return;
           if (this.socialIdentity) void this.connectSocial(this.socialIdentity);
-        }, 4000);
+          else if (this.clientHello) void this.ensureSocket().catch(() => {});
+        }, 5000);
       }
     });
   }
 
   // --------------------------------------------------------------------------
-  // Social Presence & Real-Time DM / Friend Signal Helpers
+  // Lobby & Social Presence Helpers
   // --------------------------------------------------------------------------
+
+  /** Connects quietly in the background for BOTH Guest and Logged-in lobby sessions and syncs live identity. */
+  syncLobbyClient(info: {
+    callsign: string;
+    isGuest: boolean;
+    level: number;
+    kit: KitId;
+    skin: SkinLoadout;
+  }): void {
+    this.clientHello = {
+      ...info,
+      source: detectClientSource(),
+    };
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('client_hello', { ...this.clientHello, ping: this.pingMs });
+      return;
+    }
+    if (Date.now() >= this.kickedSuppressUntil) {
+      void this.ensureSocket().catch(() => {
+        /* Server may be offline during purely local dev */
+      });
+    }
+  }
 
   async connectSocial(identity: { userId: string; username: string; accessToken: string }): Promise<void> {
     this.socialIdentity = identity;
+    this.kickedSuppressUntil = 0;
     try {
       const s = await this.ensureSocket();
-      s.emit('presence_identify', identity);
+      s.emit('presence_identify', { ...identity, source: detectClientSource() });
     } catch {
       // Server may be offline during purely local dev; retry quietly later
     }
@@ -367,7 +409,7 @@ export class NetworkClient {
     const measure = () => {
       if (!this.socket || !this.socket.connected) return;
       const t0 = performance.now();
-      this.socket.emit('ping_req', t0, () => {
+      this.socket.emit('ping_req', { t0, ping: this.pingMs }, () => {
         this.pingMs = Math.max(1, Math.round(performance.now() - t0));
       });
     };
@@ -393,6 +435,7 @@ export class NetworkClient {
     fillBots: boolean;
   }): Promise<OnlineRoom> {
     const s = await this.ensureSocket();
+    this.kickedSuppressUntil = 0;
     return new Promise((resolve, reject) => {
       s.emit('create_room', payload, (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
         if (res?.ok && res.room) {

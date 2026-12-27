@@ -38,11 +38,26 @@ export interface LiveRoomStat {
   players: LiveRoomPlayerStat[];
 }
 
+export interface ConnectedClientStat {
+  socketId: string;
+  userId: string | null;
+  callsign: string;
+  isGuest: boolean;
+  isAdmin: boolean;
+  source: 'itch' | 'web';
+  connectedAt: string;
+  ping: number;
+  status: 'IN_ROOM' | 'LOBBY';
+  roomCode: string | null;
+}
+
 export interface LiveServerStats {
   onlinePlayers: number;
+  onlineNonAdmin?: number;
   activeRooms: number;
+  connectedClients?: ConnectedClientStat[];
   rooms: LiveRoomStat[];
-  idlePlayers: { socketId: string; userId: string; callsign: string }[];
+  idlePlayers?: { socketId: string; userId: string; callsign: string }[];
 }
 
 export interface SessionRow {

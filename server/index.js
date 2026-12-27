@@ -71,8 +71,13 @@ async function verifyAdminToken(token) {
   return ok;
 }
 
+function detectSocketSource(socket) {
+  const raw = `${socket.handshake?.headers?.origin || ''} ${socket.handshake?.headers?.referer || ''}`.toLowerCase();
+  if (raw.includes('itch.zone') || raw.includes('itch.io') || raw.includes('hwcdn.net')) return 'itch';
+  return 'web';
+}
+
 function buildAdminStats() {
-  const inRoom = new Set();
   const roomList = [...rooms.values()].map((r) => ({
     code: r.code,
     mode: r.mode,
@@ -81,15 +86,15 @@ function buildAdminStats() {
     inMatch: r.inMatch,
     fillBots: r.fillBots,
     players: r.members.map((m) => {
-      inRoom.add(m.socketId);
       const ident = socketIdentity.get(m.socketId);
+      const meta = clientMeta.get(m.socketId);
       return {
         socketId: m.socketId,
         userId: ident?.userId ?? null,
         callsign: m.name,
         isGuest: !ident,
         level: m.level,
-        ping: m.ping ?? 0,
+        ping: m.ping || meta?.ping || 0,
         kit: m.kit,
         kills: m.kills ?? 0,
         hp: typeof m.hp === 'number' ? m.hp : null,
@@ -98,15 +103,52 @@ function buildAdminStats() {
       };
     }),
   }));
-  const idlePlayers = [];
-  for (const [sid, ident] of socketIdentity) {
-    if (!inRoom.has(sid)) idlePlayers.push({ socketId: sid, userId: ident.userId, callsign: ident.username });
+
+  const connectedClients = [];
+  for (const sock of io.sockets.sockets.values()) {
+    const meta = clientMeta.get(sock.id);
+    const ident = socketIdentity.get(sock.id);
+    const rawCode = sock.data.roomCode || null;
+    const room = rawCode ? rooms.get(rawCode) : null;
+    const member = room ? room.members.find((m) => m.socketId === sock.id) : null;
+    const userId = ident?.userId ?? null;
+    const isGuest = !ident;
+    const isAdmin = Boolean(ADMIN_USER_ID && userId && userId.toLowerCase() === ADMIN_USER_ID);
+    const callsign =
+      member?.name ||
+      ident?.username ||
+      (meta?.callsign ? meta.callsign : isGuest ? 'Guest' : 'Operator');
+
+    connectedClients.push({
+      socketId: sock.id,
+      userId,
+      callsign,
+      isGuest,
+      isAdmin,
+      source: meta?.source === 'itch' ? 'itch' : 'web',
+      connectedAt: new Date(meta?.connectedAt || Date.now()).toISOString(),
+      ping: member?.ping || meta?.ping || 0,
+      status: room ? 'IN_ROOM' : 'LOBBY',
+      roomCode: room ? room.code : null,
+    });
   }
+
+  // Sort real non-admin players first (IN_ROOM -> LOBBY -> oldest connected), admin rows last
+  connectedClients.sort((a, b) => {
+    if (a.isAdmin !== b.isAdmin) return a.isAdmin ? 1 : -1;
+    if (a.status !== b.status) return a.status === 'IN_ROOM' ? -1 : 1;
+    return a.connectedAt.localeCompare(b.connectedAt);
+  });
+
+  const onlinePlayers = connectedClients.length;
+  const onlineNonAdmin = connectedClients.filter((c) => !c.isAdmin).length;
+
   return {
-    onlinePlayers: io.engine.clientsCount,
+    onlinePlayers,
+    onlineNonAdmin,
     activeRooms: rooms.size,
+    connectedClients,
     rooms: roomList,
-    idlePlayers,
   };
 }
 
@@ -163,6 +205,19 @@ const rooms = new Map();
 const userSockets = new Map();
 /** @type {Map<string, { userId: string; username: string }>} */
 const socketIdentity = new Map();
+/**
+ * Per-socket live metadata for EVERY connected Socket.io client (Guest or Account, Lobby or Room).
+ * @type {Map<string, {
+ *   connectedAt: number;
+ *   callsign: string;
+ *   source: 'itch' | 'web';
+ *   ping: number;
+ *   level: number;
+ *   kit: string;
+ *   skin: { color: string; head: string; visor: string; weapon: string };
+ * }>}
+ */
+const clientMeta = new Map();
 
 /**
  * Optional server-side Supabase JWT validation when SUPABASE_URL + SUPABASE_ANON_KEY
@@ -326,8 +381,41 @@ function removeFromRoom(socket, reason = 'left') {
 }
 
 io.on('connection', (socket) => {
-  socket.on('ping_req', (ts, ack) => {
+  clientMeta.set(socket.id, {
+    connectedAt: Date.now(),
+    callsign: '',
+    source: detectSocketSource(socket),
+    ping: 0,
+    level: 1,
+    kit: 'assault',
+    skin: { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+  });
+
+  socket.on('ping_req', (payload, ack) => {
+    const isObj = payload && typeof payload === 'object';
+    const ts = isObj ? payload.t0 : payload;
+    if (isObj && typeof payload.ping === 'number') {
+      const p = Math.max(0, Math.min(5000, Math.round(payload.ping)));
+      const meta = clientMeta.get(socket.id);
+      if (meta) meta.ping = p;
+      const room = rooms.get(socket.data.roomCode);
+      const member = room?.members.find((x) => x.socketId === socket.id);
+      if (member) member.ping = p;
+    }
     if (typeof ack === 'function') ack(ts);
+  });
+
+  socket.on('client_hello', (payload) => {
+    const meta = clientMeta.get(socket.id);
+    if (!meta) return;
+    if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
+    if (payload?.callsign) meta.callsign = String(payload.callsign).trim().slice(0, 16);
+    if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
+    if (payload?.kit) meta.kit = String(payload.kit).slice(0, 20);
+    if (payload?.skin && typeof payload.skin === 'object') meta.skin = payload.skin;
+    if (typeof payload?.ping === 'number' && payload.ping > 0) {
+      meta.ping = Math.max(0, Math.min(5000, Math.round(payload.ping)));
+    }
   });
 
   // --------------------------------------------------------------------------
@@ -350,6 +438,11 @@ io.on('connection', (socket) => {
 
     detachPresence(socket.id);
     socketIdentity.set(socket.id, { userId, username });
+    const meta = clientMeta.get(socket.id);
+    if (meta) {
+      meta.callsign = username;
+      if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
+    }
 
     let set = userSockets.get(userId);
     const wasOffline = !set || set.size === 0;
@@ -432,6 +525,13 @@ io.on('connection', (socket) => {
       skin: payload?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: true,
     };
+    const meta = clientMeta.get(socket.id);
+    if (meta) {
+      meta.callsign = member.name;
+      meta.level = member.level;
+      meta.kit = member.kit;
+      meta.skin = member.skin;
+    }
     const rawDur = Number(payload?.duration);
     const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
     /** @type {Room} */
@@ -478,6 +578,13 @@ io.on('connection', (socket) => {
       skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: true,
     };
+    const meta = clientMeta.get(socket.id);
+    if (meta) {
+      meta.callsign = member.name;
+      meta.level = member.level;
+      meta.kit = member.kit;
+      meta.skin = member.skin;
+    }
     room.members.push(member);
     socket.data.roomCode = code;
     socket.join(code);
@@ -498,6 +605,13 @@ io.on('connection', (socket) => {
   });
 
   socket.on('update_member', (payload) => {
+    const meta = clientMeta.get(socket.id);
+    if (meta) {
+      if (payload?.name) meta.callsign = String(payload.name).slice(0, 14);
+      if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
+      if (payload?.kit) meta.kit = String(payload.kit);
+      if (payload?.skin) meta.skin = payload.skin;
+    }
     const room = rooms.get(socket.data.roomCode);
     if (!room) return;
     const m = room.members.find((x) => x.socketId === socket.id);
@@ -580,13 +694,20 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Lightweight per-member telemetry for the admin Live Rooms view (stored only, never broadcast)
+  // Lightweight per-client telemetry for the admin Live Rooms & Connected Now views (stored only, never broadcast)
   socket.on('client_telemetry', (payload) => {
+    const ping = Math.max(0, Math.min(5000, Math.round(Number(payload?.ping) || 0)));
+    const meta = clientMeta.get(socket.id);
+    if (meta) {
+      if (ping > 0) meta.ping = ping;
+      if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
+      if (payload?.callsign) meta.callsign = String(payload.callsign).trim().slice(0, 16);
+    }
     const room = rooms.get(socket.data.roomCode);
     if (!room) return;
     const m = room.members.find((x) => x.socketId === socket.id);
     if (!m) return;
-    m.ping = Math.max(0, Math.min(5000, Math.round(Number(payload?.ping) || 0)));
+    m.ping = ping;
     m.kills = Math.max(0, Math.min(9999, Math.round(Number(payload?.kills) || 0)));
     m.hp = typeof payload?.hp === 'number' ? Math.max(0, Math.min(250, Math.round(payload.hp))) : null;
   });
@@ -636,10 +757,15 @@ io.on('connection', (socket) => {
     const prevRoom = rooms.get(target.data.roomCode);
     const prev = prevRoom?.members.find((m) => m.socketId === target.id);
     const ident = socketIdentity.get(target.id);
+    const meta = clientMeta.get(target.id);
     removeFromRoom(target, 'moved');
     const member = prev
       ? { socketId: target.id, name: prev.name, level: prev.level, kit: prev.kit, skin: prev.skin, ready: true }
-      : sanitizeMember(target, {}, ident?.username || 'Player');
+      : sanitizeMember(
+          target,
+          { name: ident?.username || meta?.callsign, level: meta?.level, kit: meta?.kit, skin: meta?.skin },
+          ident?.username || meta?.callsign || 'Guest',
+        );
     // Tell the target first so it leaves any running match before the destination's match_started arrives
     target.emit('admin_moved', { room: serializeRoom(dest), reason: `Moved to room ${dest.code} by an admin.` });
     addMemberToRoom(target, dest, member);
@@ -660,8 +786,12 @@ io.on('connection', (socket) => {
     }
     targets.delete(socket.id);
     for (const t of targets.values()) {
-      t.emit('admin_kicked', { reason });
+      const hadRoom = Boolean(t.data.roomCode);
+      t.emit('admin_kicked', { reason, disconnect: !hadRoom });
       removeFromRoom(t, 'kicked');
+      if (!hadRoom) {
+        setTimeout(() => t.disconnect(true), 120);
+      }
     }
     return { ok: true, kicked: targets.size };
   });
@@ -694,6 +824,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    clientMeta.delete(socket.id);
     detachPresence(socket.id);
     removeFromRoom(socket, 'disconnect');
   });

@@ -2902,8 +2902,20 @@ button:disabled {
 .dev-tag.guest { color: #94a3b8; }
 .dev-tag.acct { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
 .dev-tag.gold { background: rgba(245, 185, 66, 0.18); color: #fde68a; }
+.dev-tag.admin {
+  background: rgba(245, 185, 66, 0.24);
+  border: 1px solid rgba(245, 185, 66, 0.55);
+  color: #fde68a;
+}
 .dev-tag.live { background: rgba(74, 222, 128, 0.18); color: #86efac; }
 .dev-tag.danger { background: rgba(248, 113, 113, 0.2); color: #fca5a5; }
+
+.dev-row-admin td {
+  background: rgba(245, 185, 66, 0.07);
+}
+.dev-row-admin td:first-child {
+  box-shadow: inset 3px 0 0 #f5b942;
+}
 
 .dev-announce-bar {
   display: flex;

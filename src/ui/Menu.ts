@@ -101,10 +101,23 @@ export class Menu {
       onUiSound: () => this.cb.onUiSound(),
       onAccountChanged: () => {
         ensureMarketListings(this.profile);
+        this.syncLobbyPresence();
         this.cb.onIdentityChanged?.();
       },
     });
-    void this.social.init();
+    void this.social.init().then(() => {
+      this.syncLobbyPresence();
+    });
+  }
+
+  private syncLobbyPresence(): void {
+    this.net.syncLobbyClient({
+      callsign: this.profile.data.name || 'Player_1',
+      isGuest: this.profile.isGuest,
+      level: this.profile.level,
+      kit: this.profile.data.kit,
+      skin: { ...this.profile.data.equipped },
+    });
   }
 
   getAccount(): AccountSummary | null {
@@ -146,6 +159,7 @@ export class Menu {
     }
     this.marketSeed++;
     ensureMarketListings(this.profile);
+    this.syncLobbyPresence();
     this.render();
   }
 
@@ -923,6 +937,7 @@ export class Menu {
       const cleaned = nameInput.value.trim().slice(0, 16);
       this.profile.data.name = cleaned || 'Player_1';
       this.profile.save();
+      this.syncLobbyPresence();
       if (this.net.inRoom) this.net.updateMember({ name: this.profile.data.name });
     });
 

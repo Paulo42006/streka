@@ -15,7 +15,7 @@ function makeUuid(): string {
   });
 }
 
-function detectSource(): 'itch' | 'web' {
+export function detectClientSource(): 'itch' | 'web' {
   try {
     const host = (window.location.hostname || '').toLowerCase();
     const ref = (document.referrer || '').toLowerCase();
@@ -52,7 +52,7 @@ export class SessionTracker {
   private activeMode = '';
   private activeMap = '';
   private activeKit = '';
-  private readonly source: 'itch' | 'web' = detectSource();
+  private readonly source: 'itch' | 'web' = detectClientSource();
 
   private readonly onVisChange = (): void => {
     if (document.visibilityState === 'hidden') {
