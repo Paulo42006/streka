@@ -125,6 +125,10 @@ export class Stickman implements Body {
   gunGame = false;
   gunTier = 0;
   carryingFlag: 0 | 1 | 2 = 0;
+  /** Remaining Flamethrower burn DoT duration (sec), tick timer, and attacker ID. */
+  burnT = 0;
+  burnTickT = 0;
+  burnAttackerId = -1;
 
   facing = 1;
   aim = 0;
@@ -240,6 +244,9 @@ export class Stickman implements Body {
     this.smokeGrenades = this.gunGame ? 0 : (this.kit.startSmokes ?? 1);
     this.killStreak = 0;
     this.carryingFlag = 0;
+    this.burnT = 0;
+    this.burnTickT = 0;
+    this.burnAttackerId = -1;
     if (this.gunGame) {
       this.shield = 0;
       this.applyGunGameTier(this.gunTier, false);

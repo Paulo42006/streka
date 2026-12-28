@@ -101,7 +101,11 @@ export class ParticleSystem {
   }
 
   muzzle(x: number, y: number, angle: number, kind: WeaponKind): void {
-    const big = kind === 'shotgun' || kind === 'sniper';
+    if (kind === 'flamer') {
+      this.flameStream(x, y, angle);
+      return;
+    }
+    const big = kind === 'shotgun' || kind === 'sniper' || kind === 'launcher';
     this.add({ kind: 'flash', x, y, rot: angle, life: big ? 0.07 : 0.05, size: big ? 1.6 : kind === 'pistol' ? 0.85 : 1.1 });
     this.add({ kind: 'glow', x, y, life: 0.08, size: big ? 90 : 60, color: '255,190,90' });
     const n = big ? 4 : 2;
@@ -128,7 +132,7 @@ export class ParticleSystem {
   }
 
   shell(x: number, y: number, facing: number, kind: WeaponKind): void {
-    if (kind === 'knife') return;
+    if (kind === 'knife' || kind === 'flamer' || kind === 'launcher') return;
     const shotgun = kind === 'shotgun';
     this.add({
       kind: 'shell',
@@ -381,6 +385,123 @@ export class ParticleSystem {
       });
     }
     this.dust(x, y + 10, 5);
+  }
+
+  /** Blue steel shards & cyan sparks when an airdrop supply crate shatters. */
+  blueCrateShatter(x: number, y: number): void {
+    this.add({ kind: 'glow', x, y, life: 0.14, size: 70, color: '56,189,248' });
+    for (let i = 0; i < 16; i++) {
+      const a = rand(0, Math.PI * 2);
+      const sp = rand(110, 380);
+      this.add({
+        kind: 'shell',
+        x: x + rand(-14, 14),
+        y: y + rand(-12, 12),
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(70, 160),
+        life: rand(0.55, 1.05),
+        size: rand(2.6, 4.6),
+        color: i % 3 === 0 ? '#93c5fd' : i % 2 === 0 ? '#2563eb' : '#1e3a8a',
+        rot: rand(0, 6),
+        vr: rand(-20, 20),
+        grav: 1250,
+      });
+    }
+    this.dust(x, y + 8, 5);
+  }
+
+  /** Bright rubber shreds + air puff when an airdrop balloon is popped. */
+  balloonPop(x: number, y: number): void {
+    for (let i = 0; i < 12; i++) {
+      const a = rand(0, Math.PI * 2);
+      const sp = rand(80, 290);
+      this.add({
+        kind: 'spark',
+        x: x + rand(-8, 8),
+        y: y + rand(-8, 8),
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(20, 80),
+        life: rand(0.18, 0.42),
+        size: rand(2.0, 3.6),
+        color: i % 3 === 0 ? '#f8fafc' : '#ef4444',
+        grav: 520,
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      this.add({
+        kind: 'smoke',
+        x: x + rand(-8, 8),
+        y: y + rand(-8, 8),
+        vx: rand(-55, 55),
+        vy: rand(-55, 35),
+        life: rand(0.24, 0.44),
+        size: rand(6, 11),
+        drag: 3.2,
+        color: '235,240,248',
+      });
+    }
+  }
+
+  /** Lightweight short-range flame cone puffs for Flamethrower. */
+  flameStream(x: number, y: number, angle: number): void {
+    this.add({ kind: 'glow', x, y, life: 0.06, size: 54, color: '255,120,40' });
+    for (let i = 0; i < 3; i++) {
+      const a = angle + rand(-0.2, 0.2);
+      const sp = rand(300, 560);
+      this.add({
+        kind: 'ember',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(10, 45),
+        life: rand(0.16, 0.34),
+        size: rand(3.5, 6.8),
+        color: i === 0 ? '#fef08a' : i === 1 ? '#fb923c' : '#ef4444',
+        grav: -180,
+        drag: 3.4,
+      });
+    }
+    if (Math.random() < 0.45) {
+      this.add({
+        kind: 'smoke',
+        x: x + Math.cos(angle) * 16,
+        y: y + Math.sin(angle) * 16,
+        vx: Math.cos(angle) * rand(90, 170),
+        vy: Math.sin(angle) * rand(90, 170) - 35,
+        life: rand(0.25, 0.45),
+        size: rand(5, 9),
+        drag: 3.0,
+        color: '120,115,110',
+      });
+    }
+  }
+
+  /** Crisp rocket exhaust smoke puff + bright orange ember tail. */
+  rocketTrail(x: number, y: number, vx: number, vy: number): void {
+    const sp = Math.hypot(vx, vy) || 1;
+    const bx = -vx / sp;
+    const by = -vy / sp;
+    this.add({
+      kind: 'smoke',
+      x,
+      y,
+      vx: bx * rand(30, 80) + rand(-18, 18),
+      vy: by * rand(30, 80) + rand(-18, 18),
+      life: rand(0.32, 0.58),
+      size: rand(5, 9),
+      drag: 2.8,
+      color: '210,214,222',
+    });
+    this.add({
+      kind: 'ember',
+      x,
+      y,
+      vx: bx * rand(70, 140) + rand(-22, 22),
+      vy: by * rand(70, 140) + rand(-22, 22),
+      life: rand(0.08, 0.16),
+      size: rand(2.2, 3.8),
+      color: Math.random() < 0.5 ? '#fde047' : '#f97316',
+    });
   }
 
   /** Lightweight jetpack exhaust sparks + puff. */

@@ -1,8 +1,14 @@
 import { Projectile } from '../entities/Projectile';
 import { RUN_SPEED, Stickman, type CollisionMap } from '../entities/Stickman';
-import { GUN_GAME_LADDER, WEAPONS, WeaponState } from '../entities/Weapon';
+import { GUN_GAME_LADDER, POWER_WEAPONS, WEAPONS, WeaponState, isPowerWeapon } from '../entities/Weapon';
 import {
+  AIRDROP_CRATE_H,
+  AIRDROP_CRATE_MAX_HP,
+  AIRDROP_CRATE_W,
+  AIRDROP_FALL_IMPACT_DAMAGE,
   GRENADE_THROW_SPEED,
+  getAirdropBalloonPos,
+  type AirdropCrate,
   type BreakableCrate,
   type FlagState,
   type Grenade,
@@ -106,6 +112,7 @@ export class World {
   players: Stickman[] = [];
   projectiles: Projectile[] = [];
   crates: BreakableCrate[] = [];
+  airdrops: AirdropCrate[] = [];
   pickups: Pickup[] = [];
   knives: ThrownKnife[] = [];
   grenades: Grenade[] = [];
@@ -164,6 +171,7 @@ export class World {
 
   private spawnInitialObjects(): void {
     this.crates.length = 0;
+    this.airdrops.length = 0;
     this.pickups.length = 0;
     this.knives.length = 0;
     this.grenades.length = 0;
@@ -183,10 +191,11 @@ export class World {
         { team: 2, homeX: bases[2].x, homeY: bases[2].y, x: bases[2].x, y: bases[2].y, carrierId: -1, atBase: true, dropT: 0 },
       );
     }
-    for (const sp of this.map.breakableSpawns) {
-      this.spawnCrate(sp.x, sp.y);
-    }
+    // Gun Game is strictly free of crates, airdrops, pickups, and Power Weapons
     if (this.mode !== 'gungame') {
+      for (const sp of this.map.breakableSpawns) {
+        this.spawnCrate(sp.x, sp.y);
+      }
       for (const ps of this.map.pickupSpawns) {
         this.spawnPickup(ps.x, ps.y, ps.kind, false, false);
       }
@@ -194,14 +203,84 @@ export class World {
     this.rebuildSolids();
   }
 
+  /** Counts active instances of a Power Weapon across alive player hands, floor pickups, and active airdrops. */
+  private countActivePowerWeapon(wid: WeaponId): number {
+    let n = 0;
+    for (const p of this.players) {
+      if (p.alive && p.hasPrimary && p.weapons[0].def.id === wid) n++;
+    }
+    for (const pk of this.pickups) {
+      if (pk.kind === 'rare_weapon' && pk.weaponId === wid) n++;
+    }
+    for (const a of this.airdrops) {
+      if (a.lootKind === 'rare_weapon' && a.lootWeaponId === wid) n++;
+    }
+    return n;
+  }
+
+  /** Picks a random Power Weapon with < 1 active instance in the world (anti-spam cap). */
+  private pickUncappedPowerWeapon(): WeaponId | null {
+    const uncapped = POWER_WEAPONS.filter((w) => this.countActivePowerWeapon(w) < 1);
+    if (uncapped.length === 0) return null;
+    return pick(uncapped);
+  }
+
+  /** Exact Crate / Loot Box table: 20% Shield, 35% Grenades, 35% Medkit, 10% Power Weapon (fallback -> Medkit/Shield). */
+  private rollCrateLoot(): { kind: PickupKind; weaponId?: WeaponId } {
+    const r = Math.random();
+    if (r < 0.2) return { kind: 'shield' };
+    if (r < 0.55) return { kind: 'grenade' };
+    if (r < 0.9) return { kind: 'medkit' };
+    const pw = this.pickUncappedPowerWeapon();
+    if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
+  }
+
+  /** Exact Airdrop table (no grenades): 35% Shield, 40% Medkit, 25% Power Weapon (fallback -> Medkit/Shield). */
+  private rollAirdropLoot(): { kind: PickupKind; weaponId?: WeaponId } {
+    const r = Math.random();
+    if (r < 0.35) return { kind: 'shield' };
+    if (r < 0.75) return { kind: 'medkit' };
+    const pw = this.pickUncappedPowerWeapon();
+    if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
+  }
+
   spawnCrate(x: number, y: number): BreakableCrate {
     const w = 44;
     const h = 44;
     const solid: Solid = { x, y, w, h, kind: 'crate', oneWay: false, climbable: false };
     const crate: BreakableCrate = { id: this.nextObjId++, x, y, w, h, hp: 55, maxHp: 55, alive: true, flash: 0, solid };
-    this.crates.push(crate);
-    this.rebuildSolids();
+    if (this.mode !== 'gungame') {
+      this.crates.push(crate);
+      this.rebuildSolids();
+    }
     return crate;
+  }
+
+  spawnAirdrop(x: number): AirdropCrate | null {
+    if (this.mode === 'gungame') return null;
+    const loot = this.rollAirdropLoot();
+    const drop: AirdropCrate = {
+      id: this.nextObjId++,
+      x,
+      y: 86,
+      vx: 0,
+      vy: 66,
+      w: AIRDROP_CRATE_W,
+      h: AIRDROP_CRATE_H,
+      hp: AIRDROP_CRATE_MAX_HP,
+      maxHp: AIRDROP_CRATE_MAX_HP,
+      balloonAlive: true,
+      grounded: false,
+      flash: 0,
+      swayPhase: rand(0, Math.PI * 2),
+      life: 32,
+      lootKind: loot.kind,
+      lootWeaponId: loot.weaponId,
+    };
+    this.airdrops.push(drop);
+    return drop;
   }
 
   spawnPickup(
@@ -213,8 +292,9 @@ export class World {
     weaponId?: WeaponId,
     dropOwnerId = -1,
     tossVx?: number,
+    weaponAmmo?: number,
   ): Pickup {
-    const rarePool: WeaponId[] = ['sniper', 'shotgun', 'revolver', 'deagle', 'dmr', 'lmg'];
+    const fallbackPower = this.pickUncappedPowerWeapon() ?? 'sniper';
     const p: Pickup = {
       id: this.nextObjId++,
       x,
@@ -222,7 +302,8 @@ export class World {
       vx: tossVx ?? (damaged ? rand(-90, 90) : rand(-40, 40)),
       vy: parachute ? 65 : damaged ? -180 : -160,
       kind,
-      weaponId: kind === 'rare_weapon' ? (weaponId ?? pick(rarePool)) : undefined,
+      weaponId: kind === 'rare_weapon' ? (weaponId ?? fallbackPower) : undefined,
+      weaponAmmo,
       life: damaged ? 3.5 : 18, // Ground loot despawns after 18s (damaged jetpacks after 3.5s)
       bob: rand(0, Math.PI * 2),
       grounded: false,
@@ -232,7 +313,7 @@ export class World {
       pickupCd: dropOwnerId >= 0 ? 0.8 : 0,
       dropOwnerId,
     };
-    this.pickups.push(p);
+    if (this.mode !== 'gungame') this.pickups.push(p);
     return p;
   }
 
@@ -335,7 +416,20 @@ export class World {
       p.update(cmd, dt, this.collisionMap, this.emit);
       if (!p.alive) continue;
       p.updateWeapons(dt, this.emit);
-      if (live) this.handleCombat(p, cmd);
+      if (live) {
+        this.handleCombat(p, cmd);
+        // Flamethrower burn DoT tick (5 dmg every 0.35s for ~2.0s)
+        if (p.burnT > 0 && p.alive) {
+          p.burnT = Math.max(0, p.burnT - dt);
+          p.burnTickT -= dt;
+          if (p.burnTickT <= 0) {
+            p.burnTickT = 0.35;
+            if (p.spawnProtect <= 0) {
+              this.damage(p, 5, p.burnAttackerId, 'flamer', false, 0, -0.5, p.x, p.y - 26, p.x, p.y - 18);
+            }
+          }
+        }
+      }
       if (this.map.isInLava(p.x, p.y)) {
         this.emit({ type: 'lava', id: p.id, x: p.x, y: Math.min(p.y, this.map.lava.y) });
         const credit = this.time - p.lastAttackerTime < 4 ? p.lastAttacker : -1;
@@ -641,7 +735,7 @@ export class World {
       if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
       const m = p.muzzle();
       this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
-      if (w.ammo === 0 && w.startReload()) this.emit({ type: 'reload', id: p.id });
+      if (w.ammo === 0 && !d.powerWeapon && w.startReload()) this.emit({ type: 'reload', id: p.id });
     }
   }
 
@@ -649,6 +743,8 @@ export class World {
     const solids = this.activeSolids;
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
+      if (pr.weaponId === 'gl') pr.vy += 920 * dt;
+      else if (pr.weaponId === 'flamer') pr.vy -= 140 * dt;
       const rem = pr.def.range - pr.traveled;
       if (rem <= 0) {
         pr.alive = false;
@@ -682,33 +778,48 @@ export class World {
           hitBody = true;
         }
       }
-      if (hitBody) {
+      if (hitBody && pr.weaponId !== 'flamer') {
         pr.alive = false;
         continue;
       }
       const segLen = rawLen * cap;
       if (wall) {
+        if (pr.weaponId === 'gl' && pr.bounces < 1) {
+          pr.bounces++;
+          const hx = x0 + (x1 - x0) * wall.t;
+          const hy = y0 + (y1 - y0) * wall.t;
+          const dot = pr.vx * wall.nx + pr.vy * wall.ny;
+          pr.vx = (pr.vx - 2 * dot * wall.nx) * 0.56;
+          pr.vy = (pr.vy - 2 * dot * wall.ny) * 0.48;
+          pr.x = hx + wall.nx * 3;
+          pr.y = hy + wall.ny * 3;
+          pr.px = pr.x;
+          pr.py = pr.y;
+          continue;
+        }
         const hx = x0 + (x1 - x0) * wall.t;
         const hy = y0 + (y1 - y0) * wall.t;
         pr.traveled += segLen * wall.t;
-        const sp = pr.speed || 1;
-        const dirX = pr.vx / sp;
-        const dirY = pr.vy / sp;
-        const startOff = pr.def.grip + pr.def.muzzle;
-        const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
-        const fromX = hx - dirX * tail;
-        const fromY = hy - dirY * tail;
-        this.emit({
-          type: 'impact',
-          x: hx,
-          y: hy,
-          nx: wall.nx,
-          ny: wall.ny,
-          fromX,
-          fromY,
-          weaponId: pr.weaponId,
-          shooterId: pr.ownerId,
-        });
+        if (!isPowerWeapon(pr.weaponId)) {
+          const sp = pr.speed || 1;
+          const dirX = pr.vx / sp;
+          const dirY = pr.vy / sp;
+          const startOff = pr.def.grip + pr.def.muzzle;
+          const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
+          const fromX = hx - dirX * tail;
+          const fromY = hy - dirY * tail;
+          this.emit({
+            type: 'impact',
+            x: hx,
+            y: hy,
+            nx: wall.nx,
+            ny: wall.ny,
+            fromX,
+            fromY,
+            weaponId: pr.weaponId,
+            shooterId: pr.ownerId,
+          });
+        }
         pr.alive = false;
         continue;
       }
@@ -765,10 +876,11 @@ export class World {
       return;
     }
 
-    // Manual weapon drop (X): disabled in Gun Game
+    // Manual weapon drop (X): disabled in Gun Game; preserves remaining ammo/fuel
     if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       const oldWid = p.weapons[0].def.id;
-      this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165);
+      const oldAmmo = p.weapons[0].ammo;
+      this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165, oldAmmo);
       p.hasPrimary = false;
       p.switchTo(1, this.emit);
       this.emit({ type: 'pickup', id: p.id, label: `DROPPED ${WEAPONS[oldWid].name.toUpperCase()}`, color: '#cbd5e1', x: p.x, y: p.y - 52 });
@@ -841,8 +953,14 @@ export class World {
     p.recoil = p.crouching ? 0.6 : 1;
     if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
     const m = p.muzzle();
+    if (d.id === 'rpg') {
+      // Heavy rocket launch shoulder recoil kickback
+      p.vx -= Math.cos(p.aim) * 145;
+      p.vy -= Math.sin(p.aim) * 85;
+    }
     this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
-    if (w.ammo === 0 && w.startReload()) this.emit({ type: 'reload', id: p.id });
+    // Power Weapons stay empty in hand when depleted (no auto-reload or auto-swap)
+    if (w.ammo === 0 && !d.powerWeapon && w.startReload()) this.emit({ type: 'reload', id: p.id });
   }
 
   private slash(p: Stickman): void {
@@ -883,6 +1001,16 @@ export class World {
       const cy = Math.max(c.y, Math.min(sh.y, c.y + c.h));
       if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 8) {
         this.damageCrate(c, 35);
+      }
+    }
+    for (let i = this.airdrops.length - 1; i >= 0; i--) {
+      const a = this.airdrops[i];
+      const left = a.x - a.w / 2;
+      const top = a.y - a.h;
+      const cx = Math.max(left, Math.min(sh.x, left + a.w));
+      const cy = Math.max(top, Math.min(sh.y, top + a.h));
+      if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 8) {
+        this.damageAirdropCrate(a, 40);
       }
     }
   }
@@ -994,20 +1122,47 @@ export class World {
         }
       }
       if (this.mode === 'gungame') return;
-      const r = Math.random();
-      const kind: PickupKind =
-        r < 0.18
-          ? 'jetpack'
-          : r < 0.4
-            ? 'shield'
-            : r < 0.57
-              ? 'medkit'
-              : r < 0.72
-                ? 'ammo'
-                : r < 0.87
-                  ? 'grenade'
-                  : 'rare_weapon';
-      this.spawnPickup(c.x + c.w / 2, c.y + c.h / 2, kind, false, false);
+      const loot = this.rollCrateLoot();
+      this.spawnPickup(c.x + c.w / 2, c.y + c.h / 2, loot.kind, false, false, loot.weaponId);
+    }
+  }
+
+  private popAirdropBalloon(a: AirdropCrate): void {
+    if (!a.balloonAlive) return;
+    const bp = getAirdropBalloonPos(a, this.time);
+    a.balloonAlive = false;
+    a.vy = Math.max(a.vy, 130);
+    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y });
+  }
+
+  private damageAirdropCrate(a: AirdropCrate, amount: number): void {
+    if (a.hp <= 0) return;
+    a.hp -= amount;
+    a.flash = 0.09;
+    if (a.hp <= 0) {
+      const idx = this.airdrops.indexOf(a);
+      if (idx >= 0) this.airdrops.splice(idx, 1);
+      const cx = a.x;
+      const cy = a.y - a.h / 2;
+      if (a.balloonAlive) {
+        const bp = getAirdropBalloonPos(a, this.time);
+        this.emit({ type: 'balloonpop', x: bp.x, y: bp.y });
+      }
+      this.emit({ type: 'cratebreak', x: cx, y: cy, blue: true });
+      if (this.mode !== 'gungame') {
+        // Re-check cap right at drop time if somehow another instance spawned while airborne
+        let kind = a.lootKind;
+        let wid = a.lootWeaponId;
+        if (kind === 'rare_weapon' && wid && isPowerWeapon(wid) && this.countActivePowerWeapon(wid) >= 1) {
+          const alt = this.pickUncappedPowerWeapon();
+          if (alt) wid = alt;
+          else {
+            kind = Math.random() < 0.5 ? 'medkit' : 'shield';
+            wid = undefined;
+          }
+        }
+        this.spawnPickup(cx, cy, kind, false, false, wid);
+      }
     }
   }
 
@@ -1020,11 +1175,52 @@ export class World {
       this.airdropT -= dt;
       if (this.airdropT <= 0) {
         this.airdropT = this.map.id === 'sandbox' ? 14 : 22;
-        if (this.pickups.length < 10) {
+        if (this.airdrops.length < 3 && this.pickups.length < 10) {
           const ax = rand(220, this.map.width - 220);
-          const ar = Math.random();
-          const kind: PickupKind = ar < 0.42 ? 'jetpack' : ar < 0.7 ? 'shield' : ar < 0.86 ? 'rare_weapon' : 'medkit';
-          this.spawnPickup(ax, 70, kind, false, true);
+          this.spawnAirdrop(ax);
+        }
+      }
+    }
+
+    // Blue balloon airdrop crates: buoyant slow drift -> shoot balloon -> fast gravity fall -> partial impact damage
+    for (let i = this.airdrops.length - 1; i >= 0; i--) {
+      const a = this.airdrops[i];
+      if (a.flash > 0) a.flash = Math.max(0, a.flash - dt);
+      if (a.grounded) {
+        a.life -= dt;
+        if (a.life <= 0) {
+          this.airdrops.splice(i, 1);
+          continue;
+        }
+      } else {
+        if (a.balloonAlive) {
+          a.vy = 66;
+          a.vx = Math.sin(this.time * 1.8 + a.swayPhase) * 18;
+        } else {
+          a.vy = Math.min(a.vy + GRAVITY * 0.92 * dt, 860);
+          a.vx *= Math.max(0, 1 - dt * 1.5);
+        }
+        const nx = clamp(a.x + a.vx * dt, 60, this.map.width - 60);
+        const ny = a.y + a.vy * dt;
+        if (!pointInSolid(solids, nx, a.y - a.h * 0.5, false)) a.x = nx;
+        const hitFloor = pointInSolid(solids, a.x, ny, true);
+        if (hitFloor && a.vy >= 0) {
+          const impactVy = a.vy;
+          a.y = hitFloor.y;
+          a.vy = 0;
+          a.vx = 0;
+          a.grounded = true;
+          // Popped crate slamming ground takes partial impact damage (~44% of maxHp -> visibly cracked)
+          if (!a.balloonAlive && impactVy >= 280) {
+            this.damageAirdropCrate(a, AIRDROP_FALL_IMPACT_DAMAGE);
+            if (a.hp <= 0) continue;
+          }
+        } else {
+          a.y = ny;
+          if (this.map.isInLava(a.x, a.y)) {
+            this.airdrops.splice(i, 1);
+            continue;
+          }
         }
       }
     }
@@ -1298,8 +1494,9 @@ export class World {
         this.emit({ type: 'pickup', id: p.id, label: 'JETPACK EQUIPPED!', color: '#22d3ee', x: p.x, y: p.y - 56 });
         return true;
       case 'medkit':
-        if (p.hp >= p.maxHp) return false;
+        if (p.hp >= p.maxHp && p.burnT <= 0) return false;
         p.hp = p.maxHp;
+        p.burnT = 0;
         this.emit({ type: 'pickup', id: p.id, label: '+FULL HP', color: '#4ade80', x: p.x, y: p.y - 56 });
         return true;
       case 'shield':
@@ -1309,7 +1506,8 @@ export class World {
         return true;
       case 'ammo':
         for (const w of p.weapons) {
-          if (!w.isMelee) {
+          // Finite Power Weapons never refill from ammo packs
+          if (!w.isMelee && !w.def.powerWeapon) {
             w.ammo = w.def.mag;
             w.reserve = w.def.reserve;
           }
@@ -1324,16 +1522,22 @@ export class World {
         return true;
       case 'rare_weapon': {
         const wid = pk.weaponId ?? 'sniper';
-        // If already holding a primary, drop the previous one as a collectible pickup
+        // Primary-slot swap drops the player's previous primary onto the ground (preserving remaining ammo/fuel)
         if (p.hasPrimary) {
           const oldWid = p.weapons[0].def.id;
-          this.spawnPickup(p.x - p.facing * 12, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, -p.facing * 125);
+          const oldAmmo = p.weapons[0].ammo;
+          this.spawnPickup(p.x - p.facing * 12, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, -p.facing * 125, oldAmmo);
         }
-        p.weapons[0] = new WeaponState(wid);
+        const nextW = new WeaponState(wid);
+        if (typeof pk.weaponAmmo === 'number') {
+          nextW.ammo = clamp(Math.round(pk.weaponAmmo), 0, nextW.def.mag);
+        }
+        p.weapons[0] = nextW;
         p.hasPrimary = true;
         p.slot = 0;
         p.switchT = 0.2;
-        this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: '#ffd166', x: p.x, y: p.y - 56 });
+        const labelCol = isPowerWeapon(wid) ? '#fb923c' : '#ffd166';
+        this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: labelCol, x: p.x, y: p.y - 56 });
         return true;
       }
     }
@@ -1361,6 +1565,12 @@ export class World {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - g.x, c.y + c.h / 2 - g.y) < r) {
         this.damageCrate(c, 110);
+      }
+    }
+    for (let i = this.airdrops.length - 1; i >= 0; i--) {
+      const a = this.airdrops[i];
+      if (Math.hypot(a.x - g.x, a.y - a.h / 2 - g.y) < r) {
+        this.damageAirdropCrate(a, 110);
       }
     }
     for (const s of this.players) {
@@ -1402,13 +1612,95 @@ export class World {
     }
   }
 
+  /** Splash detonation for explosive Power Weapons (`gl` 40mm grenade and `rpg` rocket) with calibrated self-damage. */
+  private detonatePowerExplosive(x: number, y: number, ownerId: number, team: TeamId, weaponId: 'gl' | 'rpg'): void {
+    const def = WEAPONS[weaponId];
+    const r = def.splashRadius ?? (weaponId === 'rpg' ? 175 : 132);
+    const selfMult = def.selfDamageMult ?? 0.45;
+    this.emit({ type: 'explosion', x, y, r });
+
+    for (const c of this.crates) {
+      if (!c.alive) continue;
+      if (Math.hypot(c.x + c.w / 2 - x, c.y + c.h / 2 - y) < r) {
+        this.damageCrate(c, def.damage * 1.15);
+      }
+    }
+    for (let i = this.airdrops.length - 1; i >= 0; i--) {
+      const a = this.airdrops[i];
+      if (Math.hypot(a.x - x, a.y - a.h / 2 - y) < r) {
+        this.damageAirdropCrate(a, def.damage * 1.15);
+      }
+    }
+
+    for (const s of this.players) {
+      if (!s.alive || s.spawnProtect > 0) continue;
+      const isSelf = s.id === ownerId;
+      if (!isSelf && (this.mode === 'tdm' || this.mode === 'ctf') && s.team === team) continue;
+      const dx = s.x - x;
+      const dy = s.y - 28 - y;
+      const d = Math.hypot(dx, dy);
+      if (d > r) continue;
+      const falloff = clamp(1 - (d / r) * 0.68, 0.28, 1);
+      const rawDmg = def.damage * falloff;
+      const dmg = Math.max(1, Math.round(isSelf ? rawDmg * selfMult : rawDmg));
+      const nx = d > 1 ? dx / d : 0;
+      const ny = d > 1 ? dy / d - 0.35 : -1;
+      const absorbed = Math.min(s.shield, dmg);
+      s.shield -= absorbed;
+      s.hp -= dmg - absorbed;
+      s.lastHitTime = s.time;
+      s.flash = 0.16;
+      const kb = def.knockback * falloff * (isSelf ? 0.72 : 1);
+      s.vx += nx * kb;
+      s.vy += ny * kb * 0.92;
+      if (!isSelf) {
+        s.lastAttacker = ownerId;
+        s.lastAttackerTime = this.time;
+      }
+      this.emit({
+        type: 'hit',
+        victimId: s.id,
+        attackerId: ownerId,
+        weaponId,
+        headshot: false,
+        damage: dmg,
+        shieldHit: absorbed > 0,
+        x: s.x,
+        y: s.y - 28,
+        dirX: nx,
+        dirY: ny,
+        fromX: x,
+        fromY: y,
+      });
+      if (s.hp <= 0) {
+        this.kill(s, isSelf ? -1 : ownerId, weaponId, false, nx, ny, def.killForce * falloff);
+      }
+    }
+  }
+
   private updateProjectiles(dt: number): void {
     const solids = this.activeSolids;
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
       pr.age += dt;
+      const isGl = pr.weaponId === 'gl';
+      const isRpg = pr.weaponId === 'rpg';
+      const isFlamer = pr.weaponId === 'flamer';
+
+      if (isGl) {
+        pr.vy += 920 * dt;
+        if (pr.age >= 1.85) {
+          this.detonatePowerExplosive(pr.x, pr.y, pr.ownerId, pr.team, 'gl');
+          pr.alive = false;
+          continue;
+        }
+      } else if (isFlamer) {
+        pr.vy -= 140 * dt;
+      }
+
       const rem = pr.def.range - pr.traveled;
       if (rem <= 0) {
+        if (isRpg) this.detonatePowerExplosive(pr.x, pr.y, pr.ownerId, pr.team, 'rpg');
         pr.alive = false;
         continue;
       }
@@ -1424,27 +1716,58 @@ export class World {
       let bestT = wall ? wall.t : 1;
       let victim: Stickman | null = null;
       let head = false;
+      let hitBalloon: AirdropCrate | null = null;
+      let hitAirdrop: AirdropCrate | null = null;
+
+      // Test shootable airdrop balloons & blue supply crates along the projectile segment
+      for (const a of this.airdrops) {
+        if (a.balloonAlive) {
+          const bp = getAirdropBalloonPos(a, this.time);
+          const bt = segCircle(x0, y0, x1, y1, bp.x, bp.y, bp.r);
+          if (bt >= 0 && bt < bestT) {
+            bestT = bt;
+            hitBalloon = a;
+            hitAirdrop = null;
+          }
+        }
+        const at = segRect(x0, y0, x1, y1, { x: a.x - a.w / 2, y: a.y - a.h, w: a.w, h: a.h });
+        if (at && at.t < bestT) {
+          bestT = at.t;
+          hitAirdrop = a;
+          hitBalloon = null;
+        }
+      }
+
       this.withRewoundHitboxes(pr.ownerId, pr.rewindSec, () => {
         for (const s of this.players) {
           if (!s.alive || s.id === pr.ownerId) continue;
           if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
+          if (isFlamer && pr.hitIds?.has(s.id)) continue;
           const hd = s.head();
-          if (hd) {
+          if (hd && !isFlamer && !isGl && !isRpg) {
             const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
             if (t >= 0 && t < bestT) {
               bestT = t;
               victim = s;
               head = true;
+              hitBalloon = null;
+              hitAirdrop = null;
             }
           }
-          const hit = segRect(x0, y0, x1, y1, s.bodyHit());
+          const bodyRect = isFlamer
+            ? { x: s.bodyHit().x - 10, y: s.bodyHit().y - 8, w: s.bodyHit().w + 20, h: s.bodyHit().h + 14 }
+            : s.bodyHit();
+          const hit = segRect(x0, y0, x1, y1, bodyRect);
           if (hit && hit.t < bestT - 1e-4) {
             bestT = hit.t;
             victim = s;
             head = false;
+            hitBalloon = null;
+            hitAirdrop = null;
           }
         }
       });
+
       const hx = x0 + (x1 - x0) * bestT;
       const hy = y0 + (y1 - y0) * bestT;
       const segLen = rawLen * cap;
@@ -1457,25 +1780,84 @@ export class World {
       const fromX = hx - dirX * tail;
       const fromY = hy - dirY * tail;
       const hitVictim = victim as Stickman | null;
+
       if (hitVictim) {
-        const dmg = pr.damage() * (head ? pr.def.headMult : 1);
-        this.damage(hitVictim, dmg, pr.ownerId, pr.weaponId, head, dirX, dirY, hx, hy, fromX, fromY);
+        if (isGl || isRpg) {
+          this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
+          pr.alive = false;
+        } else if (isFlamer) {
+          if (!pr.hitIds) pr.hitIds = new Set();
+          pr.hitIds.add(hitVictim.id);
+          hitVictim.burnT = 2.0;
+          if (hitVictim.burnTickT <= 0) hitVictim.burnTickT = 0.35;
+          hitVictim.burnAttackerId = pr.ownerId;
+          this.damage(hitVictim, pr.damage(), pr.ownerId, 'flamer', false, dirX, dirY, hx, hy, fromX, fromY);
+          pr.px = x0;
+          pr.py = y0;
+          pr.x = x1;
+          pr.y = y1;
+          if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
+        } else {
+          const dmg = pr.damage() * (head ? pr.def.headMult : 1);
+          this.damage(hitVictim, dmg, pr.ownerId, pr.weaponId, head, dirX, dirY, hx, hy, fromX, fromY);
+          pr.alive = false;
+        }
+      } else if (hitBalloon) {
+        this.popAirdropBalloon(hitBalloon);
+        if (isGl || isRpg) {
+          this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
+        }
         pr.alive = false;
-      } else if (wall) {
-        for (const c of this.crates) {
-          if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
-            this.damageCrate(c, pr.damage());
-            break;
+      } else if (hitAirdrop) {
+        if (isGl || isRpg) {
+          this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
+        } else {
+          this.damageAirdropCrate(hitAirdrop, pr.damage());
+          if (!isFlamer) {
+            this.emit({ type: 'impact', x: hx, y: hy, nx: -dirX, ny: -dirY, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
           }
         }
-        this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
         pr.alive = false;
+      } else if (wall) {
+        if (isGl) {
+          if (pr.bounces < 1) {
+            pr.bounces++;
+            const dot = pr.vx * wall.nx + pr.vy * wall.ny;
+            pr.vx = (pr.vx - 2 * dot * wall.nx) * 0.56;
+            pr.vy = (pr.vy - 2 * dot * wall.ny) * 0.48;
+            pr.x = hx + wall.nx * 3;
+            pr.y = hy + wall.ny * 3;
+            pr.px = pr.x;
+            pr.py = pr.y;
+            this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX: hx, fromY: hy, weaponId: 'gl', shooterId: pr.ownerId });
+          } else {
+            this.detonatePowerExplosive(hx + wall.nx * 4, hy + wall.ny * 4, pr.ownerId, pr.team, 'gl');
+            pr.alive = false;
+          }
+        } else if (isRpg) {
+          this.detonatePowerExplosive(hx + wall.nx * 4, hy + wall.ny * 4, pr.ownerId, pr.team, 'rpg');
+          pr.alive = false;
+        } else {
+          for (const c of this.crates) {
+            if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
+              this.damageCrate(c, pr.damage());
+              break;
+            }
+          }
+          if (!isFlamer) {
+            this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
+          }
+          pr.alive = false;
+        }
       } else {
         pr.px = x0;
         pr.py = y0;
         pr.x = x1;
         pr.y = y1;
-        if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
+        if (cap < 1 || pr.traveled >= pr.def.range) {
+          if (isRpg) this.detonatePowerExplosive(x1, y1, pr.ownerId, pr.team, 'rpg');
+          pr.alive = false;
+        }
       }
     }
     let writeIdx = 0;
@@ -1832,6 +2214,16 @@ export class World {
         atBase: f.atBase,
         dropT: Math.round(f.dropT * 10) / 10,
       })),
+      airdrops: this.airdrops.map((a) => ({
+        id: a.id,
+        x: Math.round(a.x),
+        y: Math.round(a.y),
+        hp: Math.max(0, Math.round(a.hp)),
+        balloonAlive: a.balloonAlive,
+        grounded: a.grounded,
+        flash: Math.round(a.flash * 100) / 100,
+        swayPhase: Math.round(a.swayPhase * 100) / 100,
+      })),
     };
   }
 
@@ -2043,6 +2435,23 @@ export class World {
       isFinal: false,
     }));
     this.flags = (snap.flags ?? []).map((f) => ({ ...f }));
+    this.airdrops = (snap.airdrops ?? []).map((a) => ({
+      id: a.id,
+      x: a.x,
+      y: a.y,
+      vx: 0,
+      vy: 0,
+      w: AIRDROP_CRATE_W,
+      h: AIRDROP_CRATE_H,
+      hp: a.hp,
+      maxHp: AIRDROP_CRATE_MAX_HP,
+      balloonAlive: a.balloonAlive,
+      grounded: a.grounded,
+      flash: a.flash,
+      swayPhase: a.swayPhase,
+      life: 32,
+      lootKind: 'medkit',
+    }));
   }
 
   /**

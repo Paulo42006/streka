@@ -1,6 +1,6 @@
 import type { WeaponId } from '../core/types';
 
-export type WeaponKind = 'rifle' | 'smg' | 'sniper' | 'shotgun' | 'pistol' | 'knife';
+export type WeaponKind = 'rifle' | 'smg' | 'sniper' | 'shotgun' | 'pistol' | 'knife' | 'launcher' | 'flamer';
 
 export interface WeaponDef {
   id: WeaponId;
@@ -32,6 +32,12 @@ export interface WeaponDef {
   moveMult: number;
   shake: number;
   laser?: boolean;
+  /** True for limited-ammo map-pickup Power Weapons (non-reloadable, never auto-swapped when empty). */
+  powerWeapon?: boolean;
+  /** Splash explosion radius (px) for explosive power weapons (`gl`, `rpg`). */
+  splashRadius?: number;
+  /** Self-damage multiplier on splash (0..1) for explosive power weapons. */
+  selfDamageMult?: number;
 }
 
 const base = {
@@ -116,7 +122,33 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     mag: 0, reserve: 0, reload: 0, draw: 0.15, spread: 0, moveSpread: 0, bloom: 0, maxBloom: 0,
     speed: 0, range: 52, knockback: 260, killForce: 900, grip: 14, fore: 0, muzzle: 20, moveMult: 1.18, shake: 0.15,
   },
+  // ---- Map-Loot Power Weapons (non-kit, finite non-reloadable ammo, excluded from Gun Game) ----
+  gl: {
+    ...base, id: 'gl', name: 'Grenade Launcher', kind: 'launcher', damage: 82, headMult: 1, interval: 0.95,
+    mag: 5, reserve: 0, reload: 0, draw: 0.44, spread: 0.022, moveSpread: 0.028, bloom: 0.02, maxBloom: 0.05,
+    speed: 960, range: 1650, falloffStart: 1650, falloffEnd: 1650, falloffMin: 1, knockback: 380, killForce: 1550,
+    grip: 10, fore: 13, muzzle: 29, moveMult: 0.85, shake: 0.36, powerWeapon: true, splashRadius: 132, selfDamageMult: 0.45,
+  },
+  flamer: {
+    ...base, id: 'flamer', name: 'Flamethrower', kind: 'flamer', damage: 8, headMult: 1, interval: 0.055, auto: true,
+    mag: 100, reserve: 0, reload: 0, draw: 0.42, spread: 0.145, moveSpread: 0.04, bloom: 0, maxBloom: 0,
+    speed: 640, range: 268, falloffStart: 150, falloffEnd: 268, falloffMin: 0.65, knockback: 18, killForce: 520,
+    grip: 10, fore: 14, muzzle: 34, moveMult: 0.86, shake: 0.06, powerWeapon: true, selfDamageMult: 0,
+  },
+  rpg: {
+    ...base, id: 'rpg', name: 'Rocket Launcher', kind: 'launcher', damage: 105, headMult: 1, interval: 1.25,
+    mag: 3, reserve: 0, reload: 0, draw: 0.52, spread: 0.008, moveSpread: 0.02, bloom: 0.02, maxBloom: 0.04,
+    speed: 1180, range: 2050, falloffStart: 2050, falloffEnd: 2050, falloffMin: 1, knockback: 520, killForce: 1850,
+    grip: 8, fore: 14, muzzle: 39, moveMult: 0.78, shake: 0.55, powerWeapon: true, splashRadius: 175, selfDamageMult: 0.45,
+  },
 };
+
+/** Exclusive map-pickup Power Weapons (never in Kits, never in Gun Game). */
+export const POWER_WEAPONS: readonly WeaponId[] = ['gl', 'flamer', 'rpg'] as const;
+
+export function isPowerWeapon(id: WeaponId): boolean {
+  return Boolean(WEAPONS[id]?.powerWeapon);
+}
 
 /**
  * 12-tier Gun Game progression ladder ordered from lightest/smallest sidearm
@@ -156,7 +188,7 @@ export class WeaponState {
   }
 
   canReload(): boolean {
-    return !this.isMelee && !this.reloading && this.ammo < this.def.mag && this.reserve > 0;
+    return !this.isMelee && !this.def.powerWeapon && !this.reloading && this.ammo < this.def.mag && this.reserve > 0;
   }
 
   startReload(): boolean {
@@ -526,6 +558,119 @@ export function drawWeapon(
       ctx.fill();
       break;
     }
+
+    case 'gl': {
+      // Grenade Launcher: chunky rotary drum cylinder, heavy 40mm barrel, hazard amber bands
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-16.5, -2.2, -5.5, -3.2, -5.5, 3.2, -16.5, 5.4]); // sturdy stock
+      poly(ctx, [-3.4, 2.6, 1.0, 2.6, -0.2, 9.2, -4.4, 8.8]); // pistol grip
+      ctx.rect(14.5, 3.0, 3.4, 5.2); // stubby foregrip
+      ctx.fill();
+      // Upper receiver frame + sight leaf
+      ctx.fillStyle = isDefaultFinish ? '#2b3240' : main;
+      ctx.fillRect(-6.0, -4.6, 22.0, 6.2);
+      ctx.fillStyle = dark;
+      ctx.fillRect(1.0, -7.2, 6.0, 2.6); // raised range-ladder sight
+      // Chunky rotary 6-round drum cylinder
+      ctx.fillStyle = isDefaultFinish ? '#3f4959' : steel;
+      ctx.beginPath();
+      ctx.roundRect(1.2, -3.2, 12.2, 10.6, 3.2);
+      ctx.fill();
+      // Hazard amber accent bands on rotary drum
+      if (!monoIcon) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(2.6, -2.2, 9.4, 1.8);
+        ctx.fillRect(2.6, 4.6, 9.4, 1.8);
+      }
+      ctx.fillStyle = cut;
+      ctx.fillRect(4.8, -0.2, 1.6, 4.6); // cylinder flute
+      ctx.fillRect(8.4, -0.2, 1.6, 4.6);
+      // Wide-bore 40mm barrel + muzzle lip
+      ctx.fillStyle = steel;
+      ctx.fillRect(15.6, -3.8, 12.6, 5.6);
+      ctx.fillStyle = dark;
+      ctx.fillRect(26.6, -4.4, 2.6, 6.8);
+      ctx.fillStyle = hi;
+      ctx.fillRect(-5.2, -4.6, 32.8, 1.05);
+      break;
+    }
+
+    case 'flamer': {
+      // Flamethrower: red & yellow pressurized fuel tank, dark nozzle pipe, brass igniter tip
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-13.5, -1.8, -4.5, -2.8, -4.5, 2.6, -13.5, 4.4]); // rear support brace
+      poly(ctx, [-3.0, 2.4, 1.4, 2.4, 0.2, 9.2, -4.0, 8.8]); // grip
+      ctx.rect(13.8, 3.2, 3.0, 5.0); // forward valve handle
+      ctx.fill();
+      // Dark steel feed pipe & upper manifold
+      ctx.fillStyle = isDefaultFinish ? '#252c38' : main;
+      ctx.fillRect(-5.0, -3.8, 25.0, 5.4);
+      // Pressurized red & hazard-yellow underslung fuel canister
+      ctx.fillStyle = isDefaultFinish ? '#dc2626' : monoIcon ? fill : '#b91c1c';
+      ctx.beginPath();
+      ctx.roundRect(0.6, 1.8, 13.6, 9.4, 3.8);
+      ctx.fill();
+      if (!monoIcon) {
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(3.2, 2.0, 2.6, 9.0); // yellow hazard band
+        ctx.fillRect(9.2, 2.0, 2.6, 9.0);
+        ctx.fillStyle = '#fef08a';
+        ctx.fillRect(2.2, 2.6, 10.4, 1.2); // tank highlight
+      }
+      // Extended heat-shielded nozzle shroud + brass igniter pilot cone
+      ctx.fillStyle = steel;
+      ctx.fillRect(19.6, -3.2, 11.4, 4.4);
+      ctx.fillStyle = isDefaultFinish ? '#d97706' : monoIcon ? fill : '#b45309';
+      ctx.fillRect(30.4, -3.9, 3.6, 5.8); // brass nozzle bell
+      if (!monoIcon) {
+        ctx.fillStyle = '#fb923c';
+        ctx.fillRect(33.2, 0.8, 2.2, 2.0); // tiny pilot igniter spark tip
+      }
+      ctx.fillStyle = hi;
+      ctx.fillRect(-4.2, -3.8, 34.4, 1.0);
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 3; i++) ctx.fillRect(21.2 + i * 2.8, -2.0, 1.4, 2.0); // nozzle vents
+      break;
+    }
+
+    case 'rpg': {
+      // Rocket Launcher: long olive/dark-steel shoulder tube, flared rear exhaust, protruding warhead cone
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-2.8, 2.8, 1.6, 2.8, 0.4, 9.6, -3.8, 9.2]); // trigger grip
+      ctx.rect(10.6, 2.8, 3.2, 5.4); // foregrip
+      ctx.fill();
+      // Flared rear venturi exhaust bell behind shoulder
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-23.8, -5.8, -17.4, -3.6, -17.4, 3.0, -23.8, 5.2]);
+      ctx.fill();
+      // Main olive-drab / dark-steel launch tube
+      ctx.fillStyle = isDefaultFinish ? '#47553b' : main;
+      ctx.fillRect(-17.8, -3.8, 45.2, 7.0);
+      // Dark steel reinforcing rings & sight mount
+      ctx.fillStyle = dark;
+      ctx.fillRect(-10.0, -4.4, 3.0, 8.2);
+      ctx.fillRect(4.4, -4.4, 3.2, 8.2);
+      ctx.fillRect(23.8, -4.5, 3.8, 8.4); // muzzle collar
+      ctx.fillRect(1.0, -7.8, 6.2, 3.6); // optical iron sight
+      // Protruding olive-bronze RPG warhead tip + fuse cap
+      ctx.fillStyle = isDefaultFinish ? '#65754e' : steel;
+      ctx.beginPath();
+      poly(ctx, [27.4, -3.4, 33.4, -5.6, 38.8, -0.3, 33.4, 5.0, 27.4, 2.8]);
+      ctx.fill();
+      if (!monoIcon) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(32.0, -4.4, 2.2, 8.2); // yellow warhead band
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(37.6, -1.2, 2.0, 1.8); // nose fuse tip
+      }
+      ctx.fillStyle = hi;
+      ctx.fillRect(-17.0, -3.8, 44.0, 1.15);
+      break;
+    }
   }
 }
 
@@ -543,6 +688,9 @@ export const WEAPON_BOUNDS: Record<WeaponId, [number, number, number, number]> =
   dmr: [-18, -7.5, 37, 10.5],
   lmg: [-18.5, -7.5, 37, 14],
   knife: [-7.5, -3.8, 22.2, 3.8],
+  gl: [-17, -7.5, 29.5, 10],
+  flamer: [-14, -4.5, 35.5, 11.5],
+  rpg: [-24, -8, 40, 10],
 };
 
 export function drawWeaponIcon(

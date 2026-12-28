@@ -164,6 +164,24 @@ export class AudioSys {
         this.burst(d, 0.09, 2000, 0.9, 'lowpass', 0.55);
         this.tone(d, 220, 90, 0.06, 0.35);
         break;
+      case 'gl':
+        // Hollow 40mm grenade launcher thump + breech tube resonance
+        this.tone(d, 155, 52, 0.22, 0.92, 'sine');
+        this.burst(d, 0.16, 680, 1.3, 'bandpass', 0.82);
+        this.burst(d, 0.05, 1900, 2.4, 'bandpass', 0.38, 0.02);
+        break;
+      case 'flamer':
+        // Pressurized continuous flame hiss/whoosh pulse (throttled cleanly through limiter)
+        this.burst(d, 0.11, 1350, 0.85, 'bandpass', 0.44);
+        this.burst(d, 0.09, 3200, 0.7, 'highpass', 0.18);
+        this.tone(d, 115, 78, 0.09, 0.16, 'sawtooth');
+        break;
+      case 'rpg':
+        // Heavy rocket ignition boom + propellant swoosh
+        this.tone(d, 125, 36, 0.34, 0.95, 'sine');
+        this.burst(d, 0.38, 920, 0.65, 'bandpass', 0.92);
+        this.burst(d, 0.28, 2200, 1.1, 'highpass', 0.42, 0.04);
+        break;
       default:
         this.burst(d, 0.12, 1800, 0.8, 'lowpass', 0.6);
         this.tone(d, 260, 90, 0.08, 0.4);
@@ -388,6 +406,23 @@ export class AudioSys {
     if (!d) return;
     this.burst(d, 0.14, 950, 0.9, 'bandpass', 0.8);
     this.tone(d, 170, 65, 0.12, 0.5, 'triangle');
+  }
+
+  /** Crisp metallic/composite supply crate shatter for blue airdrops. */
+  metalCrateBreak(vol: number, pan: number): void {
+    const d = this.out(vol * 0.72, pan);
+    if (!d) return;
+    this.burst(d, 0.16, 1750, 1.2, 'bandpass', 0.85);
+    this.tone(d, 320, 95, 0.15, 0.52, 'square');
+    this.burst(d, 0.08, 3400, 2.1, 'highpass', 0.4, 0.02);
+  }
+
+  /** Snappy rubber balloon pop when shooting down an airdrop balloon. */
+  balloonPop(vol: number, pan: number): void {
+    const d = this.out(vol * 0.85, pan);
+    if (!d) return;
+    this.burst(d, 0.055, 2900, 1.4, 'bandpass', 0.95);
+    this.tone(d, 540, 140, 0.065, 0.68, 'triangle');
   }
 
   jetpack(vol: number, pan: number): void {

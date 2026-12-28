@@ -276,6 +276,12 @@ export class BotController {
       return;
     }
 
+    // If holding a depleted non-reloadable Power Weapon, switch cleanly to Secondary or Knife
+    if (bot.slot === 0 && primary.def.powerWeapon && primary.ammo <= 0) {
+      cmd.switchSlot = secondary.ammo > 0 || secondary.reserve > 0 ? 1 : 2;
+      return;
+    }
+
     if (visibleTarget) {
       // Very close range melee opportunity when primary is dry or enemy is hurt
       if (dist < 56 && (primary.ammo === 0 || visibleTarget.hp <= 55) && bot.slot !== 2) {
@@ -343,6 +349,9 @@ export class BotController {
 
   // ============================================================ combat move
   private preferredRange(bot: Stickman): [number, number] {
+    if (bot.weapon.def.id === 'flamer') return [50, 210];
+    if (bot.weapon.def.id === 'gl') return [200, 520];
+    if (bot.weapon.def.id === 'rpg') return [260, 680];
     if (bot.gunGame) {
       const k = bot.weapon.def.kind;
       if (k === 'knife') return [0, 42];

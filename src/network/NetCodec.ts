@@ -16,6 +16,9 @@ const WEAPON_LIST: readonly WeaponId[] = [
   'dmr',
   'lmg',
   'deagle',
+  'gl',
+  'flamer',
+  'rpg',
 ];
 
 export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame'] as const;
@@ -198,6 +201,7 @@ export interface WireWorldSnapshot {
   sm?: [number, number, number, number, number, number][]; // [id,x,y,r,life,maxLife]
   nb?: [number, number, number, number][]; // [id,x,y,rot]
   fl?: [number, number, number, number, number, number, number, number][]; // [team,hx,hy,x,y,carrierId,atBase01,dropT]
+  ad?: [number, number, number, number, number, number, number][]; // [id,x,y,hp,flags(balloon|grounded),flash,swayPhase]
 }
 
 export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
@@ -320,6 +324,17 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
   if (s.flags.length > 0) {
     out.fl = s.flags.map((f) => [f.team, f.homeX, f.homeY, f.x, f.y, f.carrierId, f.atBase ? 1 : 0, f.dropT]);
   }
+  if (s.airdrops && s.airdrops.length > 0) {
+    out.ad = s.airdrops.map((a) => [
+      a.id,
+      a.x,
+      a.y,
+      a.hp,
+      (a.balloonAlive ? 1 : 0) | (a.grounded ? 2 : 0),
+      Math.round(a.flash * 100) / 100,
+      Math.round(a.swayPhase * 100) / 100,
+    ]);
+  }
   return out;
 }
 
@@ -435,6 +450,16 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
       carrierId,
       atBase: atBase === 1,
       dropT,
+    })),
+    airdrops: (w.ad ?? []).map(([id, x, y, hp, fl, flash, swayPhase]) => ({
+      id,
+      x,
+      y,
+      hp,
+      balloonAlive: Boolean(fl & 1),
+      grounded: Boolean(fl & 2),
+      flash,
+      swayPhase,
     })),
   };
 }

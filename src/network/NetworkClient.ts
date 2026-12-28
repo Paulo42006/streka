@@ -182,6 +182,16 @@ export interface NetWorldSnapshot {
   smokes: { id: number; x: number; y: number; r: number; life: number; maxLife: number }[];
   nukeBombs: { id: number; x: number; y: number; rot: number }[];
   flags: { team: 1 | 2; homeX: number; homeY: number; x: number; y: number; carrierId: number; atBase: boolean; dropT: number }[];
+  airdrops?: {
+    id: number;
+    x: number;
+    y: number;
+    hp: number;
+    balloonAlive: boolean;
+    grounded: boolean;
+    flash: number;
+    swayPhase: number;
+  }[];
 }
 
 export interface NetworkHandlers {

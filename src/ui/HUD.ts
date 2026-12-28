@@ -832,7 +832,8 @@ export class HUD {
     const cur = local.weapon;
 
     // Main active ammo + kit/tier block with low-ammo pulsing warning
-    const lowThresh = cur.def.mag > 0 ? Math.max(2, Math.ceil(cur.def.mag * 0.25)) : 0;
+    const isPower = Boolean(cur.def.powerWeapon);
+    const lowThresh = cur.def.mag > 0 ? Math.max(isPower && cur.def.id !== 'flamer' ? 1 : 2, Math.ceil(cur.def.mag * 0.25)) : 0;
     const isLowAmmo = !infiniteAmmo && !local.isHoldingGrenade && !cur.isMelee && !cur.reloading && cur.ammo <= lowThresh;
     const lowPulse = isLowAmmo ? 0.55 + 0.45 * Math.sin(time * 12) : 0;
 
@@ -842,34 +843,44 @@ export class HUD {
       ? cur.ammo === 0
         ? `rgba(255,77,79,${0.55 + lowPulse * 0.45})`
         : `rgba(245,158,11,${0.5 + lowPulse * 0.45})`
-      : local.gunGame
-        ? 'rgba(163,230,53,0.65)'
-        : local.slot === 4
-          ? 'rgba(56,189,248,0.65)'
-          : local.slot === 3
-            ? 'rgba(251,146,60,0.65)'
-            : 'rgba(245,185,66,0.45)';
+      : isPower && !local.isHoldingGrenade
+        ? 'rgba(251,146,60,0.82)'
+        : local.gunGame
+          ? 'rgba(163,230,53,0.65)'
+          : local.slot === 4
+            ? 'rgba(56,189,248,0.65)'
+            : local.slot === 3
+              ? 'rgba(251,146,60,0.65)'
+              : 'rgba(245,185,66,0.45)';
     ctx.strokeRect(x, sy, primaryW, slotH);
 
     // Subtle weapon-switch draw bar along the top edge of the active panel
     if (local.switchT > 0) {
       const drawDur = local.isHoldingGrenade ? 0.15 : Math.max(0.12, cur.def.draw);
       const drawProg = clamp(1 - local.switchT / drawDur, 0, 1);
-      ctx.fillStyle = local.gunGame ? '#a3e635' : '#f5b942';
+      ctx.fillStyle = local.gunGame ? '#a3e635' : isPower ? '#fb923c' : '#f5b942';
       ctx.fillRect(x + 1, sy + 1, (primaryW - 2) * drawProg, 2.5);
     }
 
     if (isLowAmmo) {
-      const tag = cur.ammo === 0 ? 'RELOAD [R]' : 'LOW AMMO';
+      const tag =
+        cur.ammo === 0
+          ? isPower
+            ? 'EMPTY • SWAP [2/3]'
+            : 'RELOAD [R]'
+          : cur.def.id === 'flamer'
+            ? 'LOW FUEL'
+            : 'LOW AMMO';
+      const tagW = cur.ammo === 0 && isPower ? 104 : 68;
       ctx.save();
       ctx.globalAlpha = 0.72 + lowPulse * 0.28;
       ctx.fillStyle = cur.ammo === 0 ? '#ef4444' : '#f59e0b';
-      ctx.fillRect(x + 4, sy - 13, 68, 12);
+      ctx.fillRect(x + 4, sy - 13, tagW, 12);
       ctx.font = '700 9px "Chakra Petch", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#0b0e14';
-      ctx.fillText(tag, x + 38, sy - 6.5);
+      ctx.fillText(tag, x + 4 + tagW / 2, sy - 6.5);
       ctx.restore();
     }
 
@@ -914,6 +925,30 @@ export class HUD {
         ctx.font = '700 13px "Chakra Petch", sans-serif';
         ctx.fillStyle = '#f5b942';
         ctx.fillText('RELOAD', x + primaryW - 10, sy + 28);
+      } else if (cur.def.powerWeapon) {
+        if (cur.ammo === 0) {
+          ctx.font = '700 16px "Chakra Petch", sans-serif';
+          ctx.fillStyle = '#ff4d4f';
+          ctx.fillText('EMPTY', x + primaryW - 10, sy + 28);
+        } else if (cur.def.id === 'flamer') {
+          const fuelRatio = clamp(cur.ammo / Math.max(1, cur.def.mag), 0, 1);
+          const fbw = 62;
+          const fbx = x + primaryW - 10 - fbw;
+          const fby = sy + 22;
+          ctx.fillStyle = 'rgba(0,0,0,0.6)';
+          ctx.fillRect(fbx, fby, fbw, 7);
+          ctx.fillStyle = fuelRatio < 0.25 ? '#ef4444' : '#fb923c';
+          ctx.fillRect(fbx, fby, fbw * fuelRatio, 7);
+          ctx.strokeStyle = 'rgba(251,146,60,0.55)';
+          ctx.strokeRect(fbx, fby, fbw, 7);
+          ctx.font = '700 12px "Chakra Petch", sans-serif';
+          ctx.fillStyle = '#fde68a';
+          ctx.fillText(`FUEL ${cur.ammo}%`, x + primaryW - 10, sy + 18);
+        } else {
+          ctx.font = '700 22px "Chakra Petch", sans-serif';
+          ctx.fillStyle = isLowAmmo ? '#fbbf24' : '#fb923c';
+          ctx.fillText(`${cur.ammo}`, x + primaryW - 10, sy + 28);
+        }
       } else {
         ctx.font = '700 22px "Chakra Petch", sans-serif';
         ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
@@ -931,11 +966,13 @@ export class HUD {
         ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
       }
       ctx.font = '700 11px Rajdhani, sans-serif';
-      ctx.fillStyle = local.gunGame ? '#a3e635' : '#9aa3b2';
+      ctx.fillStyle = local.gunGame ? '#a3e635' : cur.def.powerWeapon ? '#fb923c' : '#9aa3b2';
       ctx.textAlign = 'right';
       const subLabel = local.gunGame
         ? `TIER ${Math.min(GUN_GAME_LADDER.length, local.gunTier + 1)}/${GUN_GAME_LADDER.length} • ${cur.def.name.toUpperCase()}`
-        : `KIT: ${local.kit.name.toUpperCase()}`;
+        : cur.def.powerWeapon
+          ? cur.def.name.toUpperCase()
+          : `KIT: ${local.kit.name.toUpperCase()}`;
       ctx.fillText(subLabel, x + primaryW - 10, sy + 45);
     }
 

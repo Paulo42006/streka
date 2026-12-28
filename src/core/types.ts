@@ -24,7 +24,10 @@ export type WeaponId =
   | 'deagle'
   | 'dmr'
   | 'lmg'
-  | 'knife';
+  | 'knife'
+  | 'gl'
+  | 'flamer'
+  | 'rpg';
 export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher' | 'vanguard' | 'recon' | 'marksman' | 'heavy';
 export type GrenadeKind = 'frag' | 'smoke';
 
@@ -125,7 +128,8 @@ export type GameEvent =
   | { type: 'spawn'; id: number }
   | { type: 'switch'; id: number }
   | { type: 'lava'; id: number; x: number; y: number }
-  | { type: 'cratebreak'; x: number; y: number }
+  | { type: 'cratebreak'; x: number; y: number; blue?: boolean }
+  | { type: 'balloonpop'; x: number; y: number }
   | { type: 'pickup'; id: number; label: string; color: string; x: number; y: number }
   | { type: 'jetpack'; id: number; x: number; y: number }
   | { type: 'knifethrow'; id: number }

@@ -1,10 +1,46 @@
 import type { Solid } from '../core/Physics';
 import type { GrenadeKind, TeamId, Vec2, WeaponId } from '../core/types';
-import { drawWeaponIcon } from './Weapon';
+import { drawWeaponIcon, isPowerWeapon } from './Weapon';
 
 export type PickupKind = 'jetpack' | 'medkit' | 'ammo' | 'grenade' | 'rare_weapon' | 'shield';
 
 export const GRENADE_THROW_SPEED = 700;
+export const AIRDROP_CRATE_W = 40;
+export const AIRDROP_CRATE_H = 36;
+export const AIRDROP_CRATE_MAX_HP = 90;
+export const AIRDROP_BALLOON_OFFSET_Y = 38;
+export const AIRDROP_BALLOON_RADIUS = 21;
+export const AIRDROP_FALL_IMPACT_DAMAGE = 40; // ~44% of maxHp when popped crate slams ground
+
+export interface AirdropCrate {
+  id: number;
+  /** Horizontal center X. */
+  x: number;
+  /** Bottom Y (rests on ground at y; crate box is [x - w/2, y - h, w, h]). */
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  hp: number;
+  maxHp: number;
+  balloonAlive: boolean;
+  grounded: boolean;
+  flash: number;
+  swayPhase: number;
+  life: number;
+  lootKind: PickupKind;
+  lootWeaponId?: WeaponId;
+}
+
+export function getAirdropBalloonPos(a: AirdropCrate, time: number): { x: number; y: number; r: number } {
+  const sway = a.balloonAlive && !a.grounded ? Math.sin(time * 2.6 + a.swayPhase) * 6 : 0;
+  return {
+    x: a.x + sway,
+    y: a.y - a.h - AIRDROP_BALLOON_OFFSET_Y,
+    r: AIRDROP_BALLOON_RADIUS,
+  };
+}
 
 export interface BreakableCrate {
   id: number;
@@ -27,6 +63,8 @@ export interface Pickup {
   vy: number;
   kind: PickupKind;
   weaponId?: WeaponId;
+  /** Preserved ammo/fuel count when a player drops or swaps a weapon onto the floor. */
+  weaponAmmo?: number;
   life: number;
   bob: number;
   grounded: boolean;
@@ -175,6 +213,126 @@ export function drawBreakableCrate(ctx: CanvasRenderingContext2D, c: BreakableCr
   }
 }
 
+/** Blue tactical airdrop supply crate suspended from a shootable buoyant balloon. */
+export function drawAirdropCrate(ctx: CanvasRenderingContext2D, a: AirdropCrate, time: number): void {
+  const left = a.x - a.w / 2;
+  const top = a.y - a.h;
+  const dmg = 1 - Math.max(0, a.hp) / a.maxHp;
+
+  ctx.save();
+  if (a.grounded && a.life < 4) {
+    ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(time * 10));
+  }
+
+  // Shootable buoyant balloon + taut suspension cords when intact
+  if (a.balloonAlive) {
+    const bp = getAirdropBalloonPos(a, time);
+    const knotY = bp.y + bp.r - 1;
+
+    // Taut cords tied from balloon knot to the crate's upper corners
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.82)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(bp.x - 2, knotY);
+    ctx.lineTo(left + 5, top + 2);
+    ctx.moveTo(bp.x + 2, knotY);
+    ctx.lineTo(left + a.w - 5, top + 2);
+    ctx.stroke();
+
+    // Balloon knot
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(bp.x - 3, knotY - 1, 6, 3);
+
+    // Buoyant balloon envelope (high-contrast bright crimson-orange with crisp white vertical stripe & specular)
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y, bp.r * 0.92, bp.r * 1.06, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Center white panel stripe so balloon pops against every map sky (Industrial, Desert, Meadow, Sandbox)
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y, bp.r * 0.36, bp.r * 1.03, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dark outline + crisp highlight crescent
+    ctx.strokeStyle = '#7f1d1d';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y, bp.r * 0.92, bp.r * 1.06, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.ellipse(bp.x - bp.r * 0.36, bp.y - bp.r * 0.36, 4.2, 7.2, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Ground shadow
+  if (a.grounded) {
+    ctx.fillStyle = 'rgba(0,0,0,0.34)';
+    ctx.fillRect(left - 2, a.y - 2, a.w + 4, 4);
+  }
+
+  // Blue tactical supply crate body
+  ctx.fillStyle = a.flash > 0 ? '#bfdbfe' : '#1e3a8a';
+  ctx.fillRect(left, top, a.w, a.h);
+  ctx.fillStyle = a.flash > 0 ? '#eff6ff' : '#2563eb';
+  ctx.fillRect(left + 3, top + 3, a.w - 6, a.h - 6);
+
+  // Recessed armored center plate
+  ctx.fillStyle = a.flash > 0 ? '#dbeafe' : '#1d4ed8';
+  ctx.fillRect(left + 6, top + 6, a.w - 12, a.h - 12);
+
+  // Tactical white/sky-blue supply chevron & horizontal latch bar
+  ctx.fillStyle = '#93c5fd';
+  ctx.fillRect(left + 3, top + a.h * 0.47, a.w - 6, 3);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(a.x - 4, top + a.h * 0.42, 8, 6);
+
+  // Corner steel brackets
+  ctx.fillStyle = '#38bdf8';
+  ctx.fillRect(left + 2, top + 2, 5, 5);
+  ctx.fillRect(left + a.w - 7, top + 2, 5, 5);
+  ctx.fillRect(left + 2, top + a.h - 7, 5, 5);
+  ctx.fillRect(left + a.w - 7, top + a.h - 7, 5, 5);
+
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(left + 1, top + 1, a.w - 2, a.h - 2);
+
+  // Visible damage cracks (after balloon-pop fall impact or direct gunfire)
+  if (dmg > 0.18) {
+    ctx.strokeStyle = '#0b1120';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(left + a.w * 0.25, top + 5);
+    ctx.lineTo(left + a.w * 0.48, top + a.h * 0.48);
+    ctx.lineTo(left + a.w * 0.34, top + a.h - 5);
+    if (dmg > 0.4) {
+      ctx.moveTo(left + a.w * 0.78, top + 6);
+      ctx.lineTo(left + a.w * 0.52, top + a.h * 0.52);
+      ctx.lineTo(left + a.w * 0.82, top + a.h - 6);
+    }
+    if (dmg > 0.65) {
+      ctx.moveTo(left + 6, top + a.h * 0.62);
+      ctx.lineTo(left + a.w * 0.52, top + a.h * 0.52);
+    }
+    ctx.stroke();
+
+    // Compact HP bar above crate once damaged
+    const bw = 34;
+    const bx = a.x - bw / 2;
+    const by = top - 8;
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(bx, by, bw, 4);
+    ctx.fillStyle = dmg > 0.6 ? '#f87171' : '#38bdf8';
+    ctx.fillRect(bx, by, bw * Math.max(0, a.hp / a.maxHp), 4);
+  }
+
+  ctx.restore();
+}
+
 export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: number): void {
   const by = p.grounded && !p.damaged ? Math.sin(time * 4 + p.bob) * 3.5 : 0;
   const cx = p.x;
@@ -301,18 +459,24 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
     }
     case 'rare_weapon': {
       const wid = p.weaponId ?? 'sniper';
-      ctx.fillStyle = 'rgba(15,18,24,0.88)';
-      ctx.fillRect(cx - 22, cy - 10, 44, 20);
-      ctx.strokeStyle = '#f5b942';
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(cx - 22, cy - 10, 44, 20);
-      drawWeaponIcon(ctx, wid, cx, cy, 38, 16, 'rich');
+      const isPower = isPowerWeapon(wid);
+      const bw = isPower ? 52 : 44;
+      const bh = isPower ? 22 : 20;
+      ctx.fillStyle = isPower ? 'rgba(34,16,8,0.92)' : 'rgba(15,18,24,0.88)';
+      ctx.fillRect(cx - bw / 2, cy - bh / 2, bw, bh);
+      ctx.strokeStyle = isPower ? '#fb923c' : '#f5b942';
+      ctx.lineWidth = isPower ? 1.8 : 1.4;
+      ctx.strokeRect(cx - bw / 2, cy - bh / 2, bw, bh);
+      drawWeaponIcon(ctx, wid, cx, cy, bw - 6, bh - 4, 'rich');
       const shortName =
+        wid === 'gl' ? 'GRENADE LAUNCHER' :
+        wid === 'flamer' ? 'FLAMETHROWER' :
+        wid === 'rpg' ? 'ROCKET LAUNCHER' :
         wid === 'lpistol' ? 'SILENCED' :
         wid === 'mpistol' ? 'AUTO PISTOL' :
         wid === 'deagle' ? 'DEAGLE' :
         wid.toUpperCase();
-      drawPickupLabel(ctx, cx, cy - 17, shortName, '#ffd166');
+      drawPickupLabel(ctx, cx, cy - 18, shortName, isPower ? '#fb923c' : '#ffd166');
       break;
     }
   }

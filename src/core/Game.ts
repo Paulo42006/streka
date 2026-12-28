@@ -9,6 +9,7 @@ import { computePose, drawNameTag, drawStickman, drawStickmanGhost, type Stickma
 import { WEAPONS } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
+  drawAirdropCrate,
   drawBreakableCrate,
   drawFlagBase,
   drawGrenade,
@@ -1654,6 +1655,29 @@ export class Game {
     }
 
     // Update FX & ragdolls
+    for (const pr of this.world.projectiles) {
+      if (pr.weaponId === 'rpg') {
+        pr.trailT -= dt;
+        if (pr.trailT <= 0) {
+          pr.trailT = 0.025;
+          this.particles.rocketTrail(pr.x, pr.y, pr.vx, pr.vy);
+        }
+      }
+    }
+    for (const pl of this.world.players) {
+      if (pl.alive && pl.burnT > 0 && Math.random() < 0.35) {
+        this.particles.add({
+          kind: 'ember',
+          x: pl.x + (Math.random() * 14 - 7),
+          y: pl.y - 14 - Math.random() * 26,
+          vx: Math.random() * 36 - 18,
+          vy: -60 - Math.random() * 70,
+          life: 0.24,
+          size: 2.6,
+          color: Math.random() < 0.5 ? '#fde047' : '#f97316',
+        });
+      }
+    }
     if (this.map.hasLava) this.particles.lavaAmbient(this.map.lava, dt);
     this.particles.motes({ x: this.camera.left, y: this.camera.top, w: this.camera.viewW, h: this.camera.viewH }, dt);
     this.particles.update(dt);
@@ -2065,8 +2089,8 @@ export class Game {
         if (e.shooterId === this.localId) {
           this.camera.kick(-Math.cos(e.angle), -Math.sin(e.angle), def.shake * 8);
           this.camera.shake(def.shake * 0.35);
-          // Subtle dry metallic warning click on the last ~25% (or <= 2) rounds of the magazine
-          if (shooter && !shooter.weapon.isMelee && shooter.weapon.def.mag > 0) {
+          // Subtle dry metallic warning click on the last ~25% (or <= 2) rounds (skipped on continuous flamer stream)
+          if (shooter && !shooter.weapon.isMelee && shooter.weapon.def.id !== 'flamer' && shooter.weapon.def.mag > 0) {
             const lowThresh = Math.max(2, Math.ceil(shooter.weapon.def.mag * 0.25));
             if (shooter.weapon.ammo <= lowThresh) {
               this.audio.lowAmmoClick(shooter.weapon.ammo / shooter.weapon.def.mag);
@@ -2077,17 +2101,30 @@ export class Game {
       }
       case 'hit': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.particles.tracer(
-          e.fromX,
-          e.fromY,
-          e.x,
-          e.y,
-          e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
-        );
+        if (e.weaponId !== 'flamer' && e.weaponId !== 'gl' && e.weaponId !== 'rpg') {
+          this.particles.tracer(
+            e.fromX,
+            e.fromY,
+            e.x,
+            e.y,
+            e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
+          );
+        }
         if (e.headshot) {
           this.particles.headshotBurst(e.x, e.y, e.dirX, e.dirY, false);
         } else if (e.shieldHit) {
           this.particles.shieldHit(e.x, e.y, e.dirX, e.dirY);
+        } else if (e.weaponId === 'flamer') {
+          this.particles.add({
+            kind: 'ember',
+            x: e.x,
+            y: e.y,
+            vx: e.dirX * 80 + (Math.random() * 60 - 30),
+            vy: -70 - Math.random() * 60,
+            life: 0.25,
+            size: 3.2,
+            color: Math.random() < 0.5 ? '#fde047' : '#f97316',
+          });
         } else {
           this.particles.blood(e.x, e.y, e.dirX, e.dirY, 10);
         }
@@ -2334,9 +2371,20 @@ export class Game {
         break;
       }
       case 'cratebreak': {
-        this.particles.woodSplinters(e.x, e.y);
         const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.audio.woodBreak(vol, pan);
+        if (e.blue) {
+          this.particles.blueCrateShatter(e.x, e.y);
+          this.audio.metalCrateBreak(vol, pan);
+        } else {
+          this.particles.woodSplinters(e.x, e.y);
+          this.audio.woodBreak(vol, pan);
+        }
+        break;
+      }
+      case 'balloonpop': {
+        this.particles.balloonPop(e.x, e.y);
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.balloonPop(vol, pan);
         break;
       }
       case 'pickup': {
@@ -2470,8 +2518,9 @@ export class Game {
         drawWorldFlag(ctx, fl, t);
       }
 
-      // Breakable crates & ground/airdrop pickups
+      // Breakable wooden crates, blue balloon airdrop crates & ground pickups
       for (const c of this.world.crates) drawBreakableCrate(ctx, c);
+      for (const a of this.world.airdrops) drawAirdropCrate(ctx, a, t);
       for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
 
       // Ragdolls
@@ -2688,6 +2737,71 @@ export class Game {
     ctx.save();
     ctx.lineCap = 'round';
     for (const pr of this.world.projectiles) {
+      if (pr.weaponId === 'rpg') {
+        const ang = Math.atan2(pr.vy, pr.vx);
+        ctx.save();
+        ctx.translate(pr.x, pr.y);
+        ctx.rotate(ang);
+        // Bright rocket exhaust flame cone
+        ctx.fillStyle = '#fb923c';
+        ctx.beginPath();
+        ctx.moveTo(-11, -3.5);
+        ctx.lineTo(-22, 0);
+        ctx.lineTo(-11, 3.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.moveTo(-10, -2);
+        ctx.lineTo(-16, 0);
+        ctx.lineTo(-10, 2);
+        ctx.closePath();
+        ctx.fill();
+        // Rocket body + olive warhead tip
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(-10, -2.5, 14, 5);
+        ctx.fillStyle = '#65754e';
+        ctx.beginPath();
+        ctx.moveTo(4, -3.8);
+        ctx.lineTo(13, 0);
+        ctx.lineTo(4, 3.8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(4, -3, 2.2, 6);
+        ctx.restore();
+        continue;
+      }
+      if (pr.weaponId === 'gl') {
+        const ang = Math.atan2(pr.vy, pr.vx);
+        ctx.save();
+        ctx.translate(pr.x, pr.y);
+        ctx.rotate(ang);
+        ctx.fillStyle = '#3f4f33';
+        ctx.beginPath();
+        ctx.roundRect(-6, -3.8, 12, 7.6, 3.5);
+        ctx.fill();
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(1, -3.6, 3.2, 7.2);
+        ctx.restore();
+        continue;
+      }
+      if (pr.weaponId === 'flamer') {
+        const lifeN = Math.min(1, pr.traveled / Math.max(1, pr.def.range));
+        const r = 6 + lifeN * 14;
+        ctx.globalAlpha = Math.max(0.18, 0.85 * (1 - lifeN * 0.72));
+        ctx.fillStyle = lifeN > 0.55 ? '#ef4444' : '#f97316';
+        ctx.beginPath();
+        ctx.arc(pr.x, pr.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.arc(pr.x, pr.y, r * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        continue;
+      }
+
       const sp = pr.speed || 1;
       const len =
         pr.weaponId === 'sniper'

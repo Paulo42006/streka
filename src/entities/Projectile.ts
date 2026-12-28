@@ -16,6 +16,12 @@ export class Projectile {
   traveled = 0;
   alive = true;
   age = 0;
+  /** Surface bounces performed so far (used by Grenade Launcher 40mm arcing rounds). */
+  bounces = 0;
+  /** Lightweight trail emission timer (rockets / flame stream). */
+  trailT = 0;
+  /** Tracks targets already damaged by this flame stream puff so each puff hits once. */
+  hitIds?: Set<number>;
   /** Clamped host lag-compensation rewind offset (seconds) for remote non-host shooters; 0 for host/bots. */
   rewindSec = 0;
 
