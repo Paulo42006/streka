@@ -366,8 +366,16 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
 
   // Ground shadow
   if (p.grounded) {
-    ctx.fillStyle = 'rgba(0,0,0,0.32)';
-    ctx.fillRect(cx - 11, p.y - 2, 22, 3);
+    if (p.kind === 'rare_weapon') {
+      const shadowScale = 1 - Math.max(0, by + 3.5) * 0.03;
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(cx, p.y - 1, 16 * shadowScale, 2.8 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(0,0,0,0.32)';
+      ctx.fillRect(cx - 11, p.y - 2, 22, 3);
+    }
   }
 
   switch (p.kind) {
@@ -460,14 +468,7 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
     case 'rare_weapon': {
       const wid = p.weaponId ?? 'sniper';
       const isPower = isPowerWeapon(wid);
-      const bw = isPower ? 52 : 44;
-      const bh = isPower ? 22 : 20;
-      ctx.fillStyle = isPower ? 'rgba(34,16,8,0.92)' : 'rgba(15,18,24,0.88)';
-      ctx.fillRect(cx - bw / 2, cy - bh / 2, bw, bh);
-      ctx.strokeStyle = isPower ? '#fb923c' : '#f5b942';
-      ctx.lineWidth = isPower ? 1.8 : 1.4;
-      ctx.strokeRect(cx - bw / 2, cy - bh / 2, bw, bh);
-      drawWeaponIcon(ctx, wid, cx, cy, bw - 6, bh - 4, 'rich');
+      drawWeaponIcon(ctx, wid, cx, cy, isPower ? 52 : 46, isPower ? 22 : 20, 'rich');
       const shortName =
         wid === 'gl' ? 'GRENADE LAUNCHER' :
         wid === 'flamer' ? 'FLAMETHROWER' :
@@ -476,7 +477,7 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
         wid === 'mpistol' ? 'AUTO PISTOL' :
         wid === 'deagle' ? 'DEAGLE' :
         wid.toUpperCase();
-      drawPickupLabel(ctx, cx, cy - 18, shortName, isPower ? '#fb923c' : '#ffd166');
+      drawPickupLabel(ctx, cx, cy - 16, shortName, isPower ? '#fb923c' : '#ffd166');
       break;
     }
   }
