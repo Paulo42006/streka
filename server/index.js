@@ -10,6 +10,8 @@ const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPAB
 /** Supabase auth UUID of the single admin account (Paulo42006). Admin features fail closed when unset. */
 const ADMIN_USER_ID = (process.env.ADMIN_USER_ID || '').trim().toLowerCase();
 const MAX_ROOM_PLAYERS = 6;
+/** Server-side cap on relayed world_state broadcasts (~30 Hz = 33 ms min interval) to prevent Render congestion. */
+const MIN_SNAPSHOT_RELAY_MS = 33;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const app = express();
@@ -472,14 +474,16 @@ io.on('connection', (socket) => {
   socket.on('ping_req', (payload, ack) => {
     const isObj = payload && typeof payload === 'object';
     const ts = isObj ? payload.t0 : payload;
-    if (isObj && typeof payload.ping === 'number') {
-      const p = Math.max(0, Math.min(5000, Math.round(payload.ping)));
+    if (isObj && typeof payload.ping === 'number' && payload.ping > 0) {
+      const p = Math.max(1, Math.min(5000, Math.round(payload.ping)));
       const meta = clientMeta.get(socket.id);
       if (meta) meta.ping = p;
       const room = rooms.get(socket.data.roomCode);
       const member = room?.members.find((x) => x.socketId === socket.id);
       if (member) member.ping = p;
     }
+    // Emit dedicated `ping_res` timestamp reply for accurate client RTT measurement (+ keep legacy ack support)
+    socket.emit('ping_res', { t0: ts, serverNow: Date.now() });
     if (typeof ack === 'function') ack(ts);
   });
 
@@ -863,18 +867,50 @@ io.on('connection', (socket) => {
     broadcastRoom(room);
   });
 
-  // Client -> Host: player input commands
+  // Client -> Host: high-frequency player inputs use volatile relay for transient move/aim packets
+  // (so one delayed TCP packet never stalls newer updates), while edge-triggered actions (shot/jump/roll) stay reliable.
   socket.on('player_input', (cmd) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id === room.hostId) return;
-    io.to(room.hostId).emit('remote_input', { socketId: socket.id, cmd });
+    const hostSock = io.sockets.sockets.get(room.hostId);
+    if (!hostSock) return;
+    const hasEdge = Boolean(
+      cmd &&
+        (cmd.e === 1 ||
+          cmd.jump ||
+          cmd.roll ||
+          cmd.firePressed ||
+          cmd.dropDown ||
+          cmd.throwKnife ||
+          cmd.throwGrenade ||
+          cmd.dropWeapon ||
+          cmd.callNuke ||
+          cmd.reload ||
+          cmd.cancelGadget ||
+          (typeof cmd.switchSlot === 'number' && cmd.switchSlot >= 0)),
+    );
+    if (hasEdge) {
+      hostSock.emit('remote_input', { socketId: socket.id, cmd });
+    } else {
+      hostSock.volatile.emit('remote_input', { socketId: socket.id, cmd });
+    }
   });
 
-  // Host -> Clients: throttled authoritative world snapshot (~25 Hz)
+  // Host -> Clients: volatile authoritative world snapshots capped at <= 30 Hz (never drops match-end phase)
   socket.on('world_state', (snap) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id !== room.hostId) return;
-    socket.to(room.code).volatile.emit('world_state', snap);
+    const now = Date.now();
+    const isEnded = snap && (snap.ph === 2 || snap.phase === 'ended');
+    if (!isEnded && room.lastSnapRelayAt && now - room.lastSnapRelayAt < MIN_SNAPSHOT_RELAY_MS) {
+      return;
+    }
+    room.lastSnapRelayAt = now;
+    if (isEnded) {
+      socket.to(room.code).emit('world_state', snap);
+    } else {
+      socket.to(room.code).volatile.emit('world_state', snap);
+    }
   });
 
   // Host -> Clients: reliable combat / FX events (shots, hits, kills, pickups, explosions)

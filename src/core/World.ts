@@ -58,15 +58,15 @@ interface HitboxHistoryFrame {
   poses: HitboxPoseSnap[];
 }
 
-const RECONCILE_DEADZONE_PX = 7;
-const RECONCILE_HARDSNAP_PX = 115;
-const MAX_INPUT_HISTORY = 150;
-/** ~333 ms hitbox ring buffer at 60 Hz for host-side lag compensation. */
-const MAX_HITBOX_HISTORY = 20;
-/** Effective remote client interpolation lag (~24 Hz snapshots + exponential smoothing). */
-const REMOTE_INTERP_DELAY_SEC = 0.032;
-/** Strict upper bound on lag-compensation rewind (165 ms) to prevent lag-switch / behind-cover abuse. */
-const MAX_LAG_COMP_SEC = 0.165;
+const RECONCILE_DEADZONE_PX = 6;
+const RECONCILE_HARDSNAP_PX = 120;
+const MAX_INPUT_HISTORY = 120;
+/** ~300 ms hitbox ring buffer at 60 Hz for host-side lag compensation (>250 ms history). */
+const MAX_HITBOX_HISTORY = 18;
+/** Matches client EntityInterpBuffer interpolation delay (85 ms) for fallback rewind calculation. */
+const REMOTE_INTERP_DELAY_SEC = 0.085;
+/** Strict upper bound on lag-compensation rewind (180 ms) to prevent high-ping behind-cover hits. */
+const MAX_LAG_COMP_SEC = 0.18;
 const NOOP_EMIT = (_e: GameEvent): void => {};
 
 /** Plain-data snapshot of the authoritative state (for Phase 2 netcode). */
@@ -307,9 +307,17 @@ export class World {
         const prev = this.lastAckSeq.get(p.id) ?? 0;
         if (cmd.seq > prev) this.lastAckSeq.set(p.id, cmd.seq);
       }
-      if (!p.isBot && cmd.seq && cmd.seq > 0 && typeof cmd.rttMs === 'number') {
-        const rttSec = clamp(cmd.rttMs, 0, 300) * 0.001;
-        this.playerRewindSec.set(p.id, clamp(rttSec + REMOTE_INTERP_DELAY_SEC, 0, MAX_LAG_COMP_SEC));
+      if (!p.isBot && cmd.seq && cmd.seq > 0) {
+        // Prefer shooter's exact interpolated `viewTime` (accounts for snapshot transit + 85ms interp + input transit);
+        // fall back cleanly to RTT + interp delay, strictly clamped to MAX_LAG_COMP_SEC (180 ms).
+        let rewind = 0;
+        if (typeof cmd.viewTime === 'number' && cmd.viewTime > 0 && cmd.viewTime <= this.time) {
+          rewind = clamp(this.time - cmd.viewTime, 0, MAX_LAG_COMP_SEC);
+        } else if (typeof cmd.rttMs === 'number') {
+          const rttSec = clamp(cmd.rttMs, 0, 300) * 0.001;
+          rewind = clamp(rttSec + REMOTE_INTERP_DELAY_SEC, 0, MAX_LAG_COMP_SEC);
+        }
+        this.playerRewindSec.set(p.id, rewind);
       } else {
         this.playerRewindSec.set(p.id, 0);
       }

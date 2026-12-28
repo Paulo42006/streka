@@ -17,6 +17,15 @@ import type { PickupKind } from '../entities/WorldObjects';
 import { detectClientSource } from '../services/analytics';
 import type { DirectMessage } from '../services/supabase';
 import type { ChatMessage } from '../ui/Chat';
+import {
+  isEdgeCommand,
+  packCommand,
+  packWorldSnapshot,
+  unpackCommand,
+  unpackWorldSnapshot,
+  type WireCommand,
+  type WireWorldSnapshot,
+} from './NetCodec';
 
 export const SERVER_URL = (import.meta.env.VITE_SERVER_URL as string | undefined) || 'http://localhost:3001';
 
@@ -266,10 +275,19 @@ export class NetworkClient {
       this.room = data.room;
       this.handlers.onMatchStarted?.(data);
     });
-    s.on('world_state', (snap: NetWorldSnapshot) => this.handlers.onWorldState?.(snap));
+    s.on('world_state', (snap: WireWorldSnapshot | NetWorldSnapshot) => {
+      this.handlers.onWorldState?.(unpackWorldSnapshot(snap));
+    });
     s.on('world_events', (events: GameEvent[]) => this.handlers.onWorldEvents?.(events));
-    s.on('remote_input', (data: { socketId: string; cmd: PlayerCommand }) => {
-      this.handlers.onRemoteInput?.(data.socketId, data.cmd);
+    s.on('remote_input', (data: { socketId: string; cmd: WireCommand | PlayerCommand }) => {
+      this.handlers.onRemoteInput?.(data.socketId, unpackCommand(data.cmd));
+    });
+    s.on('ping_res', (data: { t0?: number }) => {
+      if (typeof data?.t0 !== 'number') return;
+      const sample = Math.max(1, Math.round(performance.now() - data.t0));
+      // Ignore absurd background-tab stalls (> 4s); blend smoothly for stable HUD/lag-comp RTT
+      if (sample > 4000) return;
+      this.pingMs = this.pingMs > 0 ? Math.max(1, Math.round(this.pingMs * 0.35 + sample * 0.65)) : sample;
     });
     s.on('chat_message', (msg: ChatMessage) => this.handlers.onChatMessage?.(msg));
     s.on('match_aborted', (data: { reason: string }) => this.handlers.onMatchAborted?.(data.reason));
@@ -445,12 +463,10 @@ export class NetworkClient {
     const measure = () => {
       if (!this.socket || !this.socket.connected) return;
       const t0 = performance.now();
-      this.socket.emit('ping_req', { t0, ping: this.pingMs }, () => {
-        this.pingMs = Math.max(1, Math.round(performance.now() - t0));
-      });
+      this.socket.volatile.emit('ping_req', { t0, ping: this.pingMs });
     };
     measure();
-    this.pingTimer = window.setInterval(measure, 2500);
+    this.pingTimer = window.setInterval(measure, 2000);
   }
 
   private stopPingLoop(): void {
@@ -590,14 +606,25 @@ export class NetworkClient {
   }
 
   sendInput(cmd: PlayerCommand): void {
-    if (this.inRoom && !this.isHost) {
-      this.socket?.emit('player_input', cmd);
+    if (this.inRoom && !this.isHost && this.socket) {
+      const wire = packCommand(cmd);
+      // Transient movement/aim ticks go volatile (never stall TCP); edge inputs (shot/jump/roll/switch) stay reliable
+      if (isEdgeCommand(wire)) {
+        this.socket.emit('player_input', wire);
+      } else {
+        this.socket.volatile.emit('player_input', wire);
+      }
     }
   }
 
   sendWorldState(snap: NetWorldSnapshot): void {
-    if ((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) {
-      this.socket?.emit('world_state', snap);
+    if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && this.socket) {
+      const wire = packWorldSnapshot(snap);
+      if (snap.phase === 'ended') {
+        this.socket.emit('world_state', wire);
+      } else {
+        this.socket.volatile.emit('world_state', wire);
+      }
     }
   }
 

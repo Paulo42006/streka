@@ -19,6 +19,7 @@ import {
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
+import { EntityInterpBuffer } from '../network/EntityInterp';
 import {
   NetworkClient,
   type MatchRosterEntry,
@@ -124,7 +125,7 @@ export class Game {
   private lastSentCmd: PlayerCommand | null = null;
   private clientEdges: PlayerCommand = emptyCommand();
   private clientFirstSnap = true;
-  private interpTargets = new Map<number, { x: number; y: number; aim: number }>();
+  private remoteInterp = new EntityInterpBuffer();
   private bgWorker: Worker | null = null;
   private bgTimerActive = false;
   private input: Input;
@@ -739,7 +740,7 @@ export class Game {
     this.soloBridged = false;
     this.socketToPlayerId.clear();
     this.remoteQueues.clear();
-    this.interpTargets.clear();
+    this.remoteInterp.clear();
     this.playerLevels.clear();
     this.audio.unlock();
     if (resetRound) this.round = 1;
@@ -848,7 +849,7 @@ export class Game {
     this.endedHandled = false;
     this.socketToPlayerId.clear();
     this.remoteQueues.clear();
-    this.interpTargets.clear();
+    this.remoteInterp.clear();
     this.playerLevels.clear();
 
     const roster: MatchRosterEntry[] = [];
@@ -945,7 +946,7 @@ export class Game {
     this.particles.clear();
     this.hud.reset();
     this.endedHandled = false;
-    this.interpTargets.clear();
+    this.remoteInterp.clear();
     this.playerLevels.clear();
     this.localId = -1;
 
@@ -991,11 +992,7 @@ export class Game {
     const first = this.clientFirstSnap;
     this.clientFirstSnap = false;
     this.world.applyNetSnapshot(snap, this.localId, first);
-    for (const ps of snap.players) {
-      if (ps.id !== this.localId) {
-        this.interpTargets.set(ps.id, { x: ps.x, y: ps.y, aim: ps.aim });
-      }
-    }
+    this.remoteInterp.pushSnapshot(snap.t, snap.players, this.localId);
     if (first) {
       const local = this.world.get(this.localId);
       if (local) {
@@ -1248,6 +1245,7 @@ export class Game {
             ...cmd,
             seq: cmd.seq,
             rttMs: this.net.pingMs,
+            viewTime: this.remoteInterp.getViewTime(),
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
             jump: ce.jump,
@@ -1275,22 +1273,22 @@ export class Game {
       this.world.predictLocalClient(local, cmd, dt);
       this.consumeEvents();
 
-      // Smooth 60 FPS position + shortest-angle aim interpolation for remote players
-      const k = 1 - Math.exp(-dt * 20);
+      // Time-stamped entity interpolation buffer (~85 ms delay, 75 ms max late-packet extrapolation)
+      // for remote players and host-simulated bots
+      this.remoteInterp.advance(dt);
       for (const p of this.world.players) {
         if (p.id === this.localId) continue;
         p.time += dt;
         p.switchT = Math.max(0, p.switchT - dt);
         p.recoil = Math.max(0, p.recoil - dt * 9);
         if ((p.onWall !== 0 || p.onLadder) && Math.abs(p.vy) > 5) p.climbPhase += dt * 13;
-        const tgt = this.interpTargets.get(p.id);
-        if (tgt && p.alive) {
-          p.x += (tgt.x - p.x) * k;
-          p.y += (tgt.y - p.y) * k;
-          let da = tgt.aim - p.aim;
-          if (da > Math.PI) da -= Math.PI * 2;
-          if (da < -Math.PI) da += Math.PI * 2;
-          p.aim += da * k;
+        if (p.alive) {
+          const sample = this.remoteInterp.sample(p.id);
+          if (sample) {
+            p.x = sample.x;
+            p.y = sample.y;
+            p.aim = sample.aim;
+          }
           if (p.grounded && !p.crouching && !p.rolling) p.runPhase += Math.abs(p.vx) * dt * 0.052;
         }
       }
