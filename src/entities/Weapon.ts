@@ -49,7 +49,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     ...base, id: 'ar', name: 'Assault Rifle', kind: 'rifle', damage: 28, headMult: 2.5, interval: 0.1, auto: true,
     mag: 30, reserve: 120, reload: 1.6, draw: 0.35, spread: 0.023, moveSpread: 0.038, bloom: 0.009, maxBloom: 0.072,
     speed: 2700, range: 1280, falloffStart: 540, falloffEnd: 1220, falloffMin: 0.56, knockback: 40, killForce: 700,
-    grip: 10, fore: 11, muzzle: 28, moveMult: 0.94, shake: 0.12,
+    grip: 10, fore: 11, muzzle: 30, moveMult: 0.94, shake: 0.12,
   },
   pistol: {
     ...base, id: 'pistol', name: '9mm Pistol', kind: 'pistol', damage: 34, interval: 0.17,
@@ -61,49 +61,55 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     ...base, id: 'smg', name: 'SMG', kind: 'smg', damage: 25, interval: 0.065, auto: true,
     mag: 35, reserve: 140, reload: 1.45, draw: 0.3, spread: 0.041, moveSpread: 0.028, bloom: 0.007, maxBloom: 0.084,
     speed: 2500, range: 760, falloffStart: 260, falloffEnd: 720, falloffMin: 0.48, knockback: 25, killForce: 550,
-    grip: 10, fore: 9, muzzle: 22, moveMult: 1.11, shake: 0.08,
+    grip: 10, fore: 9, muzzle: 23, moveMult: 1.11, shake: 0.08,
   },
   lpistol: {
-    ...base, id: 'lpistol', name: 'Light Pistol', kind: 'pistol', damage: 26, interval: 0.12,
-    mag: 15, reserve: 75, reload: 0.9, draw: 0.18, spread: 0.028, moveSpread: 0.026, bloom: 0.012, maxBloom: 0.06,
+    ...base, id: 'lpistol', name: 'Silenced Pistol', kind: 'pistol', damage: 26, interval: 0.12,
+    mag: 15, reserve: 75, reload: 0.9, draw: 0.18, spread: 0.025, moveSpread: 0.024, bloom: 0.011, maxBloom: 0.056,
     speed: 2500, range: 820, falloffStart: 300, falloffEnd: 780, falloffMin: 0.5, knockback: 25, killForce: 500,
-    grip: 16, fore: 0, muzzle: 13, moveMult: 1.13, shake: 0.08,
+    grip: 16, fore: 0, muzzle: 19, moveMult: 1.13, shake: 0.07,
   },
   sniper: {
     ...base, id: 'sniper', name: 'Bolt-Action Sniper', kind: 'sniper', damage: 80, headMult: 3, interval: 1.15,
     mag: 5, reserve: 20, reload: 2.3, draw: 0.5, spread: 0.004, moveSpread: 0.088, bloom: 0.046, maxBloom: 0.095,
     speed: 4200, range: 2350, falloffStart: 1350, falloffEnd: 2300, falloffMin: 0.78, knockback: 160, killForce: 1500,
-    grip: 10, fore: 14, muzzle: 44, moveMult: 0.8, shake: 0.35,
+    grip: 10, fore: 14, muzzle: 47, moveMult: 0.8, shake: 0.35,
   },
   mpistol: {
     ...base, id: 'mpistol', name: 'Machine Pistol', kind: 'pistol', damage: 21, interval: 0.075, auto: true,
     mag: 18, reserve: 72, reload: 1.2, draw: 0.2, spread: 0.051, moveSpread: 0.026, bloom: 0.009, maxBloom: 0.084,
     speed: 2400, range: 640, falloffStart: 220, falloffEnd: 610, falloffMin: 0.46, knockback: 20, killForce: 500,
-    grip: 16, fore: 0, muzzle: 15, moveMult: 1.07, shake: 0.07,
+    grip: 16, fore: 0, muzzle: 17, moveMult: 1.07, shake: 0.07,
   },
   shotgun: {
     ...base, id: 'shotgun', name: 'Tactical Shotgun', kind: 'shotgun', damage: 15, headMult: 1.6, interval: 0.8,
     mag: 6, reserve: 30, reload: 2.1, draw: 0.4, spread: 0.146, moveSpread: 0.025, bloom: 0, maxBloom: 0, pellets: 8,
     speed: 2300, range: 460, falloffStart: 130, falloffEnd: 440, falloffMin: 0.22, knockback: 30, killForce: 1400,
-    grip: 9, fore: 15, muzzle: 31, moveMult: 0.87, shake: 0.4,
+    grip: 9, fore: 15, muzzle: 33, moveMult: 0.87, shake: 0.4,
   },
   revolver: {
     ...base, id: 'revolver', name: 'Heavy Revolver', kind: 'pistol', damage: 55, headMult: 2, interval: 0.42,
     mag: 6, reserve: 30, reload: 1.8, draw: 0.28, spread: 0.0155, moveSpread: 0.038, bloom: 0.035, maxBloom: 0.072,
     speed: 3000, range: 1180, falloffStart: 520, falloffEnd: 1120, falloffMin: 0.62, knockback: 100, killForce: 1000,
-    grip: 16, fore: 0, muzzle: 20, moveMult: 0.96, shake: 0.25,
+    grip: 16, fore: 0, muzzle: 21, moveMult: 0.96, shake: 0.25,
+  },
+  deagle: {
+    ...base, id: 'deagle', name: 'Desert Eagle', kind: 'pistol', damage: 52, headMult: 2.3, interval: 0.34,
+    mag: 7, reserve: 35, reload: 1.55, draw: 0.27, spread: 0.017, moveSpread: 0.042, bloom: 0.036, maxBloom: 0.08,
+    speed: 3150, range: 1120, falloffStart: 480, falloffEnd: 1080, falloffMin: 0.58, knockback: 110, killForce: 1150,
+    grip: 16, fore: 0, muzzle: 22, moveMult: 0.99, shake: 0.28,
   },
   dmr: {
     ...base, id: 'dmr', name: 'Marksman DMR', kind: 'rifle', damage: 46, headMult: 2.35, interval: 0.29,
     mag: 10, reserve: 50, reload: 1.85, draw: 0.38, spread: 0.011, moveSpread: 0.052, bloom: 0.022, maxBloom: 0.078,
     speed: 3400, range: 1720, falloffStart: 880, falloffEnd: 1660, falloffMin: 0.68, knockback: 90, killForce: 1050,
-    grip: 10, fore: 13, muzzle: 35, moveMult: 0.9, shake: 0.22,
+    grip: 10, fore: 13, muzzle: 36, moveMult: 0.9, shake: 0.22,
   },
   lmg: {
     ...base, id: 'lmg', name: 'Heavy LMG', kind: 'rifle', damage: 24, headMult: 2.1, interval: 0.088, auto: true,
     mag: 50, reserve: 150, reload: 2.5, draw: 0.48, spread: 0.044, moveSpread: 0.058, bloom: 0.008, maxBloom: 0.095,
     speed: 2650, range: 1220, falloffStart: 500, falloffEnd: 1180, falloffMin: 0.54, knockback: 45, killForce: 820,
-    grip: 9, fore: 14, muzzle: 34, moveMult: 0.82, shake: 0.16,
+    grip: 9, fore: 14, muzzle: 36, moveMult: 0.82, shake: 0.16,
   },
   knife: {
     ...base, id: 'knife', name: 'Tactical Knife', kind: 'knife', damage: 55, headMult: 1, interval: 0.42,
@@ -113,21 +119,22 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
 };
 
 /**
- * 11-tier Gun Game progression ladder ordered from lightest/smallest firearm
+ * 12-tier Gun Game progression ladder ordered from lightest/smallest sidearm
  * up to heaviest precision/support weapons, finishing strictly on Tactical Knife.
  */
 export const GUN_GAME_LADDER: readonly WeaponId[] = [
-  'lpistol',  // Tier 1: Light Pistol
+  'lpistol',  // Tier 1: Silenced Pistol
   'pistol',   // Tier 2: 9mm Pistol
   'mpistol',  // Tier 3: Machine Pistol
   'smg',      // Tier 4: SMG
-  'revolver', // Tier 5: Heavy Revolver
-  'ar',       // Tier 6: Assault Rifle
-  'dmr',      // Tier 7: Marksman DMR
-  'shotgun',  // Tier 8: Tactical Shotgun
-  'lmg',      // Tier 9: Heavy LMG
-  'sniper',   // Tier 10: Bolt-Action Sniper
-  'knife',    // Tier 11 (Final): Tactical Knife
+  'deagle',   // Tier 5: Desert Eagle
+  'revolver', // Tier 6: Heavy Revolver
+  'ar',       // Tier 7: Assault Rifle
+  'dmr',      // Tier 8: Marksman DMR
+  'shotgun',  // Tier 9: Tactical Shotgun
+  'lmg',      // Tier 10: Heavy LMG
+  'sniper',   // Tier 11: Bolt-Action Sniper
+  'knife',    // Tier 12 (Final): Tactical Knife
 ];
 
 export class WeaponState {
@@ -188,139 +195,354 @@ function poly(ctx: CanvasRenderingContext2D, p: Poly): void {
   ctx.closePath();
 }
 
-export function drawWeapon(ctx: CanvasRenderingContext2D, id: WeaponId, fill = '#15171c', detail = '#3d434d'): void {
-  ctx.fillStyle = fill;
-  ctx.beginPath();
-  switch (id) {
-    case 'ar':
-      poly(ctx, [-17, -2, -6, -3.2, -6, 2.6, -17, 4.2]); // stock
-      ctx.rect(-6, -3.5, 22, 6); // receiver
-      ctx.rect(10, -3.3, 10, 5); // handguard
-      ctx.rect(16, -2, 11, 2.4); // barrel
-      ctx.rect(26, -2.6, 2.5, 3.6); // muzzle
-      poly(ctx, [3, 2.4, 8, 2.4, 10.5, 11, 5.5, 11.6]); // mag
-      poly(ctx, [-3, 2, 1, 2, 0, 8.5, -4, 8]); // grip
-      ctx.rect(0, -5.6, 10, 2.2); // rail/sight
-      break;
-    case 'smg':
-      ctx.rect(-12, -2, 8, 1.6);
-      ctx.rect(-12, -2, 1.8, 5.5);
-      ctx.rect(-4, -3, 18, 6);
-      ctx.rect(14, -1.8, 8, 2.4);
-      ctx.rect(5, 2.8, 3.6, 10);
-      poly(ctx, [-2, 2.5, 2, 2.5, 1, 8.5, -3, 8]);
-      ctx.rect(2, -4.8, 6, 2);
-      break;
-    case 'sniper':
-      poly(ctx, [-21, -2, -8, -3, -8, 3, -14, 3, -21, 5.5]);
-      ctx.rect(-8, -3, 24, 5.5);
-      ctx.rect(16, -1.6, 25, 2.2);
-      ctx.rect(40, -2.5, 4.5, 3.9);
-      ctx.rect(-1, -9.5, 15, 4); // scope
-      ctx.rect(-3, -9, 2.5, 3);
-      ctx.rect(13, -9, 2.5, 3);
-      ctx.rect(2, -5.6, 2, 2.6);
-      ctx.rect(9, -5.6, 2, 2.6);
-      ctx.rect(4, 2.4, 5, 4);
-      poly(ctx, [-4, 2, 0, 2, -1, 8.5, -5, 8]);
-      break;
-    case 'shotgun':
-      poly(ctx, [-17, -1.5, -5, -3.2, -5, 3, -17, 5]);
-      ctx.rect(-5, -3.6, 14, 6.6);
-      ctx.rect(9, -3.2, 21, 2.8);
-      ctx.rect(9, 0, 16, 2.4);
-      ctx.rect(13, -0.6, 9, 4.4); // pump
-      poly(ctx, [-3, 2.5, 1, 2.5, 0, 8.5, -4, 8]);
-      break;
-    case 'pistol':
-      ctx.rect(-3, -4, 18, 4.6);
-      ctx.rect(-2, 0, 10, 2.4);
-      poly(ctx, [-2.5, 0.5, 3, 0.5, 1.5, 8.5, -4, 8.5]);
-      break;
-    case 'lpistol':
-      ctx.rect(-2, -3.6, 15, 4);
-      ctx.rect(-1.5, 0, 8, 2);
-      poly(ctx, [-2, 0.3, 2.5, 0.3, 1.2, 7.5, -3.2, 7.5]);
-      break;
-    case 'mpistol':
-      ctx.rect(-3, -4, 17, 4.6);
-      ctx.rect(13, -3, 3, 2.4);
-      ctx.rect(-2, 0, 9, 2.4);
-      poly(ctx, [-2.5, 0.5, 3, 0.5, 1.5, 8.5, -4, 8.5]);
-      ctx.rect(-3, 8, 4.4, 6.5); // extended mag
-      break;
-    case 'revolver':
-      ctx.rect(5, -3.4, 16, 3.4);
-      ctx.rect(-3, -4.2, 9, 5);
-      ctx.roundRect(0, -5, 8, 6.4, 2);
-      poly(ctx, [-3, 0, 2, 0, -0.5, 8.5, -5.5, 8]);
-      ctx.rect(-5, -6, 3, 2.5); // hammer
-      break;
-    case 'dmr':
-      poly(ctx, [-19, -2, -7, -3.2, -7, 2.8, -19, 4.6]); // precision stock
-      ctx.rect(-7, -3.4, 23, 5.8); // receiver
-      ctx.rect(11, -3.2, 13, 4.6); // long rail handguard
-      ctx.rect(24, -1.8, 12, 2.2); // barrel
-      ctx.rect(35, -2.5, 3, 3.5); // compensator
-      ctx.rect(0, -7.8, 12, 3.2); // compact optic
-      ctx.rect(3, -4.8, 2, 1.8);
-      ctx.rect(8, -4.8, 2, 1.8);
-      ctx.rect(3, 2.4, 5.5, 7.2); // straight DMR mag
-      poly(ctx, [-3.5, 2, 0.5, 2, -0.5, 8.5, -4.5, 8]);
-      break;
-    case 'lmg':
-      poly(ctx, [-18, -2.6, -6, -3.6, -6, 3.4, -18, 4.6]); // heavy stock
-      ctx.rect(-6, -4.4, 24, 7.6); // bulky receiver
-      ctx.rect(14, -3.6, 13, 5.6); // vented barrel shroud
-      ctx.rect(27, -2.2, 9, 2.8); // heavy barrel
-      ctx.rect(34, -3, 3, 4.4); // flash hider
-      ctx.rect(2, 3.2, 11, 9.5); // box ammo drum
-      ctx.rect(-2, -6.4, 11, 2.2); // carry handle/rail
-      poly(ctx, [-4, 2.6, 0, 2.6, -1, 9, -5, 8.6]);
-      break;
-    case 'knife':
-      ctx.rect(-7, -1.8, 9, 3.6);
-      ctx.rect(2, -3.2, 1.6, 6.4);
-      break;
-  }
-  ctx.fill();
+export function drawWeapon(
+  ctx: CanvasRenderingContext2D,
+  id: WeaponId,
+  fill = '#15171c',
+  detail = '#3d434d',
+  monoIcon = false,
+): void {
+  const isDefaultFinish = !monoIcon && fill === '#15171c';
+  const main = monoIcon ? fill : isDefaultFinish ? '#1c2029' : fill;
+  const dark = monoIcon ? fill : '#12151c';
+  const steel = monoIcon ? fill : isDefaultFinish ? '#525b6b' : '#3a414e';
+  const hi = monoIcon ? detail : isDefaultFinish ? '#94a3b8' : 'rgba(255,255,255,0.42)';
+  const cut = monoIcon ? detail : 'rgba(0,0,0,0.42)';
 
-  if (id === 'knife') {
-    ctx.fillStyle = fill === '#15171c' ? '#cfd6de' : fill;
-    ctx.beginPath();
-    poly(ctx, [3.6, -1.9, 17, -1.6, 21, 0.4, 17, 1.6, 3.6, 1.9]);
-    ctx.fill();
-    return;
+  switch (id) {
+    case 'pistol': {
+      // 9mm Pistol: compact matte-black tactical sidearm, slim short slide
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-2.5, 0.2, 2.8, 0.2, 1.4, 8.5, -4, 8.5]); // polymer grip
+      ctx.rect(-2, -0.4, 11, 2.3); // lower dustcover
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#252a35' : main;
+      ctx.fillRect(-3.2, -4.1, 18.2, 4.2); // slim slide
+      ctx.fillStyle = hi;
+      ctx.fillRect(-2.4, -4.1, 16.4, 0.9); // top bevel
+      ctx.fillRect(13.2, -4.9, 1.4, 0.9); // front sight
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 3; i++) ctx.fillRect(-1.8 + i * 1.6, -3.4, 0.8, 2.6); // slide serrations
+      break;
+    }
+
+    case 'lpistol': {
+      // Silenced Pistol: compact frame + distinct slender suppressor tube out front
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-2.2, 0.2, 2.4, 0.2, 1.1, 7.6, -3.4, 7.6]); // compact grip
+      ctx.rect(-1.8, -0.4, 9.5, 2.1); // lower frame
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#2b3240' : main;
+      ctx.fillRect(-2.8, -3.7, 13.4, 3.6); // short slide
+      // Slender matte-titanium suppressor tube
+      ctx.fillStyle = isDefaultFinish ? '#64748b' : steel;
+      ctx.fillRect(10.4, -3.3, 8.8, 2.6);
+      ctx.fillStyle = hi;
+      ctx.fillRect(10.6, -3.3, 8.2, 0.75);
+      ctx.fillStyle = cut;
+      ctx.fillRect(13.4, -3.3, 0.9, 2.6);
+      ctx.fillRect(16.6, -3.3, 0.9, 2.6);
+      break;
+    }
+
+    case 'mpistol': {
+      // Machine Pistol: ported compensator + long angled extended magazine
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-2.6, 0.2, 2.6, 0.2, 1.3, 8.2, -3.8, 8.2]); // grip
+      poly(ctx, [-3.4, 7.8, 1.0, 7.8, -0.6, 15.8, -4.9, 15.4]); // long extended stick mag
+      ctx.rect(-2.2, -0.4, 11.2, 2.4);
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#333b4a' : main;
+      ctx.fillRect(-3.6, -4.3, 16.4, 4.4); // blocky slide
+      // Front ported compensator
+      ctx.fillStyle = steel;
+      ctx.fillRect(12.8, -3.8, 4.4, 3.4);
+      ctx.fillStyle = hi;
+      ctx.fillRect(-2.8, -4.3, 14.8, 0.95);
+      if (!monoIcon) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillRect(-4.9, 14.6, 4.4, 1.3); // metallic mag baseplate
+      }
+      ctx.fillStyle = cut;
+      ctx.fillRect(14.0, -3.6, 1.0, 1.4); // compensator port
+      ctx.fillRect(15.6, -3.6, 1.0, 1.4);
+      break;
+    }
+
+    case 'revolver': {
+      // Heavy Revolver: long ribbed barrel, bright metallic cylinder, warm walnut wood grip
+      ctx.fillStyle = isDefaultFinish ? '#7c4a26' : monoIcon ? fill : '#6e4223';
+      ctx.beginPath();
+      poly(ctx, [-3.2, 0.4, 2.2, 0.4, -0.6, 9.2, -5.8, 8.6]); // classic swept wooden grip
+      ctx.fill();
+      if (!monoIcon) {
+        ctx.fillStyle = '#523017';
+        ctx.fillRect(-3.8, 3.2, 3.6, 1.1); // wood grip grain accent
+      }
+      // Frame + exposed hammer + long barrel
+      ctx.fillStyle = isDefaultFinish ? '#384152' : main;
+      ctx.beginPath();
+      ctx.rect(-3.6, -4.4, 11, 5.2); // frame
+      ctx.rect(6.8, -4.0, 14.4, 3.2); // long barrel
+      ctx.rect(6.8, -1.0, 10.5, 1.5); // under-barrel ejector shroud
+      ctx.rect(-5.6, -6.2, 2.8, 2.5); // hammer spur
+      ctx.fill();
+      // Bright brushed-steel fluted cylinder bulge
+      ctx.fillStyle = isDefaultFinish ? '#94a3b8' : monoIcon ? fill : '#b0bac9';
+      ctx.beginPath();
+      ctx.roundRect(0.2, -5.1, 7.6, 6.2, 2);
+      ctx.fill();
+      ctx.fillStyle = cut;
+      ctx.fillRect(1.4, -3.8, 5.2, 1.1); // cylinder flute
+      ctx.fillRect(1.4, -1.5, 5.2, 1.1);
+      ctx.fillStyle = hi;
+      ctx.fillRect(7.4, -4.0, 13.4, 0.9); // top barrel rib
+      ctx.fillRect(19.6, -5.2, 1.5, 1.3); // raised front sight blade
+      break;
+    }
+
+    case 'deagle': {
+      // Desert Eagle: chunky oversized chrome/steel slide, long blocky front profile, heavy rubber grip
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-3.4, 0.8, 3.4, 0.8, 1.6, 9.8, -4.8, 9.6]); // thick heavy grip
+      ctx.rect(-2.4, -0.2, 13, 2.8); // heavy lower frame & trigger guard
+      ctx.fill();
+      // Chunky brushed-chrome / satin-silver upper slide & iconic trapezoidal barrel block
+      ctx.fillStyle = isDefaultFinish ? '#cbd5e1' : main;
+      ctx.beginPath();
+      poly(ctx, [-4.4, -5.6, 18.6, -5.6, 22.0, -4.2, 22.0, 0.2, -4.0, 0.2]);
+      ctx.fill();
+      // Specular silver top edge & ejection port / barrel flute
+      ctx.fillStyle = isDefaultFinish ? '#f8fafc' : hi;
+      ctx.fillRect(-3.6, -5.6, 21.8, 1.3);
+      ctx.fillStyle = isDefaultFinish ? '#64748b' : cut;
+      ctx.fillRect(11.0, -3.6, 9.8, 1.4); // signature barrel side rib
+      ctx.fillRect(2.4, -5.2, 5.4, 2.2); // ejection cutout
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 4; i++) ctx.fillRect(-3.2 + i * 1.5, -4.6, 0.8, 3.6); // deep slide serrations
+      ctx.fillStyle = dark;
+      ctx.fillRect(19.8, -6.5, 1.8, 1.1); // combat front sight
+      break;
+    }
+
+    case 'smg': {
+      // SMG: wire stock, compact receiver, vertical foregrip, angled stick mag
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      ctx.rect(-13.5, -2.2, 9.5, 1.6); // wire stock bar
+      ctx.rect(-13.5, -2.2, 2.2, 6.2); // buttpad
+      poly(ctx, [-2.4, 2.4, 2.0, 2.4, 0.8, 9.0, -3.4, 8.6]); // pistol grip
+      poly(ctx, [5.0, 2.8, 8.6, 2.8, 10.6, 13.6, 7.0, 13.8]); // angled stick mag
+      ctx.rect(12.2, 2.5, 2.8, 5.2); // vertical foregrip
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#2c3340' : main;
+      ctx.fillRect(-4.2, -3.6, 19.6, 6.6); // compact receiver
+      ctx.fillStyle = steel;
+      ctx.fillRect(15.2, -2.0, 7.8, 2.6); // barrel + flash hider
+      ctx.fillRect(2.0, -5.4, 7.2, 1.9); // top sight rail
+      ctx.fillStyle = hi;
+      ctx.fillRect(-3.4, -3.6, 18.0, 1.1);
+      ctx.fillStyle = cut;
+      ctx.fillRect(8.5, -2.2, 5.2, 1.4);
+      break;
+    }
+
+    case 'ar': {
+      // Assault Rifle: 2-tone tactical carbine, ribbed handguard, curved banana mag, holo optic
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-18.5, -2.2, -6.2, -3.4, -6.2, 2.8, -18.5, 5.2]); // tactical buttstock
+      poly(ctx, [-3.4, 2.2, 1.0, 2.2, -0.2, 9.2, -4.4, 8.8]); // angled grip
+      poly(ctx, [3.2, 2.6, 8.4, 2.6, 11.4, 12.2, 6.2, 12.8]); // curved banana mag
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#282f3c' : main;
+      ctx.fillRect(-6.4, -3.8, 18.4, 6.4); // upper/lower receiver
+      // Ribbed tactical handguard
+      ctx.fillStyle = isDefaultFinish ? '#3b4454' : steel;
+      ctx.fillRect(10.5, -3.6, 11.2, 5.4);
+      ctx.fillStyle = steel;
+      ctx.fillRect(21.5, -2.0, 8.5, 2.4); // barrel
+      ctx.fillRect(28.0, -2.8, 2.4, 4.0); // muzzle brake
+      // Compact holographic sight
+      ctx.fillStyle = dark;
+      ctx.fillRect(0.2, -6.8, 8.2, 3.0);
+      if (!monoIcon) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(3.6, -5.8, 1.6, 1.2); // subtle amber holo glass glint
+      }
+      ctx.fillStyle = hi;
+      ctx.fillRect(-5.6, -3.8, 26.2, 1.0);
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 4; i++) ctx.fillRect(12.0 + i * 2.2, -2.4, 1.1, 3.0); // handguard vents
+      break;
+    }
+
+    case 'dmr': {
+      // Marksman DMR: visibly more compact than Bolt Sniper, distinct tactical olive/FDE receiver & low-profile optic
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-18.0, -2.2, -6.5, -3.2, -6.5, 2.8, -18.0, 4.8]); // light skeletal stock
+      poly(ctx, [-3.6, 2.2, 0.8, 2.2, -0.4, 8.8, -4.6, 8.4]); // grip
+      ctx.rect(3.4, 2.6, 5.8, 7.6); // straight 10-rnd DMR mag
+      ctx.fill();
+      // Distinct tactical olive-tan FDE receiver & ventilated rail handguard
+      ctx.fillStyle = isDefaultFinish ? '#788062' : main;
+      ctx.fillRect(-6.8, -3.6, 21.0, 6.0);
+      ctx.fillStyle = isDefaultFinish ? '#60684d' : steel;
+      ctx.fillRect(12.2, -3.4, 12.6, 4.8); // medium rail shroud
+      // Barrel & compensator
+      ctx.fillStyle = dark;
+      ctx.fillRect(24.6, -1.9, 11.4, 2.3);
+      ctx.fillRect(34.0, -2.6, 2.6, 3.7);
+      // Low-profile compact ACOG optic (clearly smaller than Sniper's huge scope)
+      ctx.fillStyle = dark;
+      ctx.fillRect(0.6, -7.2, 10.6, 2.8);
+      ctx.fillRect(3.2, -4.6, 1.8, 1.2);
+      ctx.fillRect(7.6, -4.6, 1.8, 1.2);
+      ctx.fillStyle = isDefaultFinish ? '#a9b38e' : hi;
+      ctx.fillRect(-6.0, -3.6, 29.8, 1.05);
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 4; i++) ctx.fillRect(13.6 + i * 2.6, -1.8, 1.4, 1.8); // rail slots
+      break;
+    }
+
+    case 'shotgun': {
+      // Tactical Shotgun: blued-steel receiver, over-under barrel & mag tube, ribbed walnut/wood pump forend
+      ctx.fillStyle = isDefaultFinish ? '#6e4322' : dark;
+      ctx.beginPath();
+      poly(ctx, [-18.5, -1.6, -5.2, -3.4, -5.2, 3.2, -18.5, 5.6]); // solid wood/tactical stock
+      ctx.fill();
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-3.6, 2.6, 0.8, 2.6, -0.4, 9.0, -4.6, 8.6]);
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#252b36' : main;
+      ctx.fillRect(-5.6, -4.0, 15.2, 7.0); // heavy receiver
+      ctx.fillStyle = steel;
+      ctx.fillRect(9.4, -3.6, 23.8, 3.0); // thick upper barrel
+      ctx.fillRect(9.4, -0.2, 18.6, 2.4); // under-barrel shell tube
+      // Chunky ribbed wooden pump forend
+      ctx.fillStyle = isDefaultFinish ? '#8b572a' : monoIcon ? fill : '#7a4b24';
+      ctx.fillRect(13.0, -0.8, 10.5, 4.8);
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 4; i++) ctx.fillRect(14.2 + i * 2.3, -0.5, 1.0, 4.2); // pump grip ribs
+      ctx.fillStyle = hi;
+      ctx.fillRect(-4.8, -4.0, 36.8, 0.95);
+      if (!monoIcon) {
+        // Red shotgun shell side-saddle dots on receiver
+        ctx.fillStyle = '#dc2626';
+        for (let i = 0; i < 3; i++) ctx.fillRect(-2.6 + i * 2.8, -1.2, 1.8, 2.8);
+      }
+      break;
+    }
+
+    case 'lmg': {
+      // Heavy LMG: bulky wide receiver, vented barrel shroud, olive ammo box drum + gold brass ammo belt
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-18.5, -2.8, -6.2, -3.8, -6.2, 3.8, -18.5, 5.4]); // heavy support stock
+      poly(ctx, [-4.2, 2.8, 0.2, 2.8, -1.0, 9.6, -5.2, 9.2]); // grip
+      ctx.fill();
+      // Bulky heavy receiver + carry handle
+      ctx.fillStyle = isDefaultFinish ? '#262d38' : main;
+      ctx.fillRect(-6.4, -4.8, 25.0, 8.2);
+      ctx.fillStyle = dark;
+      ctx.fillRect(-2.6, -7.2, 13.0, 2.4); // carry handle / top rail
+      // Vented barrel shroud + heavy barrel + folded bipod
+      ctx.fillStyle = isDefaultFinish ? '#3f4858' : steel;
+      ctx.fillRect(14.4, -4.0, 14.0, 6.0);
+      ctx.fillStyle = steel;
+      ctx.fillRect(28.2, -2.4, 8.2, 3.0);
+      ctx.fillRect(34.2, -3.2, 2.6, 4.6); // heavy flash hider
+      ctx.fillRect(22.5, 2.0, 6.0, 2.0); // folded bipod stub
+      // Olive-drab box ammo drum
+      ctx.fillStyle = isDefaultFinish ? '#4a5d3a' : monoIcon ? fill : '#3f5032';
+      ctx.fillRect(1.8, 3.4, 12.6, 10.2);
+      if (!monoIcon) {
+        // Gold brass ammo belt links feeding into receiver
+        ctx.fillStyle = '#eab308';
+        for (let i = 0; i < 4; i++) ctx.fillRect(3.2 + i * 2.6, 2.0, 1.7, 2.6);
+      }
+      ctx.fillStyle = hi;
+      ctx.fillRect(-5.6, -4.8, 23.6, 1.2);
+      ctx.fillStyle = cut;
+      for (let i = 0; i < 4; i++) ctx.fillRect(16.0 + i * 2.8, -2.6, 1.5, 3.2); // barrel cooling vents
+      ctx.fillRect(3.4, 6.2, 9.4, 1.2); // drum rib
+      break;
+    }
+
+    case 'sniper': {
+      // Bolt-Action Sniper: visibly longest weapon, chunky dark scope with lens glint, silver bolt knob, heavy brake
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      poly(ctx, [-22.5, -2.2, -8.2, -3.4, -8.2, 3.4, -14.8, 3.4, -22.5, 6.2]); // heavy sniper stock
+      poly(ctx, [-4.2, 2.4, 0.2, 2.4, -1.0, 9.0, -5.2, 8.6]); // grip
+      ctx.rect(3.6, 2.6, 5.4, 4.2); // flush 5-rnd mag
+      ctx.fill();
+      ctx.fillStyle = isDefaultFinish ? '#1f2530' : main;
+      ctx.fillRect(-8.6, -3.6, 25.4, 6.2); // long precision receiver
+      // Extra-long free-float heavy barrel + oversized fluted muzzle brake
+      ctx.fillStyle = steel;
+      ctx.fillRect(16.6, -2.0, 27.2, 2.6);
+      ctx.fillStyle = dark;
+      ctx.fillRect(42.5, -3.2, 5.0, 5.0); // heavy anti-materiel brake
+      ctx.fillRect(20.0, 1.4, 5.6, 1.8); // bipod mount
+      // Chunky oversized dark sniper scope block
+      ctx.fillStyle = dark;
+      ctx.fillRect(-1.8, -10.8, 17.6, 4.6); // main scope tube
+      ctx.fillRect(-4.4, -10.3, 3.2, 3.6); // eyepiece bell
+      ctx.fillRect(15.2, -11.4, 4.2, 5.8); // large objective bell
+      ctx.fillRect(1.6, -6.2, 2.2, 2.8); // front ring mount
+      ctx.fillRect(10.0, -6.2, 2.2, 2.8); // rear ring mount
+      ctx.fillStyle = hi;
+      ctx.fillRect(-7.6, -3.6, 24.0, 1.0);
+      ctx.fillRect(-1.0, -10.8, 18.8, 1.0);
+      if (!monoIcon) {
+        // Silver bolt-action handle knob + cyan scope lens glint
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillRect(-4.0, -1.2, 2.6, 2.6);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(18.6, -10.6, 1.1, 4.2);
+      }
+      break;
+    }
+
+    case 'knife': {
+      // Tactical Knife: dark serrated handle, crossguard, bevelled 2-tone steel tanto blade
+      ctx.fillStyle = dark;
+      ctx.fillRect(-7.5, -2.0, 9.5, 4.0);
+      ctx.fillRect(1.8, -3.6, 1.8, 7.2); // guard
+      ctx.fillStyle = monoIcon ? fill : isDefaultFinish ? '#cbd5e1' : fill;
+      ctx.beginPath();
+      poly(ctx, [3.6, -2.2, 17.6, -1.8, 22.0, 0.4, 17.2, 2.0, 3.6, 2.2]);
+      ctx.fill();
+      ctx.fillStyle = monoIcon ? detail : '#f8fafc';
+      ctx.beginPath();
+      poly(ctx, [4.2, -1.9, 17.2, -1.6, 21.0, 0.2, 4.2, -0.4]); // razor bevel highlight
+      ctx.fill();
+      break;
+    }
   }
-  // subtle top highlight
-  ctx.fillStyle = detail;
-  if (id === 'ar' || id === 'dmr') ctx.fillRect(-5, -3.5, 20, 1);
-  else if (id === 'lmg') {
-    ctx.fillRect(-5, -4.4, 22, 1.2);
-    ctx.fillRect(3, 4.2, 9, 1.2);
-  } else if (id === 'smg') ctx.fillRect(-3, -3, 16, 1);
-  else if (id === 'sniper') {
-    ctx.fillRect(-7, -3, 22, 1);
-    ctx.fillRect(0, -9.5, 13, 1);
-  } else if (id === 'shotgun') {
-    ctx.fillRect(-4, -3.6, 12, 1);
-    for (let i = 0; i < 3; i++) ctx.fillRect(14.5 + i * 2.5, -0.4, 1, 4);
-  } else ctx.fillRect(-2, -4, 14, 1);
 }
 
 /** Bounding box (local units) per weapon for HUD/menu icon fitting. */
 export const WEAPON_BOUNDS: Record<WeaponId, [number, number, number, number]> = {
-  ar: [-17, -6, 29, 12],
-  smg: [-12, -5, 22, 13],
-  sniper: [-21, -10, 45, 9],
-  shotgun: [-17, -4, 30, 9],
-  pistol: [-4, -4, 15, 9],
-  lpistol: [-3.5, -4, 13, 8],
-  mpistol: [-4, -4, 16, 15],
-  revolver: [-5.5, -6, 21, 9],
-  dmr: [-19, -8, 38, 10],
-  lmg: [-18, -7, 37, 13],
-  knife: [-7, -3.5, 21, 3.5],
+  ar: [-18.5, -7, 30.5, 13],
+  smg: [-13.5, -5.5, 23, 14],
+  sniper: [-22.5, -11.5, 47.5, 9.5],
+  shotgun: [-18.5, -4.5, 33.5, 9.5],
+  pistol: [-4, -5, 15.5, 9],
+  lpistol: [-3.5, -4, 19.5, 8],
+  mpistol: [-5, -4.5, 17.5, 16],
+  revolver: [-6, -6.5, 21.5, 9.5],
+  deagle: [-5, -6.5, 22.5, 10],
+  dmr: [-18, -7.5, 37, 10.5],
+  lmg: [-18.5, -7.5, 37, 14],
+  knife: [-7.5, -3.8, 22.2, 3.8],
 };
 
 export function drawWeaponIcon(
@@ -337,6 +559,10 @@ export function drawWeaponIcon(
   ctx.save();
   ctx.translate(cx - ((x0 + x1) / 2) * s, cy - ((y0 + y1) / 2) * s);
   ctx.scale(s, s);
-  drawWeapon(ctx, id, color, 'rgba(0,0,0,0.25)');
+  if (color === 'rich') {
+    drawWeapon(ctx, id, '#15171c', '#94a3b8', false);
+  } else {
+    drawWeapon(ctx, id, color, 'rgba(0,0,0,0.28)', true);
+  }
   ctx.restore();
 }

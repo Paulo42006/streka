@@ -15,6 +15,7 @@ const WEAPON_LIST: readonly WeaponId[] = [
   'knife',
   'dmr',
   'lmg',
+  'deagle',
 ];
 
 export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame'] as const;

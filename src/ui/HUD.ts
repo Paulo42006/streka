@@ -899,7 +899,7 @@ export class HUD {
       ctx.fillStyle = '#cbd5e1';
       ctx.fillText('LMB THROW • RMB CANCEL', x + primaryW - 10, sy + 44);
     } else {
-      drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 72, 26, '#eef1f5');
+      drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 74, 28, 'rich');
       ctx.textAlign = 'right';
       ctx.textBaseline = 'alphabetic';
       if (cur.isMelee) {

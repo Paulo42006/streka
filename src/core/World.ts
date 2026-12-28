@@ -214,7 +214,7 @@ export class World {
     dropOwnerId = -1,
     tossVx?: number,
   ): Pickup {
-    const rarePool: WeaponId[] = ['sniper', 'shotgun', 'revolver'];
+    const rarePool: WeaponId[] = ['sniper', 'shotgun', 'revolver', 'deagle', 'dmr', 'lmg'];
     const p: Pickup = {
       id: this.nextObjId++,
       x,

@@ -135,6 +135,17 @@ export class AudioSys {
         this.burst(d, 0.28, 1100, 0.7, 'lowpass', 0.9);
         this.tone(d, 200, 50, 0.2, 0.7);
         break;
+      case 'deagle':
+        // Booming .50-cal hand cannon: deep punch + sharp metallic slide snap
+        this.burst(d, 0.3, 1250, 0.65, 'lowpass', 0.96);
+        this.tone(d, 185, 44, 0.24, 0.85);
+        this.burst(d, 0.055, 3100, 1.5, 'highpass', 0.48);
+        break;
+      case 'lpistol':
+        // Crisp suppressed tactical pistol pop
+        this.burst(d, 0.075, 2400, 1.4, 'bandpass', 0.42);
+        this.tone(d, 310, 115, 0.055, 0.28, 'triangle');
+        break;
       case 'dmr':
         this.burst(d, 0.26, 1250, 0.75, 'lowpass', 0.85);
         this.tone(d, 185, 48, 0.2, 0.72);
@@ -202,7 +213,7 @@ export class AudioSys {
     const d = this.out(0.42, 0);
     if (!d) return;
     const dur = Math.max(0.65, Math.min(2.8, durationSec));
-    const heavy = weapon === 'sniper' || weapon === 'shotgun' || weapon === 'lmg' || weapon === 'dmr';
+    const heavy = weapon === 'sniper' || weapon === 'shotgun' || weapon === 'lmg' || weapon === 'dmr' || weapon === 'deagle';
     const seatT = dur * 0.46;
     const rackT = Math.max(seatT + 0.14, dur * 0.78);
 

@@ -301,13 +301,18 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
     }
     case 'rare_weapon': {
       const wid = p.weaponId ?? 'sniper';
-      ctx.fillStyle = 'rgba(15,18,24,0.82)';
-      ctx.fillRect(cx - 20, cy - 9, 40, 18);
+      ctx.fillStyle = 'rgba(15,18,24,0.88)';
+      ctx.fillRect(cx - 22, cy - 10, 44, 20);
       ctx.strokeStyle = '#f5b942';
       ctx.lineWidth = 1.4;
-      ctx.strokeRect(cx - 20, cy - 9, 40, 18);
-      drawWeaponIcon(ctx, wid, cx, cy, 34, 14, '#ffe596');
-      drawPickupLabel(ctx, cx, cy - 16, wid.toUpperCase(), '#ffd166');
+      ctx.strokeRect(cx - 22, cy - 10, 44, 20);
+      drawWeaponIcon(ctx, wid, cx, cy, 38, 16, 'rich');
+      const shortName =
+        wid === 'lpistol' ? 'SILENCED' :
+        wid === 'mpistol' ? 'AUTO PISTOL' :
+        wid === 'deagle' ? 'DEAGLE' :
+        wid.toUpperCase();
+      drawPickupLabel(ctx, cx, cy - 17, shortName, '#ffd166');
       break;
     }
   }

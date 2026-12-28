@@ -1994,7 +1994,13 @@ export class Game {
       }
       case 'hit': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.particles.tracer(e.fromX, e.fromY, e.x, e.y, e.weaponId === 'sniper' || e.weaponId === 'revolver');
+        this.particles.tracer(
+          e.fromX,
+          e.fromY,
+          e.x,
+          e.y,
+          e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
+        );
         if (e.headshot) {
           this.particles.headshotBurst(e.x, e.y, e.dirX, e.dirY, false);
         } else if (e.shieldHit) {
@@ -2022,7 +2028,13 @@ export class Game {
       }
       case 'impact': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.particles.tracer(e.fromX, e.fromY, e.x, e.y, e.weaponId === 'sniper' || e.weaponId === 'revolver');
+        this.particles.tracer(
+          e.fromX,
+          e.fromY,
+          e.x,
+          e.y,
+          e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
+        );
         this.particles.impact(e.x, e.y, e.nx, e.ny);
         this.audio.impact(vol, pan);
         break;
@@ -2593,7 +2605,16 @@ export class Game {
     ctx.lineCap = 'round';
     for (const pr of this.world.projectiles) {
       const sp = pr.speed || 1;
-      const len = pr.weaponId === 'sniper' ? 58 : pr.weaponId === 'dmr' ? 46 : pr.weaponId === 'shotgun' ? 22 : 34;
+      const len =
+        pr.weaponId === 'sniper'
+          ? 58
+          : pr.weaponId === 'dmr'
+            ? 46
+            : pr.weaponId === 'deagle' || pr.weaponId === 'revolver'
+              ? 40
+              : pr.weaponId === 'shotgun'
+                ? 22
+                : 34;
       const tx = pr.x - (pr.vx / sp) * len;
       const ty = pr.y - (pr.vy / sp) * len;
       ctx.strokeStyle = pr.weaponId === 'sniper' ? 'rgba(220,248,255,0.95)' : 'rgba(255,220,130,0.92)';

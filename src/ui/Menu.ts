@@ -25,7 +25,7 @@ import {
 } from '../data/skins';
 import { CONTRABAND_CRATE_PRICE, type Profile } from '../data/storage';
 import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from '../entities/Stickman';
-import { drawWeaponIcon } from '../entities/Weapon';
+import { WEAPONS, drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient, OnlineRoom, PublicRoomSummary } from '../network/NetworkClient';
@@ -441,6 +441,7 @@ export class Menu {
         : owned
           ? `<button type="button" class="kit-act-btn equip" data-kit-act="${k.id}">EQUIP</button>`
           : `<button type="button" class="kit-act-btn buy ${canBuy ? '' : 'cant'}" data-kit-act="${k.id}">${strekasIconSvg(12)} BUY ${k.price}</button>`;
+      const secName = WEAPONS[k.secondary].name;
       return `<div class="kit-card ${active ? 'active' : ''}" data-kit="${k.id}">
         <div class="kit-card-head">
           <span class="kit-name" style="color:${active ? '#ffd166' : '#eef1f5'}">${k.name}</span>
@@ -450,7 +451,7 @@ export class Menu {
         <div class="kit-desc">${k.desc}</div>
         ${k.perkTag ? `<div class="kit-perk">${k.perkTag}</div>` : ''}
         <div class="kit-foot">
-          <span style="color:#8b94a3;font-size:11px;">+ ${k.secondary.toUpperCase()}</span>
+          <span style="color:#8b94a3;font-size:11px;">+ ${secName.toUpperCase()}</span>
           ${actionBtn}
         </div>
       </div>`;
@@ -1751,7 +1752,7 @@ export class Menu {
       const id = c.dataset.weapon as Parameters<typeof drawWeaponIcon>[1];
       if (!ctx || !id) return;
       ctx.clearRect(0, 0, c.width, c.height);
-      drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 24, c.height - 12, '#eef1f5');
+      drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 20, c.height - 8, 'rich');
     });
   }
 

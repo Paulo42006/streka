@@ -21,6 +21,7 @@ export type WeaponId =
   | 'mpistol'
   | 'shotgun'
   | 'revolver'
+  | 'deagle'
   | 'dmr'
   | 'lmg'
   | 'knife';
@@ -156,7 +157,7 @@ export const MODE_INFO: Record<GameMode, { name: string; short: string; desc: st
   ctf: { name: 'Capture the Flag', short: 'CTF', desc: 'Steal the enemy flag & return it to base.' },
   ffa: { name: 'Deathmatch', short: 'DM', desc: 'Free-for-all. Top fragger takes the round.' },
   lms: { name: 'Last Man Standing', short: 'LMS', desc: 'One life. Be the last one breathing.' },
-  gungame: { name: 'Gun Game', short: 'GUNGAME', desc: '11-tier weapon ladder. 1 kill = upgrade. Knife finishes!' },
+  gungame: { name: 'Gun Game', short: 'GUNGAME', desc: '12-tier weapon ladder. 1 kill = upgrade. Knife finishes!' },
 };
 
 export const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
