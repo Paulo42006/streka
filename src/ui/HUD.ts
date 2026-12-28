@@ -164,7 +164,7 @@ export class HUD {
     this.startBannerTimer = window.setTimeout(() => {
       this.startBannerEl.classList.remove('active');
       this.startBannerTimer = 0;
-    }, 2250);
+    }, 1850);
   }
 
   /** Shows a crisp, compact translucent upper-center callout badge (multi-kills, streaks, special feats). */
@@ -499,9 +499,9 @@ export class HUD {
       ctx.restore();
     }
 
-    // Countdown / kill banner
-    if (world.match.phase === 'countdown') {
-      const n = Math.max(1, Math.ceil(world.match.countdown));
+    // Countdown (3... 2... 1...) shown ONLY after the 1.6s Mode Intro banner window
+    if (world.match.phase === 'countdown' && world.match.countdown <= 3.0 && world.match.countdown > 0) {
+      const n = Math.max(1, Math.min(3, Math.ceil(world.match.countdown)));
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -514,7 +514,7 @@ export class HUD {
       ctx.fillStyle = 'rgba(255,255,255,0.8)';
       ctx.fillText('GET READY', cssW / 2, cssH * 0.36 + 48);
       ctx.restore();
-    } else if (this.killBannerT > 0) {
+    } else if (world.match.phase !== 'countdown' && this.killBannerT > 0) {
       const a = Math.min(1, this.killBannerT * 2.5);
       ctx.save();
       ctx.globalAlpha = a;

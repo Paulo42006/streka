@@ -173,8 +173,9 @@ export class Game {
   private endedHandled = false;
   /** Wall-clock UTC epoch ms when the next online match launches (immune to background-tab RAF throttling). */
   private nextMatchAt = 0;
-  private matchStartAnnounced = false;
-  private fightCueTimer = 0;
+  private matchIntroAnnounced = false;
+  private fightAnnounced = false;
+  private lastCountdownBeep = 0;
   private announced30s = false;
   private announced10s = false;
   private matchFirstBloodDone = false;
@@ -715,13 +716,16 @@ export class Game {
     this.announcer.setMuted(d.muted);
   }
 
+  /** True only during an active player match / active spectate — never during the idle lobby bot backdrop. */
+  private get canAnnounce(): boolean {
+    return this.state === 'playing' || this.state === 'paused';
+  }
+
   private resetMatchAnnouncerState(): void {
-    if (this.fightCueTimer) {
-      clearTimeout(this.fightCueTimer);
-      this.fightCueTimer = 0;
-    }
     this.announcer.reset();
-    this.matchStartAnnounced = false;
+    this.matchIntroAnnounced = false;
+    this.fightAnnounced = false;
+    this.lastCountdownBeep = 0;
     this.announced30s = false;
     this.announced10s = false;
     this.matchFirstBloodDone = false;
@@ -1550,23 +1554,32 @@ export class Game {
       if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
-    // Trigger translucent tactical Match Start Banner + impact sting + ElevenLabs mode voice + delayed FIGHT!
-    if (this.state === 'playing' && this.world.match.phase === 'live' && !this.matchStartAnnounced) {
-      this.matchStartAnnounced = true;
-      this.hud.showMatchStartBanner(this.world.mode, this.map.name);
-      this.audio.playImpactSting();
-      this.announcer.playMode(this.world.mode);
-      if (this.fightCueTimer) clearTimeout(this.fightCueTimer);
-      this.fightCueTimer = window.setTimeout(() => {
-        this.fightCueTimer = 0;
-        if (
-          this.state === 'playing' &&
-          this.world.match.phase === 'live' &&
-          this.world.players.filter((p) => !p.disconnected).length >= 2
-        ) {
+    // 3-step anti-overstimulation match-start sequence (strictly suppressed in lobby/menu):
+    // Step 1 (countdown > 3.0): translucent Mode Intro banner + mode voice
+    // Step 2 (3.0 >= countdown > 0): 3... 2... 1... countdown with subtle SFX tick on each number
+    // Step 3 (phase === 'live'): FIGHT! right as movement unlocks
+    if (this.state === 'playing') {
+      if (this.world.match.phase === 'countdown') {
+        if (!this.matchIntroAnnounced) {
+          this.matchIntroAnnounced = true;
+          this.hud.showMatchStartBanner(this.world.mode, this.map.name);
+          this.audio.playImpactSting();
+          this.announcer.playMode(this.world.mode);
+        }
+        const cd = this.world.match.countdown;
+        if (cd <= 3.0 && cd > 0) {
+          const tickNum = Math.ceil(cd);
+          if (tickNum !== this.lastCountdownBeep) {
+            this.lastCountdownBeep = tickNum;
+            this.audio.countdownTick(tickNum);
+          }
+        }
+      } else if (this.world.match.phase === 'live') {
+        if (!this.fightAnnounced && this.world.players.filter((p) => !p.disconnected).length >= 2) {
+          this.fightAnnounced = true;
           this.announcer.play('fight');
         }
-      }, 1750);
+      }
     }
 
     // Match pacing voice cues (30s & 10s remaining — once per match when timer is actively running)
@@ -1683,11 +1696,8 @@ export class Game {
       const breakdown = this.awardMatchRewards(local, res);
       this.tracker.onMatchEnd();
       this.audio.coin();
-      if (this.fightCueTimer) {
-        clearTimeout(this.fightCueTimer);
-        this.fightCueTimer = 0;
-      }
-      // High-priority match-end announcer clip (victory / defeat / draw)
+      // Clear any stale mid-match announcer queue before playing match-end result
+      this.announcer.reset();
       if (res.draw || res.invalidMatch) {
         this.announcer.play('draw');
       } else if (local && !this.isSpectating && !this.isGhostSpectating) {
@@ -2037,7 +2047,7 @@ export class Game {
         }
         if (e.killerId >= 0 && e.killerId !== e.victimId) {
           this.playerStreaks.set(e.killerId, (this.playerStreaks.get(e.killerId) ?? 0) + 1);
-          if (!this.matchFirstBloodDone) {
+          if (this.canAnnounce && !this.matchFirstBloodDone) {
             this.matchFirstBloodDone = true;
             this.announcer.play('first_blood');
             if (e.killerId === this.localId) {
@@ -2045,7 +2055,7 @@ export class Game {
             }
           }
         }
-        if (e.killerId === this.localId && victim) {
+        if (this.canAnnounce && e.killerId === this.localId && victim) {
           this.hud.hitMarker(e.headshot, true);
           this.hud.onLocalKill(victim.name, e.headshot);
           this.audio.kill();
@@ -2063,9 +2073,9 @@ export class Game {
             true,
           );
 
-          // Multi-kill window (~4.0s between consecutive local kills)
+          // Multi-kill window (1.0s / 1000ms max between consecutive local kills)
           const nowSec = performance.now() / 1000;
-          if (nowSec - this.localMultiKillAt <= 4.0) this.localMultiKillCount++;
+          if (nowSec - this.localMultiKillAt <= 1.0) this.localMultiKillCount++;
           else this.localMultiKillCount = 1;
           this.localMultiKillAt = nowSec;
           if (this.localMultiKillCount === 2) {
@@ -2120,7 +2130,7 @@ export class Game {
         }
         break;
       case 'gungame': {
-        if (e.id === this.localId) {
+        if (this.canAnnounce && e.id === this.localId) {
           const wName = WEAPONS[e.weaponId].name.toUpperCase();
           if (e.delta > 0) {
             this.audio.gunTierUp();
@@ -2247,6 +2257,7 @@ export class Game {
         break;
       }
       case 'nukecalled': {
+        if (!this.canAnnounce) break;
         this.audio.nukeSiren();
         this.announcer.play('nuke');
         this.camera.shake(0.55);
@@ -2257,6 +2268,7 @@ export class Game {
         break;
       }
       case 'flag': {
+        if (!this.canAnnounce) break;
         this.audio.flagEvent(e.action);
         const flagName = e.team === 1 ? 'RED FLAG' : 'BLUE FLAG';
         const col = e.team === 1 ? '#ff6b6d' : '#60a5fa';

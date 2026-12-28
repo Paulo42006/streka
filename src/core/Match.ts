@@ -17,6 +17,10 @@ export interface MatchResult {
 }
 
 export const ROUND_TIME: MatchDuration = 120;
+/** Mode intro banner window (sec) before the 3-2-1 countdown begins. */
+export const MATCH_INTRO_SEC = 1.6;
+/** 3-2-1 countdown duration (1.0s per tick) before movement unlocks and FIGHT! plays. */
+export const MATCH_COUNTDOWN_SEC = 3.0;
 const RESPAWN_TIME = 2.2;
 
 /** Round rules: timer, scoring, respawns, smart spawns, win conditions. */
@@ -24,7 +28,7 @@ export class Match {
   mode: GameMode;
   duration: MatchDuration;
   phase: MatchPhase = 'countdown';
-  countdown = 2.5;
+  countdown = MATCH_INTRO_SEC + MATCH_COUNTDOWN_SEC;
   timeLeft: number;
   teamScore: Record<1 | 2, number> = { 1: 0, 2: 0 };
   result: MatchResult | null = null;

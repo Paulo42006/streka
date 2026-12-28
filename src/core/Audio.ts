@@ -256,6 +256,15 @@ export class AudioSys {
     this.tone(d, 280, 145, 0.22, 0.38, 'sawtooth', 0.11);
   }
 
+  /** Crisp, subtle tactical countdown tick routed through the SFX bus (`3`, `2`, `1`). */
+  countdownTick(num: number): void {
+    const d = this.out(0.32, 0);
+    if (!d) return;
+    const freq = num <= 1 ? 880 : num === 2 ? 780 : 720;
+    this.tone(d, freq, freq * 0.96, 0.08, 0.42, 'triangle', 0);
+    this.tone(d, freq * 2, freq * 1.9, 0.04, 0.14, 'sine', 0);
+  }
+
   /** Subtle cinematic sub-bass impact sting + whoosh paired with the match-start banner & ElevenLabs announcer. */
   playImpactSting(): void {
     const d = this.out(0.42, 0);

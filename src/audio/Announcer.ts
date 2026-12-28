@@ -106,12 +106,22 @@ export const ANNOUNCER_VOLUME = 0.85;
 const ANNOUNCER_REF_MASTER = 0.5;
 export const DEFAULT_ANNOUNCER_LEVEL = 1;
 /** Brief breathing gap (ms) between consecutive queued voice callouts. */
-const QUEUE_GAP_MS = 160;
-const MAX_QUEUE_LEN = 4;
+const QUEUE_GAP_MS = 140;
+/** Tight cap so stale callouts never accumulate into a backlog. */
+const MAX_QUEUE_LEN = 3;
+/** Expiration TTL (ms) for queued callouts so delayed lines drop cleanly instead of dumping later. */
+const QUEUE_TTL_MS: Record<AnnouncerPriority, number> = {
+  1: 2200,
+  2: 2600,
+  3: 4000,
+};
+/** Fallback safety timeout (ms) in case a browser stalls and never fires `ended` / `error`. */
+const PLAYBACK_STALL_FALLBACK_MS = 4500;
 
 interface QueuedClip {
   clip: AnnouncerClip;
   priority: AnnouncerPriority;
+  expiresAt: number;
 }
 
 /**
@@ -125,6 +135,7 @@ export class Announcer {
   private queue: QueuedClip[] = [];
   private activeAudio: HTMLAudioElement | null = null;
   private activePriority: AnnouncerPriority = 1;
+  private activeTimer = 0;
   private gapTimer = 0;
   private preloaded = false;
 
@@ -191,11 +202,14 @@ export class Announcer {
     if (this.failed.has(clip)) return;
 
     const priority = CLIP_PRIORITY[clip] ?? 1;
+    const now = Date.now();
+    this.pruneExpired(now);
 
     // Match-end callouts clear any stale mid-match queue immediately
     if (MATCH_END_CLIPS.has(clip)) {
       this.queue.length = 0;
       this.stopActive();
+      this.clearGapTimer();
       this.startClip(clip, priority);
       return;
     }
@@ -203,6 +217,7 @@ export class Announcer {
     // High-priority clips interrupt currently playing lower-priority audio
     if (priority === 3 && this.activeAudio && this.activePriority < 3) {
       this.stopActive();
+      this.clearGapTimer();
       this.startClip(clip, priority);
       return;
     }
@@ -213,8 +228,14 @@ export class Announcer {
       return;
     }
 
-    // Avoid duplicate consecutive entries in queue
+    // Avoid duplicate entries already queued
     if (this.queue.some((q) => q.clip === clip)) return;
+
+    const item: QueuedClip = {
+      clip,
+      priority,
+      expiresAt: now + QUEUE_TTL_MS[priority],
+    };
 
     // Insert by descending priority while preserving FIFO order within same priority
     let insertAt = this.queue.length;
@@ -224,7 +245,7 @@ export class Announcer {
         break;
       }
     }
-    this.queue.splice(insertAt, 0, { clip, priority });
+    this.queue.splice(insertAt, 0, item);
     if (this.queue.length > MAX_QUEUE_LEN) {
       this.queue.length = MAX_QUEUE_LEN;
     }
@@ -233,6 +254,26 @@ export class Announcer {
   reset(): void {
     this.queue.length = 0;
     this.stopActive();
+    this.clearGapTimer();
+  }
+
+  private pruneExpired(now = Date.now()): void {
+    if (this.queue.length === 0) return;
+    let w = 0;
+    for (let i = 0; i < this.queue.length; i++) {
+      if (this.queue[i].expiresAt > now) this.queue[w++] = this.queue[i];
+    }
+    this.queue.length = w;
+  }
+
+  private clearActiveTimer(): void {
+    if (this.activeTimer) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = 0;
+    }
+  }
+
+  private clearGapTimer(): void {
     if (this.gapTimer) {
       clearTimeout(this.gapTimer);
       this.gapTimer = 0;
@@ -240,9 +281,11 @@ export class Announcer {
   }
 
   private stopActive(): void {
+    this.clearActiveTimer();
     if (!this.activeAudio) return;
     try {
       this.activeAudio.onended = null;
+      this.activeAudio.onerror = null;
       this.activeAudio.pause();
       this.activeAudio.currentTime = 0;
     } catch {
@@ -250,6 +293,16 @@ export class Announcer {
     }
     this.activeAudio = null;
     this.activePriority = 1;
+  }
+
+  private finishActive(el: HTMLAudioElement): void {
+    if (this.activeAudio !== el) return;
+    this.clearActiveTimer();
+    el.onended = null;
+    el.onerror = null;
+    this.activeAudio = null;
+    this.activePriority = 1;
+    this.scheduleNext();
   }
 
   private startClip(clip: AnnouncerClip, priority: AnnouncerPriority): void {
@@ -264,45 +317,52 @@ export class Announcer {
     }
 
     try {
+      this.clearActiveTimer();
       el.pause();
       el.currentTime = 0;
       el.volume = this.effectiveVolume;
       this.activeAudio = el;
       this.activePriority = priority;
-      el.onended = () => {
-        if (this.activeAudio === el) {
-          this.activeAudio = null;
-          this.activePriority = 1;
-          this.scheduleNext();
-        }
+      el.onended = () => this.finishActive(el);
+      el.onerror = () => {
+        this.failed.add(clip);
+        this.finishActive(el);
       };
+      // Safety timeout guarantees `activeAudio` can never lock the queue if `ended` never fires
+      const durMs = Number.isFinite(el.duration) && el.duration > 0 ? Math.ceil(el.duration * 1000) + 600 : PLAYBACK_STALL_FALLBACK_MS;
+      const stallMs = Math.max(2200, Math.min(5500, durMs));
+      this.activeTimer = window.setTimeout(() => {
+        if (this.activeAudio === el) {
+          try {
+            el.pause();
+            el.currentTime = 0;
+          } catch {
+            /* ignore */
+          }
+          this.finishActive(el);
+        }
+      }, stallMs);
+
       const p = el.play();
       if (p) {
         p.catch(() => {
-          // Silently ignore browser autoplay block or missing asset
-          if (this.activeAudio === el) {
-            this.activeAudio = null;
-            this.activePriority = 1;
-            this.scheduleNext();
-          }
+          // Silently ignore browser autoplay block or missing asset and release lock immediately
+          this.finishActive(el);
         });
       }
     } catch {
-      this.activeAudio = null;
-      this.activePriority = 1;
-      this.scheduleNext();
+      this.finishActive(el);
     }
   }
 
   private scheduleNext(): void {
-    if (this.gapTimer) {
-      clearTimeout(this.gapTimer);
-      this.gapTimer = 0;
-    }
+    this.clearGapTimer();
+    this.pruneExpired();
     if (this.muted || this.queue.length === 0) return;
     this.gapTimer = window.setTimeout(() => {
       this.gapTimer = 0;
       if (this.muted || this.activeAudio) return;
+      this.pruneExpired();
       const next = this.queue.shift();
       if (next) this.startClip(next.clip, next.priority);
     }, QUEUE_GAP_MS);

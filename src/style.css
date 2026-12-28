@@ -4209,7 +4209,7 @@ button:disabled {
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   will-change: transform, opacity;
-  animation: matchBannerGlass 2.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: matchBannerGlass 1.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 .msb-glass::before,
 .msb-glass::after {
