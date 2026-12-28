@@ -502,6 +502,7 @@ export class Game {
             this.netRole === 'offline' ? 0 : this.net.activePingMs,
             this.playerLevels,
             this.netRole === 'offline' ? 'local' : this.net.transportMode,
+            this.netRole === 'host',
           );
         }
         return;
@@ -1941,6 +1942,7 @@ export class Game {
           specTarget?.alive ? specTarget.name : '',
           this.netRole === 'offline' ? 0 : this.net.activePingMs,
           this.netRole === 'offline' ? 'local' : this.net.transportMode,
+          this.netRole === 'host',
         );
         // Draw subtle reload arc directly in canvas only while reloading
         if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {

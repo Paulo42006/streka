@@ -130,6 +130,7 @@ export class HUD {
     pingMs = 0,
     levelMap?: Map<number, number>,
     transport: TransportMode = 'local',
+    isHost = false,
   ): void {
     this.tabEl.classList.toggle('active', show && !!world);
     if (!show || !world) return;
@@ -159,8 +160,11 @@ export class HUD {
       })
       .join('');
 
-    const pingTag =
-      transport === 'p2p'
+    const pingTag = isHost
+      ? transport === 'p2p'
+        ? ` • <span style="color:#4ade80;font-weight:700;">HOST • P2P</span>`
+        : ` • <span style="color:#38bdf8;font-weight:700;">HOST • RELAY</span>`
+      : transport === 'p2p'
         ? ` • <span style="color:#4ade80;font-weight:700;">P2P${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
         : transport === 'relay'
           ? ` • <span style="color:#fbbf24;font-weight:700;">RELAY${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
@@ -266,6 +270,7 @@ export class HUD {
     spectateName = '',
     onlinePingMs = 0,
     transport: TransportMode = 'local',
+    isHost = false,
   ): void {
     ctx.save();
 
@@ -293,21 +298,41 @@ export class HUD {
     ctx.textBaseline = 'middle';
     const isP2p = transport === 'p2p';
     const isRelay = transport === 'relay';
-    const netPrefix = isP2p
-      ? `P2P${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
-      : isRelay
-        ? `RELAY${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
-        : 'LOCAL';
+    const netPrefix = isHost
+      ? isP2p
+        ? 'HOST • P2P'
+        : 'HOST • RELAY'
+      : isP2p
+        ? `P2P${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
+        : isRelay
+          ? `RELAY${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
+          : 'LOCAL';
     const modeSuffix = ` • ${world.mode.toUpperCase()}`;
     const pW = ctx.measureText(netPrefix).width;
     const mW = ctx.measureText(modeSuffix).width;
     const nlW = pW + mW + 14;
     ctx.fillStyle = 'rgba(10,12,18,0.78)';
     ctx.fillRect(10, 24, nlW, 19);
-    ctx.strokeStyle = isP2p ? 'rgba(74,222,128,0.45)' : isRelay ? 'rgba(251,191,36,0.35)' : 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = isHost
+      ? isP2p
+        ? 'rgba(74,222,128,0.5)'
+        : 'rgba(56,189,248,0.45)'
+      : isP2p
+        ? 'rgba(74,222,128,0.45)'
+        : isRelay
+          ? 'rgba(251,191,36,0.35)'
+          : 'rgba(255,255,255,0.12)';
     ctx.strokeRect(10, 24, nlW, 19);
     ctx.textAlign = 'left';
-    ctx.fillStyle = isP2p ? '#4ade80' : isRelay ? '#fbbf24' : 'rgba(236,240,245,0.88)';
+    ctx.fillStyle = isHost
+      ? isP2p
+        ? '#4ade80'
+        : '#38bdf8'
+      : isP2p
+        ? '#4ade80'
+        : isRelay
+          ? '#fbbf24'
+          : 'rgba(236,240,245,0.88)';
     ctx.fillText(netPrefix, 17, 34);
     ctx.fillStyle = 'rgba(236,240,245,0.88)';
     ctx.fillText(modeSuffix, 17 + pW, 34);
