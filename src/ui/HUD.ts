@@ -79,6 +79,7 @@ export class HUD {
   private lastNetBadgeKey = '';
   private startBannerEl: HTMLDivElement;
   private startBannerTimer = 0;
+  private calloutStackEl: HTMLDivElement;
   onNukeClick: (() => void) | null = null;
   onSpectateBack: (() => void) | null = null;
 
@@ -95,6 +96,10 @@ export class HUD {
     this.startBannerEl = document.createElement('div');
     this.startBannerEl.className = 'match-start-banner';
     this.overlay.appendChild(this.startBannerEl);
+
+    this.calloutStackEl = document.createElement('div');
+    this.calloutStackEl.className = 'hud-callout-stack';
+    this.overlay.appendChild(this.calloutStackEl);
 
     this.tabEl = document.createElement('div');
     this.tabEl.className = 'tab-board';
@@ -135,29 +140,46 @@ export class HUD {
       lms: 'LAST MAN STANDING',
       gungame: 'GUN GAME',
     };
-    const subTag: Record<GameMode, string> = {
-      tdm: 'RED VS BLUE',
-      ffa: 'FREE FOR ALL',
-      ctf: 'STEAL & RETURN',
-      lms: 'ONE LIFE ONLY',
-      gungame: `${GUN_GAME_LADDER.length}-TIER LADDER`,
+    const ruleSub: Record<GameMode, string> = {
+      tdm: '2:00 • TEAM ELIMINATION',
+      ffa: '2:00 • FREE FOR ALL',
+      ctf: '2:00 • CAPTURE TO SCORE',
+      lms: '2:00 • ONE LIFE',
+      gungame: `2:00 • ${GUN_GAME_LADDER.length}-TIER LADDER`,
     };
     this.startBannerEl.className = `match-start-banner mode-${mode}`;
     this.startBannerEl.innerHTML = `
-      <div class="msb-inner">
-        <div class="msb-kicker">${subTag[mode]}</div>
-        <div class="msb-mode">${labels[mode]}</div>
-        <div class="msb-bar"></div>
-        <div class="msb-map">${escapeHtml(mapName.toUpperCase())}</div>
+      <div class="msb-glass">
+        <span class="msb-corner tl"></span>
+        <span class="msb-corner tr"></span>
+        <span class="msb-corner bl"></span>
+        <span class="msb-corner br"></span>
+        <div class="msb-eyebrow">MATCH START</div>
+        <div class="msb-mode"><span class="msb-chev">»</span> ${labels[mode]} <span class="msb-chev">«</span></div>
+        <div class="msb-sub">${escapeHtml(mapName.toUpperCase())} <span class="msb-dot">•</span> ${ruleSub[mode]}</div>
       </div>
     `;
-    // Force reflow so rapid consecutive rematches cleanly replay CSS keyframes
     void this.startBannerEl.offsetWidth;
     this.startBannerEl.classList.add('active');
     this.startBannerTimer = window.setTimeout(() => {
       this.startBannerEl.classList.remove('active');
       this.startBannerTimer = 0;
-    }, 2400);
+    }, 2250);
+  }
+
+  /** Shows a crisp, compact translucent upper-center callout badge (multi-kills, streaks, special feats). */
+  pushCallout(title: string, sub = '', color = '#f5b942'): void {
+    const el = document.createElement('div');
+    el.className = 'hud-callout-badge';
+    el.style.setProperty('--co-col', color);
+    el.innerHTML = `<span class="co-title">${escapeHtml(title)}</span>${sub ? `<span class="co-sub">${escapeHtml(sub)}</span>` : ''}`;
+    this.calloutStackEl.appendChild(el);
+    while (this.calloutStackEl.children.length > 3) {
+      this.calloutStackEl.firstElementChild?.remove();
+    }
+    window.setTimeout(() => {
+      el.remove();
+    }, 2150);
   }
 
   announceNuke(text: string, incoming: boolean): void {
@@ -312,6 +334,7 @@ export class HUD {
       this.startBannerTimer = 0;
     }
     this.startBannerEl.classList.remove('active');
+    this.calloutStackEl.innerHTML = '';
     this.hideModal();
   }
 

@@ -1,20 +1,4 @@
-import type { GameMode, WeaponId } from './types';
-
-const ANNOUNCER_MODE_FILE: Record<GameMode, string> = {
-  tdm: 'tdm',
-  ffa: 'dm',
-  ctf: 'ctf',
-  lms: 'lms',
-  gungame: 'gungame',
-};
-
-const ANNOUNCER_MODE_SPOKEN: Record<GameMode, string> = {
-  tdm: 'Team Deathmatch',
-  ffa: 'Deathmatch',
-  ctf: 'Capture the Flag',
-  lms: 'Last Man Standing',
-  gungame: 'Gun Game',
-};
+import type { WeaponId } from './types';
 
 /** Tiny procedural WebAudio synth – no asset files needed. */
 export class AudioSys {
@@ -231,45 +215,15 @@ export class AudioSys {
     this.tone(d, 280, 145, 0.22, 0.38, 'sawtooth', 0.11);
   }
 
-  /**
-   * Fighting-game match-start announcer:
-   * 1. Plays a deep Web Audio impact sting + bass whoosh immediately.
-   * 2. Attempts `public/audio/announcer/<mode>.mp3` (`tdm`, `dm`, `ctf`, `lms`, `gungame`).
-   * 3. Falls back cleanly to a deep-pitched SpeechSynthesis utterance if the .mp3 isn't present.
-   */
-  announceMode(mode: GameMode): void {
-    if (this.muted) return;
-    this.playImpactSting();
-
-    const slug = ANNOUNCER_MODE_FILE[mode] || 'tdm';
-    const base = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
-    const url = `${base}audio/announcer/${slug}.mp3`;
-    let fellBack = false;
-    const triggerSpeechFallback = () => {
-      if (fellBack || this.muted) return;
-      fellBack = true;
-      this.speakModeAnnouncer(ANNOUNCER_MODE_SPOKEN[mode] || 'Fight');
-    };
-
-    try {
-      const audio = new Audio(url);
-      audio.volume = Math.min(1, Math.max(0.25, this.volume * 1.4));
-      audio.onerror = triggerSpeechFallback;
-      const p = audio.play();
-      if (p) p.catch(triggerSpeechFallback);
-    } catch {
-      triggerSpeechFallback();
-    }
-  }
-
-  private playImpactSting(): void {
-    const d = this.out(0.48, 0);
+  /** Subtle cinematic sub-bass impact sting + whoosh paired with the match-start banner & ElevenLabs announcer. */
+  playImpactSting(): void {
+    const d = this.out(0.42, 0);
     if (!d || !this.ctx) return;
     // Sub-bass cinematic drop
-    this.tone(d, 118, 32, 0.52, 0.95, 'sine', 0);
-    this.tone(d, 210, 62, 0.26, 0.45, 'triangle', 0);
+    this.tone(d, 118, 32, 0.52, 0.9, 'sine', 0);
+    this.tone(d, 210, 62, 0.26, 0.4, 'triangle', 0);
     // Metallic impact crack
-    this.burst(d, 0.18, 900, 0.9, 'bandpass', 0.65, 0);
+    this.burst(d, 0.16, 900, 0.9, 'bandpass', 0.58, 0);
     // Rising-to-falling bass whoosh
     const c = this.ctx;
     const src = c.createBufferSource();
@@ -283,33 +237,12 @@ export class AudioSys {
     f.frequency.exponentialRampToValueAtTime(220, t + 0.48);
     const g = c.createGain();
     g.gain.setValueAtTime(0.001, t);
-    g.gain.linearRampToValueAtTime(0.55, t + 0.12);
+    g.gain.linearRampToValueAtTime(0.5, t + 0.12);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
     src.connect(f);
     f.connect(g);
     g.connect(d);
     src.start(t, 0, 0.55);
-  }
-
-  private speakModeAnnouncer(text: string): void {
-    if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    try {
-      const synth = window.speechSynthesis;
-      synth.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'en-US';
-      u.pitch = 0.65;
-      u.rate = 0.92;
-      u.volume = Math.min(1, Math.max(0.35, this.volume * 1.45));
-      const voices = synth.getVoices();
-      const preferred =
-        voices.find((v) => /^en/i.test(v.lang) && /(david|daniel|mark|george|alex|fred|male|guy|google uk english male)/i.test(v.name)) ||
-        voices.find((v) => /^en/i.test(v.lang));
-      if (preferred) u.voice = preferred;
-      synth.speak(u);
-    } catch {
-      /* speechSynthesis unavailable */
-    }
   }
 
   whoosh(vol: number, pan: number): void {

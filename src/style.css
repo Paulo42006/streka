@@ -4069,14 +4069,15 @@ button:disabled {
   color: var(--muted);
 }
 
-/* ==================== CENTER-SCREEN MATCH START ANNOUNCEMENT ==================== */
+/* ==================== TRANSLUCENT TACTICAL START BANNER (CS-STYLE GLASSMORPHISM) ==================== */
 .match-start-banner {
   position: fixed;
   inset: 0;
   z-index: 42;
   display: none;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
+  padding-top: 15vh;
   pointer-events: none;
   user-select: none;
   --msb-c1: #38bdf8;
@@ -4091,70 +4092,159 @@ button:disabled {
 .match-start-banner.active {
   display: flex;
 }
-.msb-inner {
+.msb-glass {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  padding: 18px 46px 16px;
-  background: rgba(8, 11, 17, 0.88);
-  border-top: 2px solid var(--msb-c1);
-  border-bottom: 2px solid var(--msb-c2);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65);
+  min-width: min(560px, 88vw);
+  padding: 16px 56px 15px;
+  background:
+    radial-gradient(rgba(255, 255, 255, 0.14) 1px, transparent 1px) 0 0 / 8px 8px,
+    linear-gradient(
+      90deg,
+      rgba(8, 12, 20, 0) 0%,
+      rgba(10, 14, 22, 0.68) 16%,
+      rgba(10, 14, 22, 0.74) 50%,
+      rgba(10, 14, 22, 0.68) 84%,
+      rgba(8, 12, 20, 0) 100%
+    );
+  background-blend-mode: soft-light, normal;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   will-change: transform, opacity;
-  animation: matchBannerInOut 2.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: matchBannerGlass 2.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
-.msb-kicker {
+.msb-glass::before,
+.msb-glass::after {
+  content: '';
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--msb-c1) 35%, var(--msb-c2) 65%, transparent);
+  opacity: 0.78;
+}
+.msb-glass::before { top: 0; }
+.msb-glass::after { bottom: 0; }
+
+.msb-corner {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-color: var(--msb-c1);
+  border-style: solid;
+  opacity: 0.9;
+}
+.msb-corner.tl { top: 4px; left: 10%; border-width: 1.5px 0 0 1.5px; }
+.msb-corner.tr { top: 4px; right: 10%; border-width: 1.5px 1.5px 0 0; border-color: var(--msb-c2); }
+.msb-corner.bl { bottom: 4px; left: 10%; border-width: 0 0 1.5px 1.5px; border-color: var(--msb-c2); }
+.msb-corner.br { bottom: 4px; right: 10%; border-width: 0 1.5px 1.5px 0; }
+
+.msb-eyebrow {
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
   font-family: var(--font-display);
-  font-size: 12px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.28em;
   color: var(--msb-c2);
-  margin-bottom: 2px;
+  margin-bottom: 5px;
 }
 .msb-mode {
   font-family: var(--font-display);
-  font-size: clamp(32px, 4.6vw, 52px);
+  font-size: clamp(26px, 3.8vw, 42px);
   font-weight: 700;
   letter-spacing: 0.14em;
-  line-height: 1.02;
+  line-height: 1.05;
   color: #ffffff;
-  text-shadow: 0 3px 0 rgba(0, 0, 0, 0.72), 0 0 22px var(--msb-c1);
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65);
 }
-.msb-bar {
-  width: 78%;
-  height: 3px;
-  margin: 9px 0 8px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, transparent, var(--msb-c1), var(--msb-c2), transparent);
+.msb-chev {
+  color: var(--msb-c1);
+  opacity: 0.9;
+  font-weight: 600;
 }
-.msb-map {
+.msb-sub {
+  margin-top: 6px;
   font-family: var(--font-mono);
-  font-size: 13.5px;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.22em;
-  color: #e2e8f0;
+  letter-spacing: 0.18em;
+  color: rgba(226, 232, 240, 0.88);
+}
+.msb-dot {
+  color: var(--msb-c2);
+  margin: 0 4px;
 }
 
-@keyframes matchBannerInOut {
+@keyframes matchBannerGlass {
   0% {
     opacity: 0;
-    transform: scale(1.26) translateY(8px);
+    transform: scale(1.09) translateY(-6px);
   }
   12% {
     opacity: 1;
-    transform: scale(0.98) translateY(0);
-  }
-  18% {
-    opacity: 1;
     transform: scale(1) translateY(0);
   }
-  76% {
+  78% {
     opacity: 1;
     transform: scale(1) translateY(0);
   }
   100% {
     opacity: 0;
-    transform: scale(0.96) translateY(-22px);
+    transform: scale(0.98) translateY(-12px);
   }
+}
+
+/* ==================== COMPACT KILL / STREAK CALLOUT BADGES ==================== */
+.hud-callout-stack {
+  position: fixed;
+  top: 94px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  pointer-events: none;
+  user-select: none;
+}
+.hud-callout-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  background: rgba(10, 14, 22, 0.76);
+  border-left: 2.5px solid var(--co-col, #f5b942);
+  border-right: 2.5px solid var(--co-col, #f5b942);
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 3px;
+  will-change: transform, opacity;
+  animation: calloutPop 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.co-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--co-col, #f5b942);
+}
+.co-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: rgba(226, 232, 240, 0.85);
+}
+@keyframes calloutPop {
+  0% { opacity: 0; transform: scale(1.14) translateY(-6px); }
+  12% { opacity: 1; transform: scale(1) translateY(0); }
+  78% { opacity: 1; transform: scale(1) translateY(0); }
+  100% { opacity: 0; transform: scale(0.96) translateY(-10px); }
 }

@@ -63,7 +63,7 @@ export function xpForLevel(level: number): number {
 }
 
 export function defaultKitUsage(): Record<KitId, number> {
-  return { assault: 0, flanker: 0, sniper: 0, breacher: 0, vanguard: 0, recon: 0, demo: 0 };
+  return { assault: 0, flanker: 0, sniper: 0, breacher: 0, vanguard: 0, recon: 0, demo: 0, marksman: 0, heavy: 0 };
 }
 
 export function computeFavoriteKit(usage: Partial<Record<KitId, number>>, fallback: KitId = 'assault'): KitId {
@@ -219,9 +219,15 @@ export class Profile {
     this.userId = payload.userId;
     this.cloudInventoryHydrated = payload.inventoryHydrated ?? true;
 
+    const freeKitIds = KITS.filter((k) => k.price === 0).map((k) => k.id);
     const unlockedKits =
       payload.unlockedKits !== undefined
-        ? Array.from(new Set(payload.unlockedKits.filter((k): k is KitId => KITS.some((x) => x.id === k))))
+        ? Array.from(
+            new Set([
+              ...freeKitIds,
+              ...payload.unlockedKits.filter((k): k is KitId => KITS.some((x) => x.id === k)),
+            ]),
+          )
         : [...d.unlockedKits];
     if (unlockedKits.length === 0) unlockedKits.push('assault');
 

@@ -1,4 +1,5 @@
 import { BotController } from '../ai/BotController';
+import { Announcer } from '../audio/Announcer';
 import { KITS, getKit } from '../data/kits';
 import { BOT_NAMES, randomSkin } from '../data/skins';
 import { Profile } from '../data/storage';
@@ -125,6 +126,7 @@ export class Game {
   private cssH = 720;
 
   private audio = new AudioSys();
+  private announcer = new Announcer();
   private profile = new Profile();
   private net = new NetworkClient();
   private netRole: NetRole = 'offline';
@@ -172,6 +174,14 @@ export class Game {
   /** Wall-clock UTC epoch ms when the next online match launches (immune to background-tab RAF throttling). */
   private nextMatchAt = 0;
   private matchStartAnnounced = false;
+  private fightCueTimer = 0;
+  private announced30s = false;
+  private announced10s = false;
+  private matchFirstBloodDone = false;
+  private localMultiKillCount = 0;
+  private localMultiKillAt = -99;
+  private localKillStreak = 0;
+  private playerStreaks = new Map<number, number>();
   private hitstop = 0;
   private renderDirty = true;
 
@@ -219,6 +229,9 @@ export class Game {
     this.map = createMap(this.profile.data.map ?? 'industrial');
     this.particles = new ParticleSystem(this.map.solids);
     this.audio.muted = this.profile.data.muted;
+    this.announcer.setMuted(this.profile.data.muted);
+    this.announcer.masterVolume = this.audio.volume;
+    this.announcer.preload();
 
     this.input = new Input(canvas);
     this.input.onEscape = () => {
@@ -262,6 +275,7 @@ export class Game {
       onToggleMute: () => {
         this.audio.unlock();
         this.audio.muted = !this.audio.muted;
+        this.announcer.setMuted(this.audio.muted);
         return this.audio.muted;
       },
       onUiSound: () => {
@@ -678,11 +692,28 @@ export class Game {
     this.bgWorker?.terminate();
     this.bgWorker = null;
     this.adminPanel.close();
+    this.resetMatchAnnouncerState();
     this.tracker.destroy();
     this.net.destroy();
     this.fpsEl.remove();
     this.chEl.remove();
     this.chat.destroy();
+  }
+
+  private resetMatchAnnouncerState(): void {
+    if (this.fightCueTimer) {
+      clearTimeout(this.fightCueTimer);
+      this.fightCueTimer = 0;
+    }
+    this.announcer.reset();
+    this.matchStartAnnounced = false;
+    this.announced30s = false;
+    this.announced10s = false;
+    this.matchFirstBloodDone = false;
+    this.localMultiKillCount = 0;
+    this.localMultiKillAt = -99;
+    this.localKillStreak = 0;
+    this.playerStreaks.clear();
   }
 
   private resize(): void {
@@ -779,7 +810,7 @@ export class Game {
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
-    this.matchStartAnnounced = false;
+    this.resetMatchAnnouncerState();
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = false;
@@ -960,7 +991,7 @@ export class Game {
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
-    this.matchStartAnnounced = false;
+    this.resetMatchAnnouncerState();
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = this.localId < 0;
@@ -1029,7 +1060,7 @@ export class Game {
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
-    this.matchStartAnnounced = false;
+    this.resetMatchAnnouncerState();
     this.matchNukes = 0;
     this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
@@ -1145,7 +1176,7 @@ export class Game {
     this.isSpectating = false;
     this.isGhostSpectating = false;
     this.nextMatchAt = 0;
-    this.matchStartAnnounced = false;
+    this.resetMatchAnnouncerState();
     this.syncBackgroundHostTick();
     if (inMatch) {
       // Destination match is already live — match_started arrives right after spawn/spectate handoff
@@ -1230,12 +1261,13 @@ export class Game {
     this.isSpectating = false;
     this.isGhostSpectating = false;
     this.nextMatchAt = 0;
-    this.matchStartAnnounced = false;
+    this.resetMatchAnnouncerState();
     this.syncBackgroundHostTick();
     this.state = 'menu';
     this.input.enabled = false;
     this.setMatchProtection(false);
     this.audio.muted = this.profile.data.muted;
+    this.announcer.setMuted(this.profile.data.muted);
     this.canvas.classList.remove('playing');
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
@@ -1504,11 +1536,37 @@ export class Game {
       if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
-    // Trigger center-screen animated Match Start Banner + fighting-game announcer right when countdown ends
+    // Trigger translucent tactical Match Start Banner + impact sting + ElevenLabs mode voice + delayed FIGHT!
     if (this.state === 'playing' && this.world.match.phase === 'live' && !this.matchStartAnnounced) {
       this.matchStartAnnounced = true;
       this.hud.showMatchStartBanner(this.world.mode, this.map.name);
-      this.audio.announceMode(this.world.mode);
+      this.audio.playImpactSting();
+      this.announcer.playMode(this.world.mode);
+      if (this.fightCueTimer) clearTimeout(this.fightCueTimer);
+      this.fightCueTimer = window.setTimeout(() => {
+        this.fightCueTimer = 0;
+        if (
+          this.state === 'playing' &&
+          this.world.match.phase === 'live' &&
+          this.world.players.filter((p) => !p.disconnected).length >= 2
+        ) {
+          this.announcer.play('fight');
+        }
+      }, 1750);
+    }
+
+    // Match pacing voice cues (30s & 10s remaining — once per match when timer is actively running)
+    const activeFightersNow = this.world.players.filter((p) => !p.disconnected).length;
+    if (this.state === 'playing' && this.world.match.phase === 'live' && activeFightersNow >= 2) {
+      const tl = this.world.match.timeLeft;
+      if (!this.announced30s && tl <= 30 && tl > 15) {
+        this.announced30s = true;
+        this.announcer.play('thirty_seconds');
+      }
+      if (!this.announced10s && tl <= 10 && tl > 0) {
+        this.announced10s = true;
+        this.announcer.play('ten_seconds');
+      }
     }
 
     // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter waiting freeze)
@@ -1611,6 +1669,20 @@ export class Game {
       const breakdown = this.awardMatchRewards(local, res);
       this.tracker.onMatchEnd();
       this.audio.coin();
+      if (this.fightCueTimer) {
+        clearTimeout(this.fightCueTimer);
+        this.fightCueTimer = 0;
+      }
+      // High-priority match-end announcer clip (victory / defeat / draw)
+      if (res.draw || res.invalidMatch) {
+        this.announcer.play('draw');
+      } else if (local && !this.isSpectating && !this.isGhostSpectating) {
+        const localWon =
+          (res.mode === 'tdm' || res.mode === 'ctf')
+            ? res.winnerTeam === local.team
+            : res.winnerId === local.id;
+        this.announcer.play(localWon ? 'victory' : 'defeat');
+      }
       const isOnline = this.netRole === 'host' || this.netRole === 'client';
       if (isOnline) {
         if (this.netRole === 'host') {
@@ -1936,13 +2008,27 @@ export class Game {
             headshot: e.headshot,
           });
         }
+        const prevVictimStreak = this.playerStreaks.get(e.victimId) ?? 0;
+        this.playerStreaks.set(e.victimId, 0);
         if (e.victimId === this.localId) {
+          this.localKillStreak = 0;
+          this.localMultiKillCount = 0;
           // Immediately jump death camera to the killer if alive
           if (killer && killer.alive && killer.id !== this.localId) {
             this.spectateId = killer.id;
           } else {
             const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
             this.spectateId = alive.length > 0 ? pick(alive).id : -1;
+          }
+        }
+        if (e.killerId >= 0 && e.killerId !== e.victimId) {
+          this.playerStreaks.set(e.killerId, (this.playerStreaks.get(e.killerId) ?? 0) + 1);
+          if (!this.matchFirstBloodDone) {
+            this.matchFirstBloodDone = true;
+            this.announcer.play('first_blood');
+            if (e.killerId === this.localId) {
+              this.hud.pushCallout('FIRST BLOOD', 'FIRST KILL OF THE MATCH', '#ff4d4f');
+            }
           }
         }
         if (e.killerId === this.localId && victim) {
@@ -1962,6 +2048,46 @@ export class Game {
             e.headshot ? '#ff3b47' : '#f5b942',
             true,
           );
+
+          // Multi-kill window (~4.0s between consecutive local kills)
+          const nowSec = performance.now() / 1000;
+          if (nowSec - this.localMultiKillAt <= 4.0) this.localMultiKillCount++;
+          else this.localMultiKillCount = 1;
+          this.localMultiKillAt = nowSec;
+          if (this.localMultiKillCount === 2) {
+            this.announcer.play('double_kill');
+            this.hud.pushCallout('DOUBLE KILL', '2× MULTI-KILL', '#f5b942');
+          } else if (this.localMultiKillCount === 3) {
+            this.announcer.play('triple_kill');
+            this.hud.pushCallout('TRIPLE KILL', '3× MULTI-KILL', '#fb923c');
+          } else if (this.localMultiKillCount === 4) {
+            this.announcer.play('quad_kill');
+            this.hud.pushCallout('QUAD KILL', '4× MULTI-KILL', '#ff4d4f');
+          } else if (this.localMultiKillCount >= 5) {
+            this.announcer.play('ultra_kill');
+            this.hud.pushCallout('ULTRA KILL', `${this.localMultiKillCount}× RAMPAGE`, '#e879f9');
+          }
+
+          // Local kill streaks without dying (3 / 5 / 8)
+          this.localKillStreak++;
+          if (this.localKillStreak === 3) {
+            this.announcer.play('killing_spree');
+            this.hud.pushCallout('KILLING SPREE', '3 KILL STREAK', '#4ade80');
+          } else if (this.localKillStreak === 5) {
+            this.announcer.play('unstoppable');
+            this.hud.pushCallout('UNSTOPPABLE', '5 KILL STREAK', '#22d3ee');
+          } else if (this.localKillStreak === 8) {
+            this.announcer.play('godlike');
+            this.hud.pushCallout('GODLIKE', '8 KILL STREAK', '#facc15');
+          }
+
+          // Visual-only special badges (no .mp3 required)
+          if (e.cause === 'knife') {
+            this.hud.pushCallout('HUMILIATION', 'MELEE ELIMINATION', '#f43f5e');
+          } else if (prevVictimStreak >= 3) {
+            this.hud.pushCallout('SHUTDOWN', `ENDED ${victim.name.toUpperCase()}'S STREAK`, '#38bdf8');
+          }
+
           if (victim.isBot && Math.random() < 0.28) {
             this.chat.push({
               level: Math.max(1, this.profile.level + Math.floor(Math.random() * 5) - 2),
@@ -1984,11 +2110,14 @@ export class Game {
           const wName = WEAPONS[e.weaponId].name.toUpperCase();
           if (e.delta > 0) {
             this.audio.gunTierUp();
-            const finalTag = e.tier >= e.total - 1 ? 'FINAL TIER — ' : '';
-            this.hud.announceNuke(`⬆ ${finalTag}TIER ${e.tier + 1}/${e.total} • ${wName}`, false);
+            if (e.tier >= e.total - 1) {
+              this.hud.pushCallout('FINAL TIER', `TIER ${e.total}/${e.total} • ${wName}`, '#facc15');
+            } else {
+              this.hud.announceNuke(`⬆ TIER ${e.tier + 1}/${e.total} • ${wName}`, false);
+            }
           } else {
             this.audio.gunTierDown();
-            this.hud.announceNuke(`⬇ HUMILIATED! DEMOTED TO TIER ${e.tier + 1}/${e.total} • ${wName}`, true);
+            this.hud.pushCallout('DEMOTED', `TIER ${e.tier + 1}/${e.total} • ${wName}`, '#f87171');
           }
         }
         break;
@@ -2105,6 +2234,7 @@ export class Game {
       }
       case 'nukecalled': {
         this.audio.nukeSiren();
+        this.announcer.play('nuke');
         this.camera.shake(0.55);
         this.hud.announceNuke(`☢ TACTICAL NUKE INCOMING — CALLED BY ${e.callerName.toUpperCase()}!`, true);
         if (e.callerId === this.localId) {
@@ -2117,16 +2247,20 @@ export class Game {
         const flagName = e.team === 1 ? 'RED FLAG' : 'BLUE FLAG';
         const col = e.team === 1 ? '#ff6b6d' : '#60a5fa';
         if (e.action === 'capture') {
+          this.announcer.play('flag_captured');
           this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} CAPTURED THE ${flagName}! (+1)`, false);
           this.particles.text(e.x, e.y - 60, 'FLAG CAPTURED! +1', '#ffd166', true);
           this.camera.shake(0.24);
         } else if (e.action === 'pickup') {
+          this.announcer.play('flag_taken');
           this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} STOLE THE ${flagName}!`, true);
           this.particles.text(e.x, e.y - 54, `${flagName} TAKEN!`, col, true);
         } else if (e.action === 'return') {
+          this.announcer.play('flag_returned');
           this.hud.announceNuke(`⚑ ${flagName} RETURNED TO BASE`, false);
           this.particles.text(e.x, e.y - 54, `${flagName} RETURNED`, col, false);
         } else {
+          this.announcer.play('flag_dropped');
           this.particles.text(e.x, e.y - 44, `${flagName} DROPPED`, col, false);
         }
         break;

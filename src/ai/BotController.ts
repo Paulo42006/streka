@@ -354,6 +354,10 @@ export class BotController {
     switch (bot.kit.id) {
       case 'sniper':
         return [480, 920];
+      case 'marksman':
+        return [340, 720];
+      case 'heavy':
+        return [210, 480];
       case 'breacher':
       case 'demo':
         return [90, 260];

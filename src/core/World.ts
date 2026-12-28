@@ -1564,10 +1564,10 @@ export class World {
     this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
     this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
 
-    // Gun Game progression: 1 kill = +1 tier; dying to melee knife demotes victim -1 tier (min 0)
-    if (this.mode === 'gungame' && killer && killer !== victim) {
+    // Gun Game progression: 1 kill = +1 tier; dying for ANY reason demotes victim -1 tier (min 0)
+    if (this.mode === 'gungame') {
       const totalTiers = GUN_GAME_LADDER.length;
-      if (cause === 'knife' && victim.gunTier > 0) {
+      if (victim.gunTier > 0) {
         victim.gunTier = Math.max(0, victim.gunTier - 1);
         this.emit({
           type: 'gungame',
@@ -1578,20 +1578,22 @@ export class World {
           weaponId: GUN_GAME_LADDER[victim.gunTier],
         });
       }
-      if (killer.gunTier >= totalTiers - 1) {
-        killer.gunTier = totalTiers;
-        this.match.endWithWinner(this, killer);
-      } else {
-        const nextTier = killer.gunTier + 1;
-        killer.applyGunGameTier(nextTier, true);
-        this.emit({
-          type: 'gungame',
-          id: killer.id,
-          tier: nextTier,
-          total: totalTiers,
-          delta: 1,
-          weaponId: GUN_GAME_LADDER[nextTier],
-        });
+      if (killer && killer !== victim) {
+        if (killer.gunTier >= totalTiers - 1) {
+          killer.gunTier = totalTiers;
+          this.match.endWithWinner(this, killer);
+        } else {
+          const nextTier = killer.gunTier + 1;
+          killer.applyGunGameTier(nextTier, true);
+          this.emit({
+            type: 'gungame',
+            id: killer.id,
+            tier: nextTier,
+            total: totalTiers,
+            delta: 1,
+            weaponId: GUN_GAME_LADDER[nextTier],
+          });
+        }
       }
     }
   }
