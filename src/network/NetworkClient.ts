@@ -137,6 +137,7 @@ export interface NetPlayerSnap {
   grenades: number;
   smokeGrenades: number;
   killStreak: number;
+  gunTier: number;
   hasNuke: boolean;
   carryingFlag: 0 | 1 | 2;
   primaryWeaponId: WeaponId;
@@ -158,6 +159,7 @@ export interface NetWorldSnapshot {
   timeLeft: number;
   round: number;
   teamScore: [number, number];
+  nextMatchAt?: number;
   result: MatchResult | null;
   players: NetPlayerSnap[];
   projectiles: { x: number; y: number; vx: number; vy: number; w: WeaponId; o: number }[];

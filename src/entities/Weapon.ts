@@ -93,12 +93,42 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     speed: 3000, range: 1180, falloffStart: 520, falloffEnd: 1120, falloffMin: 0.62, knockback: 100, killForce: 1000,
     grip: 16, fore: 0, muzzle: 20, moveMult: 0.96, shake: 0.25,
   },
+  dmr: {
+    ...base, id: 'dmr', name: 'Marksman DMR', kind: 'rifle', damage: 46, headMult: 2.35, interval: 0.29,
+    mag: 10, reserve: 50, reload: 1.85, draw: 0.38, spread: 0.011, moveSpread: 0.052, bloom: 0.022, maxBloom: 0.078,
+    speed: 3400, range: 1720, falloffStart: 880, falloffEnd: 1660, falloffMin: 0.68, knockback: 90, killForce: 1050,
+    grip: 10, fore: 13, muzzle: 35, moveMult: 0.9, shake: 0.22,
+  },
+  lmg: {
+    ...base, id: 'lmg', name: 'Heavy LMG', kind: 'rifle', damage: 24, headMult: 2.1, interval: 0.088, auto: true,
+    mag: 50, reserve: 150, reload: 2.5, draw: 0.48, spread: 0.044, moveSpread: 0.058, bloom: 0.008, maxBloom: 0.095,
+    speed: 2650, range: 1220, falloffStart: 500, falloffEnd: 1180, falloffMin: 0.54, knockback: 45, killForce: 820,
+    grip: 9, fore: 14, muzzle: 34, moveMult: 0.82, shake: 0.16,
+  },
   knife: {
     ...base, id: 'knife', name: 'Tactical Knife', kind: 'knife', damage: 55, headMult: 1, interval: 0.42,
     mag: 0, reserve: 0, reload: 0, draw: 0.15, spread: 0, moveSpread: 0, bloom: 0, maxBloom: 0,
     speed: 0, range: 52, knockback: 260, killForce: 900, grip: 14, fore: 0, muzzle: 20, moveMult: 1.18, shake: 0.15,
   },
 };
+
+/**
+ * 11-tier Gun Game progression ladder ordered from lightest/smallest firearm
+ * up to heaviest precision/support weapons, finishing strictly on Tactical Knife.
+ */
+export const GUN_GAME_LADDER: readonly WeaponId[] = [
+  'lpistol',  // Tier 1: Light Pistol
+  'pistol',   // Tier 2: 9mm Pistol
+  'mpistol',  // Tier 3: Machine Pistol
+  'smg',      // Tier 4: SMG
+  'revolver', // Tier 5: Heavy Revolver
+  'ar',       // Tier 6: Assault Rifle
+  'dmr',      // Tier 7: Marksman DMR
+  'shotgun',  // Tier 8: Tactical Shotgun
+  'lmg',      // Tier 9: Heavy LMG
+  'sniper',   // Tier 10: Bolt-Action Sniper
+  'knife',    // Tier 11 (Final): Tactical Knife
+];
 
 export class WeaponState {
   def: WeaponDef;
@@ -226,6 +256,28 @@ export function drawWeapon(ctx: CanvasRenderingContext2D, id: WeaponId, fill = '
       poly(ctx, [-3, 0, 2, 0, -0.5, 8.5, -5.5, 8]);
       ctx.rect(-5, -6, 3, 2.5); // hammer
       break;
+    case 'dmr':
+      poly(ctx, [-19, -2, -7, -3.2, -7, 2.8, -19, 4.6]); // precision stock
+      ctx.rect(-7, -3.4, 23, 5.8); // receiver
+      ctx.rect(11, -3.2, 13, 4.6); // long rail handguard
+      ctx.rect(24, -1.8, 12, 2.2); // barrel
+      ctx.rect(35, -2.5, 3, 3.5); // compensator
+      ctx.rect(0, -7.8, 12, 3.2); // compact optic
+      ctx.rect(3, -4.8, 2, 1.8);
+      ctx.rect(8, -4.8, 2, 1.8);
+      ctx.rect(3, 2.4, 5.5, 7.2); // straight DMR mag
+      poly(ctx, [-3.5, 2, 0.5, 2, -0.5, 8.5, -4.5, 8]);
+      break;
+    case 'lmg':
+      poly(ctx, [-18, -2.6, -6, -3.6, -6, 3.4, -18, 4.6]); // heavy stock
+      ctx.rect(-6, -4.4, 24, 7.6); // bulky receiver
+      ctx.rect(14, -3.6, 13, 5.6); // vented barrel shroud
+      ctx.rect(27, -2.2, 9, 2.8); // heavy barrel
+      ctx.rect(34, -3, 3, 4.4); // flash hider
+      ctx.rect(2, 3.2, 11, 9.5); // box ammo drum
+      ctx.rect(-2, -6.4, 11, 2.2); // carry handle/rail
+      poly(ctx, [-4, 2.6, 0, 2.6, -1, 9, -5, 8.6]);
+      break;
     case 'knife':
       ctx.rect(-7, -1.8, 9, 3.6);
       ctx.rect(2, -3.2, 1.6, 6.4);
@@ -242,8 +294,11 @@ export function drawWeapon(ctx: CanvasRenderingContext2D, id: WeaponId, fill = '
   }
   // subtle top highlight
   ctx.fillStyle = detail;
-  if (id === 'ar') ctx.fillRect(-5, -3.5, 20, 1);
-  else if (id === 'smg') ctx.fillRect(-3, -3, 16, 1);
+  if (id === 'ar' || id === 'dmr') ctx.fillRect(-5, -3.5, 20, 1);
+  else if (id === 'lmg') {
+    ctx.fillRect(-5, -4.4, 22, 1.2);
+    ctx.fillRect(3, 4.2, 9, 1.2);
+  } else if (id === 'smg') ctx.fillRect(-3, -3, 16, 1);
   else if (id === 'sniper') {
     ctx.fillRect(-7, -3, 22, 1);
     ctx.fillRect(0, -9.5, 13, 1);
@@ -263,6 +318,8 @@ export const WEAPON_BOUNDS: Record<WeaponId, [number, number, number, number]> =
   lpistol: [-3.5, -4, 13, 8],
   mpistol: [-4, -4, 16, 15],
   revolver: [-5.5, -6, 21, 9],
+  dmr: [-19, -8, 38, 10],
+  lmg: [-18, -7, 37, 13],
   knife: [-7, -3.5, 21, 3.5],
 };
 

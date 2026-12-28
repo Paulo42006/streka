@@ -8,7 +8,7 @@ export interface Vec2 {
 
 /** 0 = no team (FFA), 1 = Red, 2 = Blue */
 export type TeamId = 0 | 1 | 2;
-export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf';
+export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf' | 'gungame';
 export type MatchDuration = 60 | 90 | 120;
 export type MapId = 'industrial' | 'desert' | 'meadow' | 'sandbox' | 'random';
 export type PlayableMapId = Exclude<MapId, 'random'>;
@@ -21,6 +21,8 @@ export type WeaponId =
   | 'mpistol'
   | 'shotgun'
   | 'revolver'
+  | 'dmr'
+  | 'lmg'
   | 'knife';
 export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher' | 'vanguard' | 'recon' | 'demo';
 export type GrenadeKind = 'frag' | 'smoke';
@@ -130,6 +132,7 @@ export type GameEvent =
   | { type: 'smokepop'; x: number; y: number; r: number }
   | { type: 'nukeready'; id: number }
   | { type: 'nukecalled'; callerId: number; callerName: string }
+  | { type: 'gungame'; id: number; tier: number; total: number; delta: 1 | -1; weaponId: WeaponId }
   | {
       type: 'flag';
       action: 'pickup' | 'capture' | 'drop' | 'return';
@@ -151,8 +154,9 @@ export const TEAM_NAMES: Record<TeamId, string> = { 0: 'FFA', 1: 'RED', 2: 'BLUE
 export const MODE_INFO: Record<GameMode, { name: string; short: string; desc: string }> = {
   tdm: { name: 'Team Deathmatch', short: 'TDM', desc: 'Red vs Blue. Most team kills wins.' },
   ctf: { name: 'Capture the Flag', short: 'CTF', desc: 'Steal the enemy flag & return it to base.' },
-  ffa: { name: 'Deathmatch', short: 'FFA', desc: 'Free-for-all. Top fragger takes the round.' },
+  ffa: { name: 'Deathmatch', short: 'DM', desc: 'Free-for-all. Top fragger takes the round.' },
   lms: { name: 'Last Man Standing', short: 'LMS', desc: 'One life. Be the last one breathing.' },
+  gungame: { name: 'Gun Game', short: 'GUNGAME', desc: '11-tier weapon ladder. 1 kill = upgrade. Knife finishes!' },
 };
 
 export const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);

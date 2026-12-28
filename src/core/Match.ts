@@ -9,10 +9,11 @@ export interface MatchResult {
   mode: GameMode;
   draw: boolean;
   winnerTeam: TeamId; // tdm / ctf
-  winnerId: number; // ffa / lms (-1 if none)
+  winnerId: number; // ffa / lms / gungame (-1 if none)
   title: string;
   mvpId: number;
   invalidMatch?: boolean;
+  nextMatchAt?: number;
 }
 
 export const ROUND_TIME: MatchDuration = 120;
@@ -150,6 +151,22 @@ export class Match {
     this.end(world);
   }
 
+  /** Instant victory in Gun Game when a player completes the final knife tier. */
+  endWithWinner(_world: World, winner: Stickman): void {
+    if (this.phase === 'ended') return;
+    this.phase = 'ended';
+    this.waitingForPlayers = false;
+    this.endT = 0;
+    this.result = {
+      mode: this.mode,
+      draw: false,
+      winnerTeam: winner.team,
+      winnerId: winner.id,
+      title: `${winner.name.toUpperCase()} WINS GUN GAME`,
+      mvpId: winner.id,
+    };
+  }
+
   private end(world: World): void {
     this.phase = 'ended';
     this.waitingForPlayers = false;
@@ -167,7 +184,10 @@ export class Match {
       };
       return;
     }
-    const byPerf = [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const byPerf =
+      this.mode === 'gungame'
+        ? [...players].sort((a, b) => b.gunTier - a.gunTier || b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt)
+        : [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
     const mvp = byPerf[0];
     let res: MatchResult;
     if (this.isTeamMode) {
@@ -181,6 +201,18 @@ export class Match {
         winnerTeam,
         winnerId: -1,
         title: draw ? 'DRAW' : `${TEAM_NAMES[winnerTeam]} TEAM WINS`,
+        mvpId: mvp?.id ?? -1,
+      };
+    } else if (this.mode === 'gungame') {
+      const top = byPerf[0];
+      const second = byPerf[1];
+      const draw = !!second && top.gunTier === second.gunTier && top.kills === second.kills && top.deaths === second.deaths;
+      res = {
+        mode: this.mode,
+        draw,
+        winnerTeam: 0,
+        winnerId: draw ? -1 : top.id,
+        title: draw ? 'DRAW' : `${top.name.toUpperCase()} WINS GUN GAME`,
         mvpId: mvp?.id ?? -1,
       };
     } else if (this.mode === 'ffa') {

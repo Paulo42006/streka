@@ -19,6 +19,11 @@ const TURN_CREDENTIAL = (process.env.TURN_CREDENTIAL || '').trim();
 const MAX_ROOM_PLAYERS = 8;
 /** Fixed 2-minute round duration (120 seconds) across all rooms and matches. */
 const FIXED_ROUND_DURATION = 120;
+const VALID_MODES = new Set(['tdm', 'ffa', 'lms', 'ctf', 'gungame']);
+function sanitizeMode(raw) {
+  const m = String(raw || 'tdm').toLowerCase();
+  return VALID_MODES.has(m) ? m : 'tdm';
+}
 /** Server-side cap on relayed world_state broadcasts (~30 Hz = 33 ms min interval) to prevent Render congestion. */
 const MIN_SNAPSHOT_RELAY_MS = 33;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -729,7 +734,7 @@ io.on('connection', (socket) => {
       name: roomName,
       isPublic,
       hostId: socket.id,
-      mode: String(payload?.mode || 'tdm'),
+      mode: sanitizeMode(payload?.mode),
       map: String(payload?.map || 'industrial'),
       duration: FIXED_ROUND_DURATION,
       fillBots: payload?.fillBots !== false,
@@ -881,7 +886,7 @@ io.on('connection', (socket) => {
       name: defaultRoomName(member.name),
       isPublic: false,
       hostId: socket.id,
-      mode: String(payload?.mode || 'tdm'),
+      mode: sanitizeMode(payload?.mode),
       map: resolvedMap,
       duration: FIXED_ROUND_DURATION,
       fillBots: true,
@@ -957,7 +962,7 @@ io.on('connection', (socket) => {
   socket.on('update_room_settings', (payload) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || room.hostId !== socket.id || room.inMatch) return;
-    if (payload?.mode) room.mode = String(payload.mode);
+    if (payload?.mode) room.mode = sanitizeMode(payload.mode);
     if (payload?.map) room.map = String(payload.map);
     room.duration = FIXED_ROUND_DURATION;
     if (typeof payload?.fillBots === 'boolean') room.fillBots = payload.fillBots;

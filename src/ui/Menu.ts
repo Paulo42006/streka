@@ -245,7 +245,7 @@ export class Menu {
     const muted = p.data.muted;
     const xpPct = Math.min(100, Math.round((p.xp / Math.max(1, p.xpNeeded)) * 100));
 
-    const modeButtons = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
+    const modeButtons = (['tdm', 'ctf', 'ffa', 'lms', 'gungame'] as GameMode[])
       .map((m) => {
         const info = MODE_INFO[m];
         return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}">
@@ -1098,6 +1098,18 @@ export class Menu {
       this.cb.onUiSound();
     });
 
+    const wrKitSel = r.querySelector<HTMLSelectElement>('#wrKitSel');
+    wrKitSel?.addEventListener('change', () => {
+      const kid = wrKitSel.value as KitId;
+      if (!this.profile.hasKit(kid)) return;
+      this.profile.selectKit(kid);
+      void flushCloudProfileSync(this.profile);
+      this.syncLobbyPresence();
+      if (this.net.inRoom) this.net.updateMember({ kit: kid });
+      this.cb.onUiSound();
+      this.render();
+    });
+
     const wrChatInp = r.querySelector<HTMLInputElement>('#wrChatInput');
     wrChatInp?.addEventListener('input', () => {
       this.roomChatDraft = wrChatInp.value;
@@ -1429,12 +1441,15 @@ export class Menu {
     const allReady = nonHost.every((m) => m.ready);
     const maxP = room.maxPlayers || 8;
 
-    const modeOpts = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
+    const modeOpts = (['tdm', 'ctf', 'ffa', 'lms', 'gungame'] as GameMode[])
       .map((m) => `<option value="${m}" ${room.mode === m ? 'selected' : ''}>${MODE_INFO[m].name}</option>`)
       .join('');
     const mapPool = room.mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
     const mapOpts = mapPool
       .map((mp) => `<option value="${mp.id}" ${room.map === mp.id ? 'selected' : ''}>${mp.name}</option>`)
+      .join('');
+    const myKitOpts = KITS.filter((k) => this.profile.hasKit(k.id))
+      .map((k) => `<option value="${k.id}" ${this.profile.data.kit === k.id ? 'selected' : ''}>${escapeAttr(k.name)} (${escapeAttr(k.role)})</option>`)
       .join('');
 
     const playerCards = room.players
@@ -1505,15 +1520,18 @@ export class Menu {
               : ''
           }
 
-          ${
-            isHost
-              ? `<div class="wr-host-bar">
-                  <label>Mode <select id="wrModeSel" class="dev-select">${modeOpts}</select></label>
-                  <label>Map <select id="wrMapSel" class="dev-select">${mapOpts}</select></label>
-                  <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>
-                </div>`
-              : ''
-          }
+          <div class="wr-host-bar">
+            ${
+              isHost
+                ? `<label>Mode <select id="wrModeSel" class="dev-select">${modeOpts}</select></label>
+                   <label>Map <select id="wrMapSel" class="dev-select">${mapOpts}</select></label>
+                   <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>`
+                : ''
+            }
+            <label style="${isHost ? 'margin-left:auto;' : ''}">Your Kit
+              <select id="wrKitSel" class="dev-select" ${room.mode === 'gungame' ? 'disabled title="Weapons follow the Gun Game ladder"' : ''}>${myKitOpts}</select>
+            </label>
+          </div>
 
           <div class="wr-body">
             <div class="wr-players-col">

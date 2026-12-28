@@ -1,4 +1,20 @@
-import type { WeaponId } from './types';
+import type { GameMode, WeaponId } from './types';
+
+const ANNOUNCER_MODE_FILE: Record<GameMode, string> = {
+  tdm: 'tdm',
+  ffa: 'dm',
+  ctf: 'ctf',
+  lms: 'lms',
+  gungame: 'gungame',
+};
+
+const ANNOUNCER_MODE_SPOKEN: Record<GameMode, string> = {
+  tdm: 'Team Deathmatch',
+  ffa: 'Deathmatch',
+  ctf: 'Capture the Flag',
+  lms: 'Last Man Standing',
+  gungame: 'Gun Game',
+};
 
 /** Tiny procedural WebAudio synth – no asset files needed. */
 export class AudioSys {
@@ -94,6 +110,15 @@ export class AudioSys {
         this.burst(d, 0.28, 1100, 0.7, 'lowpass', 0.9);
         this.tone(d, 200, 50, 0.2, 0.7);
         break;
+      case 'dmr':
+        this.burst(d, 0.26, 1250, 0.75, 'lowpass', 0.85);
+        this.tone(d, 185, 48, 0.2, 0.72);
+        this.burst(d, 0.05, 2800, 1.4, 'highpass', 0.35);
+        break;
+      case 'lmg':
+        this.burst(d, 0.17, 1100, 0.65, 'lowpass', 0.82);
+        this.tone(d, 135, 48, 0.13, 0.64);
+        break;
       case 'ar':
         this.burst(d, 0.14, 1400, 0.8, 'lowpass', 0.7);
         this.tone(d, 150, 60, 0.1, 0.5);
@@ -142,17 +167,149 @@ export class AudioSys {
     this.burst(d, 0.08, 500, 1, 'lowpass', 0.8);
   }
 
-  reload(): void {
-    const d = this.out(0.35, 0);
+  /**
+   * Timed 3-stage weapon reload SFX:
+   * 1. Mag release click + slide-out friction (t = 0)
+   * 2. Fresh mag lock-in thud (~48% reload duration)
+   * 3. Slide rack / bolt chambering clack (~80% reload duration)
+   */
+  reload(durationSec = 1.4, weapon?: WeaponId): void {
+    const d = this.out(0.42, 0);
     if (!d) return;
-    this.burst(d, 0.04, 2500, 4, 'bandpass', 0.6);
-    this.burst(d, 0.05, 1700, 4, 'bandpass', 0.6, 0.18);
+    const dur = Math.max(0.65, Math.min(2.8, durationSec));
+    const heavy = weapon === 'sniper' || weapon === 'shotgun' || weapon === 'lmg' || weapon === 'dmr';
+    const seatT = dur * 0.46;
+    const rackT = Math.max(seatT + 0.14, dur * 0.78);
+
+    // Stage 1: mag release catch + pull-out scrape
+    this.burst(d, 0.032, heavy ? 2200 : 2900, 4.5, 'bandpass', 0.68, 0);
+    this.tone(d, heavy ? 340 : 480, heavy ? 190 : 280, 0.05, 0.22, 'triangle', 0.015);
+    this.burst(d, 0.06, 1500, 2.2, 'bandpass', 0.32, 0.05);
+
+    // Stage 2: fresh magazine seated + latch snap
+    this.tone(d, heavy ? 165 : 220, 72, 0.075, 0.5, 'sine', seatT);
+    this.burst(d, 0.04, heavy ? 1400 : 1950, 3.6, 'bandpass', 0.62, seatT + 0.015);
+
+    // Stage 3: slide / bolt rack-clack lock-in
+    this.burst(d, 0.042, heavy ? 1800 : 2500, 3.5, 'bandpass', 0.7, rackT);
+    this.tone(d, heavy ? 520 : 720, heavy ? 240 : 340, 0.045, 0.24, 'square', rackT + 0.01);
+    this.burst(d, 0.048, heavy ? 2400 : 3200, 4.2, 'bandpass', 0.78, rackT + 0.085);
   }
 
+  /** Distinct hollow metallic dry-fire hammer click when firing at 0 rounds. */
   dry(): void {
-    const d = this.out(0.3, 0);
+    const d = this.out(0.36, 0);
     if (!d) return;
-    this.burst(d, 0.03, 3200, 5, 'bandpass', 0.6);
+    this.burst(d, 0.026, 3600, 6.5, 'bandpass', 0.75);
+    this.tone(d, 1550, 720, 0.032, 0.34, 'triangle');
+  }
+
+  /** Subtle dry metallic follower warning click layered on the last ~25% of a magazine. */
+  lowAmmoClick(ammoRatio: number): void {
+    const d = this.out(0.28, 0);
+    if (!d) return;
+    const urgency = 1 - Math.max(0, Math.min(1, ammoRatio));
+    const f = 1950 + urgency * 950;
+    this.tone(d, f, f * 0.68, 0.034, 0.34 + urgency * 0.16, 'triangle', 0.012);
+    this.burst(d, 0.024, 3400 + urgency * 900, 6, 'bandpass', 0.45, 0.014);
+  }
+
+  /** Crisp Gun Game tier upgrade fanfare. */
+  gunTierUp(): void {
+    const d = this.out(0.38, 0);
+    if (!d) return;
+    this.tone(d, 587, 587, 0.075, 0.32, 'triangle', 0);
+    this.tone(d, 880, 880, 0.085, 0.34, 'triangle', 0.065);
+    this.tone(d, 1175, 1320, 0.16, 0.36, 'triangle', 0.13);
+  }
+
+  /** Gun Game knife-humiliation demotion sting. */
+  gunTierDown(): void {
+    const d = this.out(0.4, 0);
+    if (!d) return;
+    this.tone(d, 440, 290, 0.12, 0.36, 'sawtooth', 0);
+    this.tone(d, 280, 145, 0.22, 0.38, 'sawtooth', 0.11);
+  }
+
+  /**
+   * Fighting-game match-start announcer:
+   * 1. Plays a deep Web Audio impact sting + bass whoosh immediately.
+   * 2. Attempts `public/audio/announcer/<mode>.mp3` (`tdm`, `dm`, `ctf`, `lms`, `gungame`).
+   * 3. Falls back cleanly to a deep-pitched SpeechSynthesis utterance if the .mp3 isn't present.
+   */
+  announceMode(mode: GameMode): void {
+    if (this.muted) return;
+    this.playImpactSting();
+
+    const slug = ANNOUNCER_MODE_FILE[mode] || 'tdm';
+    const base = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
+    const url = `${base}audio/announcer/${slug}.mp3`;
+    let fellBack = false;
+    const triggerSpeechFallback = () => {
+      if (fellBack || this.muted) return;
+      fellBack = true;
+      this.speakModeAnnouncer(ANNOUNCER_MODE_SPOKEN[mode] || 'Fight');
+    };
+
+    try {
+      const audio = new Audio(url);
+      audio.volume = Math.min(1, Math.max(0.25, this.volume * 1.4));
+      audio.onerror = triggerSpeechFallback;
+      const p = audio.play();
+      if (p) p.catch(triggerSpeechFallback);
+    } catch {
+      triggerSpeechFallback();
+    }
+  }
+
+  private playImpactSting(): void {
+    const d = this.out(0.48, 0);
+    if (!d || !this.ctx) return;
+    // Sub-bass cinematic drop
+    this.tone(d, 118, 32, 0.52, 0.95, 'sine', 0);
+    this.tone(d, 210, 62, 0.26, 0.45, 'triangle', 0);
+    // Metallic impact crack
+    this.burst(d, 0.18, 900, 0.9, 'bandpass', 0.65, 0);
+    // Rising-to-falling bass whoosh
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noise;
+    const f = c.createBiquadFilter();
+    f.type = 'bandpass';
+    f.Q.value = 1.2;
+    const t = c.currentTime;
+    f.frequency.setValueAtTime(180, t);
+    f.frequency.exponentialRampToValueAtTime(1400, t + 0.14);
+    f.frequency.exponentialRampToValueAtTime(220, t + 0.48);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.55, t + 0.12);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
+    src.connect(f);
+    f.connect(g);
+    g.connect(d);
+    src.start(t, 0, 0.55);
+  }
+
+  private speakModeAnnouncer(text: string): void {
+    if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'en-US';
+      u.pitch = 0.65;
+      u.rate = 0.92;
+      u.volume = Math.min(1, Math.max(0.35, this.volume * 1.45));
+      const voices = synth.getVoices();
+      const preferred =
+        voices.find((v) => /^en/i.test(v.lang) && /(david|daniel|mark|george|alex|fred|male|guy|google uk english male)/i.test(v.name)) ||
+        voices.find((v) => /^en/i.test(v.lang));
+      if (preferred) u.voice = preferred;
+      synth.speak(u);
+    } catch {
+      /* speechSynthesis unavailable */
+    }
   }
 
   whoosh(vol: number, pan: number): void {

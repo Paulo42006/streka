@@ -1,6 +1,6 @@
 import { Projectile } from '../entities/Projectile';
 import { RUN_SPEED, Stickman, type CollisionMap } from '../entities/Stickman';
-import { WEAPONS, WeaponState } from '../entities/Weapon';
+import { GUN_GAME_LADDER, WEAPONS, WeaponState } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
   type BreakableCrate,
@@ -140,6 +140,8 @@ export class World {
   /** Purely visual smoothing offset decayed each tick so physics reconciliation never micro-snaps on screen. */
   localVisualOffX = 0;
   localVisualOffY = 0;
+  /** UTC epoch ms when the next online match starts (synced in snapshots for tab-safe countdowns). */
+  nextMatchAt = 0;
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
   constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120) {
@@ -184,8 +186,10 @@ export class World {
     for (const sp of this.map.breakableSpawns) {
       this.spawnCrate(sp.x, sp.y);
     }
-    for (const ps of this.map.pickupSpawns) {
-      this.spawnPickup(ps.x, ps.y, ps.kind, false, false);
+    if (this.mode !== 'gungame') {
+      for (const ps of this.map.pickupSpawns) {
+        this.spawnPickup(ps.x, ps.y, ps.kind, false, false);
+      }
     }
     this.rebuildSolids();
   }
@@ -243,6 +247,7 @@ export class World {
 
   addPlayer(name: string, team: TeamId, isBot: boolean, skin: SkinLoadout, kit: KitDef): Stickman {
     const s = new Stickman(this.nextId++, name, team, isBot, skin, kit);
+    s.gunGame = this.mode === 'gungame';
     this.players.push(s);
     return s;
   }
@@ -528,13 +533,17 @@ export class World {
   }
 
   private predictLocalCombat(p: Stickman, cmd: PlayerCommand): void {
-    if (cmd.callNuke && p.hasNuke) {
+    const isGunGame = this.mode === 'gungame';
+    if (!isGunGame && cmd.callNuke && p.hasNuke) {
       p.hasNuke = false;
       p.killStreak = 0;
     }
 
     if (cmd.switchSlot >= 0) {
-      if (cmd.switchSlot === 0 && !p.hasPrimary) {
+      if (isGunGame) {
+        if (cmd.switchSlot === 0 && p.hasPrimary) p.switchTo(0, this.emit);
+        else if (cmd.switchSlot === 2 && p.hasKnife) p.switchTo(2, this.emit);
+      } else if (cmd.switchSlot === 0 && !p.hasPrimary) {
         // Primary dropped
       } else if (cmd.switchSlot === 2 && !p.hasKnife) {
         // Knife thrown
@@ -548,8 +557,8 @@ export class World {
     }
 
     if (p.isHoldingGrenade) {
-      if ((p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
-        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+      if (isGunGame || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : isGunGame ? 2 : 1, this.emit);
         return;
       }
       if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
@@ -561,23 +570,26 @@ export class World {
       return;
     }
 
-    if (cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+    if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       p.hasPrimary = false;
       p.switchTo(1, this.emit);
       return;
     }
 
+    if (isGunGame && !p.weapon.isMelee && p.weapon.reserve <= 0) {
+      p.weapon.reserve = p.weapon.def.reserve;
+    }
     if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
     if (cmd.firePressed) p.triggerBuf = 0.15;
 
-    if (cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+    if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
       p.hasKnife = false;
       p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
       this.emit({ type: 'knifethrow', id: p.id });
       return;
     }
 
-    if (cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+    if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
       p.grenades--;
       this.emit({ type: 'knifethrow', id: p.id });
       return;
@@ -716,13 +728,18 @@ export class World {
 
   // ------------------------------------------------------------ combat
   private handleCombat(p: Stickman, cmd: PlayerCommand): void {
-    // 5-kill streak Tactical Nuke activation (Key N or HUD button)
-    if (cmd.callNuke && p.hasNuke) {
+    const isGunGame = this.mode === 'gungame';
+
+    // 5-kill streak Tactical Nuke activation (disabled in Gun Game)
+    if (!isGunGame && cmd.callNuke && p.hasNuke) {
       this.triggerNuke(p);
     }
 
     if (cmd.switchSlot >= 0) {
-      if (cmd.switchSlot === 0 && !p.hasPrimary) {
+      if (isGunGame) {
+        if (cmd.switchSlot === 0 && p.hasPrimary) p.switchTo(0, this.emit);
+        else if (cmd.switchSlot === 2 && p.hasKnife) p.switchTo(2, this.emit);
+      } else if (cmd.switchSlot === 0 && !p.hasPrimary) {
         // Primary dropped; stay on Secondary/Knife
       } else if (cmd.switchSlot === 2 && !p.hasKnife) {
         // Can't equip knife while thrown
@@ -735,10 +752,10 @@ export class World {
       }
     }
 
-    // Hand-held Frag [4] or Smoke [5] Grenade mode: LMB throws, RMB cancels back to Primary
+    // Hand-held Frag [4] or Smoke [5] Grenade mode: disabled in Gun Game
     if (p.isHoldingGrenade) {
-      if ((p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
-        p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+      if (isGunGame || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : isGunGame ? 2 : 1, this.emit);
         return;
       }
       if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
@@ -748,8 +765,8 @@ export class World {
       return;
     }
 
-    // Manual weapon drop (X): drops current Primary onto the ground as a collectible pickup
-    if (cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+    // Manual weapon drop (X): disabled in Gun Game
+    if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       const oldWid = p.weapons[0].def.id;
       this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165);
       p.hasPrimary = false;
@@ -758,17 +775,20 @@ export class World {
       return;
     }
 
+    if (isGunGame && !p.weapon.isMelee && p.weapon.reserve <= 0) {
+      p.weapon.reserve = p.weapon.def.reserve;
+    }
     if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
     if (cmd.firePressed) p.triggerBuf = 0.15;
 
-    // Dedicated throwable knife (Right-Click or G) — ONLY allowed when knife is equipped (slot 2)
-    if (cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+    // Dedicated throwable knife (Right-Click or G) — disabled in Gun Game (no throwables)
+    if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
       this.throwKnife(p);
       return;
     }
 
-    // Quick Frag throw (C)
-    if (cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+    // Quick Frag throw (C) — disabled in Gun Game
+    if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
       this.launchGrenade(p, 'frag');
       return;
     }
@@ -972,6 +992,7 @@ export class World {
           k.vy = -120;
         }
       }
+      if (this.mode === 'gungame') return;
       const r = Math.random();
       const kind: PickupKind =
         r < 0.18
@@ -994,7 +1015,7 @@ export class World {
 
     for (const c of this.crates) if (c.flash > 0) c.flash -= dt;
 
-    if (live) {
+    if (live && this.mode !== 'gungame') {
       this.airdropT -= dt;
       if (this.airdropT <= 0) {
         this.airdropT = this.map.id === 'sandbox' ? 14 : 22;
@@ -1532,7 +1553,7 @@ export class World {
     if (killer && killer !== victim) {
       killer.kills++;
       if (headshot) killer.headshots++;
-      if (cause !== 'nuke') {
+      if (this.mode !== 'gungame' && cause !== 'nuke') {
         killer.killStreak++;
         if (killer.killStreak >= 5 && killer.killStreak % 5 === 0 && !killer.hasNuke) {
           killer.hasNuke = true;
@@ -1542,6 +1563,37 @@ export class World {
     }
     this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
     this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
+
+    // Gun Game progression: 1 kill = +1 tier; dying to melee knife demotes victim -1 tier (min 0)
+    if (this.mode === 'gungame' && killer && killer !== victim) {
+      const totalTiers = GUN_GAME_LADDER.length;
+      if (cause === 'knife' && victim.gunTier > 0) {
+        victim.gunTier = Math.max(0, victim.gunTier - 1);
+        this.emit({
+          type: 'gungame',
+          id: victim.id,
+          tier: victim.gunTier,
+          total: totalTiers,
+          delta: -1,
+          weaponId: GUN_GAME_LADDER[victim.gunTier],
+        });
+      }
+      if (killer.gunTier >= totalTiers - 1) {
+        killer.gunTier = totalTiers;
+        this.match.endWithWinner(this, killer);
+      } else {
+        const nextTier = killer.gunTier + 1;
+        killer.applyGunGameTier(nextTier, true);
+        this.emit({
+          type: 'gungame',
+          id: killer.id,
+          tier: nextTier,
+          total: totalTiers,
+          delta: 1,
+          weaponId: GUN_GAME_LADDER[nextTier],
+        });
+      }
+    }
   }
 
   private dropFlag(flag: FlagState, carrier: Stickman): void {
@@ -1647,6 +1699,7 @@ export class World {
       timeLeft: this.match.timeLeft,
       round: this.match.round,
       teamScore: [this.match.teamScore[1], this.match.teamScore[2]],
+      nextMatchAt: this.nextMatchAt > 0 ? this.nextMatchAt : undefined,
       result: this.match.result,
       players: this.players.map((p) => ({
         id: p.id,
@@ -1692,6 +1745,7 @@ export class World {
         grenades: p.grenades,
         smokeGrenades: p.smokeGrenades,
         killStreak: p.killStreak,
+        gunTier: p.gunTier,
         hasNuke: p.hasNuke,
         carryingFlag: p.carryingFlag,
         primaryWeaponId: p.weapons[0].def.id,
@@ -1786,6 +1840,7 @@ export class World {
     this.match.round = snap.round;
     this.match.teamScore[1] = snap.teamScore[0];
     this.match.teamScore[2] = snap.teamScore[1];
+    if (snap.nextMatchAt && snap.nextMatchAt > 0) this.nextMatchAt = snap.nextMatchAt;
     this.match.result = snap.result;
 
     // Sync breakable crates first so activeSolids is up to date for replay reconciliation
@@ -1820,6 +1875,8 @@ export class World {
         p.deaths = ps.deaths;
         p.headshots = ps.headshots;
         p.killStreak = ps.killStreak;
+        const prevGunTier = p.gunTier;
+        p.gunTier = ps.gunTier;
         p.hasNuke = ps.hasNuke;
         p.carryingFlag = ps.carryingFlag;
         p.respawnT = ps.respawnT;
@@ -1831,7 +1888,9 @@ export class World {
         p.hasKnife = ps.hasKnife;
         p.grenades = ps.grenades;
         p.smokeGrenades = ps.smokeGrenades;
-        if (p.weapons[0].def.id !== ps.primaryWeaponId) {
+        if (this.mode === 'gungame' && prevGunTier !== ps.gunTier) {
+          p.applyGunGameTier(ps.gunTier, true);
+        } else if (p.weapons[0].def.id !== ps.primaryWeaponId) {
           p.weapons[0] = new WeaponState(ps.primaryWeaponId);
           p.slot = ps.slot;
         }
@@ -1912,6 +1971,7 @@ export class World {
       p.grenades = ps.grenades;
       p.smokeGrenades = ps.smokeGrenades;
       p.killStreak = ps.killStreak;
+      p.gunTier = ps.gunTier;
       p.hasNuke = ps.hasNuke;
       p.carryingFlag = ps.carryingFlag;
       p.kills = ps.kills;

@@ -255,6 +255,27 @@ export class BotController {
     const secondary = bot.weapons[1];
     const current = bot.weapon;
 
+    if (bot.gunGame) {
+      // Final knife tier: stay strictly on knife!
+      if (!bot.hasPrimary) {
+        if (bot.slot !== 2) cmd.switchSlot = 2;
+        return;
+      }
+      // On firearm tiers: stick to tier firearm (opportunistic melee only if enemy is right in face & low HP)
+      if (visibleTarget && dist < 46 && visibleTarget.hp <= 55 && bot.slot !== 2) {
+        cmd.switchSlot = 2;
+        return;
+      }
+      if (bot.slot !== 0 && (!visibleTarget || dist > 78)) {
+        cmd.switchSlot = 0;
+        return;
+      }
+      if (!visibleTarget && !current.isMelee && current.ammo < current.def.mag * 0.5 && current.canReload()) {
+        cmd.reload = true;
+      }
+      return;
+    }
+
     if (visibleTarget) {
       // Very close range melee opportunity when primary is dry or enemy is hurt
       if (dist < 56 && (primary.ammo === 0 || visibleTarget.hp <= 55) && bot.slot !== 2) {
@@ -322,6 +343,14 @@ export class BotController {
 
   // ============================================================ combat move
   private preferredRange(bot: Stickman): [number, number] {
+    if (bot.gunGame) {
+      const k = bot.weapon.def.kind;
+      if (k === 'knife') return [0, 42];
+      if (k === 'sniper') return [440, 880];
+      if (k === 'shotgun') return [70, 220];
+      if (k === 'smg' || k === 'pistol') return [130, 340];
+      return [220, 480];
+    }
     switch (bot.kit.id) {
       case 'sniper':
         return [480, 920];

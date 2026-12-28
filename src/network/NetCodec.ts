@@ -13,7 +13,11 @@ const WEAPON_LIST: readonly WeaponId[] = [
   'shotgun',
   'revolver',
   'knife',
+  'dmr',
+  'lmg',
 ];
+
+export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame'] as const;
 
 const PICKUP_LIST: readonly PickupKind[] = ['jetpack', 'medkit', 'shield', 'ammo', 'grenade', 'rare_weapon'];
 const KNIFE_STATES = ['flying', 'stuck_world', 'stuck_player', 'dropped'] as const;
@@ -147,6 +151,7 @@ interface WirePlayer {
   gr?: number; // grenades
   sg?: number; // smokeGrenades
   ks?: number; // killStreak
+  gt?: number; // gunTier (Gun Game)
   cf?: 0 | 1 | 2; // carryingFlag
   // Non-zero transient physics/anim timers (omitted when 0 to save bytes!)
   rt?: number; // reloadT
@@ -180,6 +185,7 @@ export interface WireWorldSnapshot {
   tl: number; // timeLeft
   rn: number; // round
   ts: [number, number]; // teamScore
+  nm?: number; // nextMatchAt UTC timestamp (ms) for wall-clock 10s rematch countdown
   res?: MatchResult | null;
   pl: WirePlayer[];
   pr?: [number, number, number, number, number, number][]; // [x,y,vx,vy,wIdx,owner]
@@ -232,6 +238,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     if (p.grenades) wp.gr = p.grenades;
     if (p.smokeGrenades) wp.sg = p.smokeGrenades;
     if (p.killStreak) wp.ks = p.killStreak;
+    if (p.gunTier) wp.gt = p.gunTier;
     if (p.carryingFlag) wp.cf = p.carryingFlag;
     if (p.reloadT > 0) wp.rt = p.reloadT;
     if (p.rollT > 0) {
@@ -275,6 +282,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     pl,
   };
   if (s.countdown > 0) out.cd = Math.round(s.countdown * 100) / 100;
+  if (s.nextMatchAt && s.nextMatchAt > 0) out.nm = s.nextMatchAt;
   if (s.result) out.res = s.result;
   if (s.projectiles.length > 0) {
     out.pr = s.projectiles.map((p) => [p.x, p.y, p.vx, p.vy, wToIdx(p.w), p.o]);
@@ -363,6 +371,7 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
       grenades: p.gr ?? 0,
       smokeGrenades: p.sg ?? 0,
       killStreak: p.ks ?? 0,
+      gunTier: p.gt ?? 0,
       hasNuke: Boolean(f & (1 << 12)),
       carryingFlag: p.cf ?? 0,
       primaryWeaponId: idxToW(p.pw),
@@ -385,6 +394,7 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
     timeLeft: w.tl,
     round: w.rn,
     teamScore: w.ts,
+    nextMatchAt: w.nm ?? 0,
     result: w.res ?? null,
     players,
     projectiles: (w.pr ?? []).map(([x, y, vx, vy, wi, o]) => ({ x, y, vx, vy, w: idxToW(wi), o })),

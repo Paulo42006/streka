@@ -1,8 +1,9 @@
 import type { MatchResult } from '../core/Match';
-import { TEAM_COLORS, clamp, type GameMode, type KillCause, type TeamId } from '../core/types';
+import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type TeamId } from '../core/types';
 import type { World } from '../core/World';
+import { KITS } from '../data/kits';
 import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
-import { drawWeaponIcon } from '../entities/Weapon';
+import { GUN_GAME_LADDER, drawWeaponIcon } from '../entities/Weapon';
 import type { TransportMode } from '../network/NetworkClient';
 import { renderStyledNameHtml } from '../services/admin';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
@@ -40,6 +41,7 @@ export interface CoinBreakdown {
 export interface EndOverlayCallbacks {
   onPlayAgain: () => void;
   onLobby: () => void;
+  onQuickKitChange?: (kit: KitId) => void;
 }
 
 /**
@@ -75,6 +77,8 @@ export class HUD {
   private netBadgeEl: HTMLDivElement;
   private netBadgeVisible = false;
   private lastNetBadgeKey = '';
+  private startBannerEl: HTMLDivElement;
+  private startBannerTimer = 0;
   onNukeClick: (() => void) | null = null;
   onSpectateBack: (() => void) | null = null;
 
@@ -87,6 +91,10 @@ export class HUD {
     this.netBadgeEl = document.createElement('div');
     this.netBadgeEl.className = 'hud-net-pill';
     this.overlay.appendChild(this.netBadgeEl);
+
+    this.startBannerEl = document.createElement('div');
+    this.startBannerEl.className = 'match-start-banner';
+    this.overlay.appendChild(this.startBannerEl);
 
     this.tabEl = document.createElement('div');
     this.tabEl.className = 'tab-board';
@@ -113,6 +121,43 @@ export class HUD {
       this.onSpectateBack?.();
     });
     this.overlay.appendChild(this.specLobbyBtnEl);
+  }
+
+  showMatchStartBanner(mode: GameMode, mapName: string): void {
+    if (this.startBannerTimer) {
+      clearTimeout(this.startBannerTimer);
+      this.startBannerTimer = 0;
+    }
+    const labels: Record<GameMode, string> = {
+      tdm: 'TEAM DEATHMATCH',
+      ffa: 'DEATHMATCH',
+      ctf: 'CAPTURE THE FLAG',
+      lms: 'LAST MAN STANDING',
+      gungame: 'GUN GAME',
+    };
+    const subTag: Record<GameMode, string> = {
+      tdm: 'RED VS BLUE',
+      ffa: 'FREE FOR ALL',
+      ctf: 'STEAL & RETURN',
+      lms: 'ONE LIFE ONLY',
+      gungame: `${GUN_GAME_LADDER.length}-TIER LADDER`,
+    };
+    this.startBannerEl.className = `match-start-banner mode-${mode}`;
+    this.startBannerEl.innerHTML = `
+      <div class="msb-inner">
+        <div class="msb-kicker">${subTag[mode]}</div>
+        <div class="msb-mode">${labels[mode]}</div>
+        <div class="msb-bar"></div>
+        <div class="msb-map">${escapeHtml(mapName.toUpperCase())}</div>
+      </div>
+    `;
+    // Force reflow so rapid consecutive rematches cleanly replay CSS keyframes
+    void this.startBannerEl.offsetWidth;
+    this.startBannerEl.classList.add('active');
+    this.startBannerTimer = window.setTimeout(() => {
+      this.startBannerEl.classList.remove('active');
+      this.startBannerTimer = 0;
+    }, 2400);
   }
 
   announceNuke(text: string, incoming: boolean): void {
@@ -178,10 +223,14 @@ export class HUD {
   ): void {
     this.tabEl.classList.toggle('active', show && !!world);
     if (!show || !world) return;
-    const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const isGunGame = world.mode === 'gungame';
+    const sorted = isGunGame
+      ? [...world.players].sort((a, b) => b.gunTier - a.gunTier || b.kills - a.kills || a.deaths - b.deaths)
+      : [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
     const secs = Math.max(0, Math.ceil(world.match.timeLeft));
     const mm = Math.floor(secs / 60);
     const ss = String(secs % 60).padStart(2, '0');
+    const totalTiers = GUN_GAME_LADDER.length;
     const rows = sorted
       .map((p) => {
         const kd = (p.kills / Math.max(1, p.deaths)).toFixed(2);
@@ -192,9 +241,13 @@ export class HUD {
             ? `<span class="team-dot" style="background:${TEAM_COLORS[p.team]}"></span>`
             : `<span class="team-dot" style="background:${p.skin.color === 'rainbow' ? '#ffd44d' : p.skin.color}"></span>`;
         const status = p.alive ? '<span style="color:#4ade80;font-size:11px;">ALIVE</span>' : '<span style="color:#f87171;font-size:11px;">DEAD</span>';
+        const tierCell = isGunGame
+          ? `<td class="num" style="color:#a3e635;font-weight:700;">${Math.min(totalTiers, p.gunTier + 1)}/${totalTiers}</td>`
+          : '';
         return `<tr class="${p.id === localId ? 'me' : ''}">
           <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${renderStyledNameHtml(p.name, p.isAdmin)}</td>
           <td>${status}</td>
+          ${tierCell}
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>
           <td class="num">${kd}</td>
@@ -222,6 +275,7 @@ export class HUD {
           <tr>
             <th>Player</th>
             <th>Status</th>
+            ${isGunGame ? '<th class="num">Tier</th>' : ''}
             <th class="num">K</th>
             <th class="num">D</th>
             <th class="num">K/D</th>
@@ -253,6 +307,11 @@ export class HUD {
     this.setNukeButtonVisible(false);
     this.setSpectateBackVisible(false);
     this.setNetBadgeVisible(false);
+    if (this.startBannerTimer) {
+      clearTimeout(this.startBannerTimer);
+      this.startBannerTimer = 0;
+    }
+    this.startBannerEl.classList.remove('active');
     this.hideModal();
   }
 
@@ -366,7 +425,7 @@ export class HUD {
     this.drawKillFeed(ctx, cssW);
 
     if (local) {
-      this.drawBottomLeft(ctx, cssH, local, infiniteAmmo);
+      this.drawBottomLeft(ctx, cssH, local, infiniteAmmo, world.time);
       this.drawBottomRight(ctx, cssW, cssH, local, coins);
     }
     this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
@@ -582,6 +641,21 @@ export class HUD {
           ctx.fillText(label, px + pw / 2, fy + 9.5);
         }
       }
+    } else if (world.mode === 'gungame') {
+      const totalTiers = GUN_GAME_LADDER.length;
+      const sorted = [...world.players].sort((a, b) => b.gunTier - a.gunTier || b.kills - a.kills);
+      const leader = sorted[0];
+      const lTier = leader ? Math.min(totalTiers, leader.gunTier + 1) : 1;
+      const myTier = local ? Math.min(totalTiers, local.gunTier + 1) : 1;
+      ctx.fillStyle = 'rgba(12,14,19,0.86)';
+      ctx.fillRect(cx - 134, ty + th + 2, 268, 22);
+      ctx.strokeStyle = 'rgba(163,230,53,0.45)';
+      ctx.strokeRect(cx - 134, ty + th + 2, 268, 22);
+      ctx.font = '700 12.5px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#a3e635';
+      ctx.textAlign = 'center';
+      const youTxt = myTier >= totalTiers ? 'YOU: FINAL KNIFE!' : `YOU: TIER ${myTier}/${totalTiers}`;
+      ctx.fillText(`LEAD: ${leader ? `${leader.name.slice(0, 10)} (T${lTier})` : '—'}  •  ${youTxt}`, cx, ty + th + 13.5);
     } else if (world.mode === 'ffa') {
       const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
       const leader = sorted[0];
@@ -664,7 +738,7 @@ export class HUD {
     ctx.restore();
   }
 
-  private drawBottomLeft(ctx: CanvasRenderingContext2D, cssH: number, local: Stickman, infiniteAmmo: boolean): void {
+  private drawBottomLeft(ctx: CanvasRenderingContext2D, cssH: number, local: Stickman, infiniteAmmo: boolean, time = 0): void {
     const x = 20;
     const y = cssH - 96;
     ctx.save();
@@ -734,18 +808,46 @@ export class HUD {
     const sideW = 50;
     const cur = local.weapon;
 
-    // Main active ammo + kit block
-    ctx.fillStyle = 'rgba(12,14,19,0.9)';
+    // Main active ammo + kit/tier block with low-ammo pulsing warning
+    const lowThresh = cur.def.mag > 0 ? Math.max(2, Math.ceil(cur.def.mag * 0.25)) : 0;
+    const isLowAmmo = !infiniteAmmo && !local.isHoldingGrenade && !cur.isMelee && !cur.reloading && cur.ammo <= lowThresh;
+    const lowPulse = isLowAmmo ? 0.55 + 0.45 * Math.sin(time * 12) : 0;
+
+    ctx.fillStyle = isLowAmmo ? `rgba(${cur.ammo === 0 ? '48,12,16' : '38,22,10'},0.92)` : 'rgba(12,14,19,0.9)';
     ctx.fillRect(x, sy, primaryW, slotH);
-    ctx.strokeStyle = local.slot === 4 ? 'rgba(56,189,248,0.65)' : local.slot === 3 ? 'rgba(251,146,60,0.65)' : 'rgba(245,185,66,0.45)';
+    ctx.strokeStyle = isLowAmmo
+      ? cur.ammo === 0
+        ? `rgba(255,77,79,${0.55 + lowPulse * 0.45})`
+        : `rgba(245,158,11,${0.5 + lowPulse * 0.45})`
+      : local.gunGame
+        ? 'rgba(163,230,53,0.65)'
+        : local.slot === 4
+          ? 'rgba(56,189,248,0.65)'
+          : local.slot === 3
+            ? 'rgba(251,146,60,0.65)'
+            : 'rgba(245,185,66,0.45)';
     ctx.strokeRect(x, sy, primaryW, slotH);
 
     // Subtle weapon-switch draw bar along the top edge of the active panel
     if (local.switchT > 0) {
       const drawDur = local.isHoldingGrenade ? 0.15 : Math.max(0.12, cur.def.draw);
       const drawProg = clamp(1 - local.switchT / drawDur, 0, 1);
-      ctx.fillStyle = '#f5b942';
+      ctx.fillStyle = local.gunGame ? '#a3e635' : '#f5b942';
       ctx.fillRect(x + 1, sy + 1, (primaryW - 2) * drawProg, 2.5);
+    }
+
+    if (isLowAmmo) {
+      const tag = cur.ammo === 0 ? 'RELOAD [R]' : 'LOW AMMO';
+      ctx.save();
+      ctx.globalAlpha = 0.72 + lowPulse * 0.28;
+      ctx.fillStyle = cur.ammo === 0 ? '#ef4444' : '#f59e0b';
+      ctx.fillRect(x + 4, sy - 13, 68, 12);
+      ctx.font = '700 9px "Chakra Petch", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#0b0e14';
+      ctx.fillText(tag, x + 38, sy - 6.5);
+      ctx.restore();
     }
 
     if (local.isHoldingGrenade) {
@@ -802,19 +904,24 @@ export class HUD {
         ctx.fillStyle = '#8b94a3';
         ctx.fillText(resStr, x + primaryW - 10, sy + 28);
         ctx.font = '700 22px "Chakra Petch", sans-serif';
-        ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
+        ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : isLowAmmo ? '#fbbf24' : '#ffffff';
         ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
       }
       ctx.font = '700 11px Rajdhani, sans-serif';
-      ctx.fillStyle = '#9aa3b2';
+      ctx.fillStyle = local.gunGame ? '#a3e635' : '#9aa3b2';
       ctx.textAlign = 'right';
-      ctx.fillText(`KIT: ${local.kit.name.toUpperCase()}`, x + primaryW - 10, sy + 45);
+      const subLabel = local.gunGame
+        ? `TIER ${Math.min(GUN_GAME_LADDER.length, local.gunTier + 1)}/${GUN_GAME_LADDER.length} • ${cur.def.name.toUpperCase()}`
+        : `KIT: ${local.kit.name.toUpperCase()}`;
+      ctx.fillText(subLabel, x + primaryW - 10, sy + 45);
     }
 
-    // 5 slot mini-boxes: [1] Primary, [2] Secondary, [3] Knife, [4] Frag Grenade, [5] Smoke Grenade
+    // Slot mini-boxes: in Gun Game show only active Tier Weapon [1] + Melee Knife [3]; otherwise all 5 slots
     const labels = ['1', '2', '3', '4', '5'];
     let sx = x + primaryW + 8;
     for (let i = 0; i < 5; i++) {
+      if (local.gunGame && (i === 1 || i === 3 || i === 4)) continue;
+      if (local.gunGame && i === 0 && !local.hasPrimary) continue;
       const active = local.slot === i;
       const primaryDropped = i === 0 && !local.hasPrimary;
       const knifeGone = i === 2 && !local.hasKnife;
@@ -1082,6 +1189,7 @@ export class HUD {
     cb: EndOverlayCallbacks,
     netRole: 'offline' | 'host' | 'client' = 'offline',
     autoNextSec = 0,
+    quickKit?: { current: KitId; unlocked: KitId[] },
   ): void {
     this.hideModal();
     const isOnline = netRole === 'host' || netRole === 'client';
@@ -1090,8 +1198,12 @@ export class HUD {
     wrap.className = 'modal-backdrop';
 
     const titleClass = result.winnerTeam === 1 ? 'red' : result.winnerTeam === 2 ? 'blue' : 'gold';
-    const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
+    const isGunGame = world.mode === 'gungame';
+    const sorted = isGunGame
+      ? [...world.players].sort((a, b) => b.gunTier - a.gunTier || b.kills - a.kills || a.deaths - b.deaths)
+      : [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
     const mvp = world.get(result.mvpId) ?? sorted[0];
+    const totalTiers = GUN_GAME_LADDER.length;
 
     const rows = sorted
       .map((p) => {
@@ -1104,6 +1216,7 @@ export class HUD {
         const isMvp = mvp && p.id === mvp.id;
         return `<tr class="${isMe ? 'me' : ''}">
           <td>${dot}${renderStyledNameHtml(p.name, p.isAdmin)}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
+          ${isGunGame ? `<td class="num" style="color:#a3e635;font-weight:700;">${Math.min(totalTiers, p.gunTier + 1)}/${totalTiers}</td>` : ''}
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>
           <td class="num">${p.headshots}</td>
@@ -1115,9 +1228,11 @@ export class HUD {
     const scoreSub =
       world.mode === 'tdm' || world.mode === 'ctf'
         ? `RED ${world.match.teamScore[1]} — ${world.match.teamScore[2]} BLUE${world.mode === 'ctf' ? ' • CAPTURE THE FLAG' : ''}`
-        : world.mode === 'ffa'
-          ? 'FREE-FOR-ALL'
-          : 'LAST MAN STANDING';
+        : world.mode === 'gungame'
+          ? `GUN GAME • ${totalTiers}-TIER LADDER`
+          : world.mode === 'ffa'
+            ? 'DEATHMATCH'
+            : 'LAST MAN STANDING';
 
     const breakdownHtml = coins.spectated
       ? `<div class="coin-breakdown">
@@ -1158,6 +1273,7 @@ export class HUD {
           <thead>
             <tr>
               <th>Player</th>
+              ${isGunGame ? '<th class="num">Tier</th>' : ''}
               <th class="num">Kills</th>
               <th class="num">Deaths</th>
               <th class="num">HS</th>
@@ -1167,6 +1283,18 @@ export class HUD {
           <tbody>${rows}</tbody>
         </table>
         ${breakdownHtml}
+        ${
+          isOnline && quickKit && !isGunGame && cb.onQuickKitChange
+            ? `<div class="end-kit-row">
+                <label for="endKitSel">Next Match Kit</label>
+                <select id="endKitSel" class="dev-select">
+                  ${KITS.filter((k) => quickKit.unlocked.includes(k.id))
+                    .map((k) => `<option value="${k.id}" ${k.id === quickKit.current ? 'selected' : ''}>${escapeHtml(k.name)} (${escapeHtml(k.role)})</option>`)
+                    .join('')}
+                </select>
+              </div>`
+            : ''
+        }
         ${
           isOnline && autoNextSec > 0
             ? `<div class="end-countdown-bar" data-end-countdown style="margin:6px 0 8px;padding:7px 12px;border-radius:6px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.45);color:#fde68a;font-family:var(--font-display);font-size:13px;font-weight:700;letter-spacing:0.1em;text-align:center;">NEXT MATCH IN ${autoNextSec}s...</div>`
@@ -1182,6 +1310,11 @@ export class HUD {
         </div>
       </div>
     `;
+
+    const kitSel = wrap.querySelector<HTMLSelectElement>('#endKitSel');
+    kitSel?.addEventListener('change', () => {
+      cb.onQuickKitChange?.(kitSel.value as KitId);
+    });
 
     if (!isOnlineClient) {
       wrap.querySelector('[data-act="again"]')?.addEventListener('click', () => {

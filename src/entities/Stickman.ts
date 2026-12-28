@@ -21,7 +21,7 @@ import {
 } from '../core/types';
 import type { KitDef } from '../data/kits';
 import { isFullFaceMask, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
-import { WEAPONS, WeaponState, drawWeapon } from './Weapon';
+import { GUN_GAME_LADDER, WEAPONS, WeaponState, drawWeapon } from './Weapon';
 import { drawCarriedFlag } from './WorldObjects';
 
 export const STAND_H = 60;
@@ -122,6 +122,8 @@ export class Stickman implements Body {
   smokeGrenades = 1;
   killStreak = 0;
   hasNuke = false;
+  gunGame = false;
+  gunTier = 0;
   carryingFlag: 0 | 1 | 2 = 0;
 
   facing = 1;
@@ -173,9 +175,33 @@ export class Stickman implements Body {
 
   get moveSpeedMult(): number {
     const base = this.isHoldingGrenade ? 1.08 : this.weapon.def.moveMult;
-    const kitBonus = this.kit.speedBonus ?? 1;
+    const kitBonus = this.gunGame ? 1 : (this.kit.speedBonus ?? 1);
     const flagPenalty = this.carryingFlag !== 0 ? 0.9 : 1;
     return base * kitBonus * flagPenalty;
+  }
+
+  /** Equips the exact Gun Game ladder weapon for `tier` (0..GUN_GAME_LADDER.length-1), stripping grenades/shield/nukes. */
+  applyGunGameTier(tier: number, instant = false): void {
+    const clamped = Math.max(0, Math.min(GUN_GAME_LADDER.length - 1, tier));
+    this.gunTier = clamped;
+    const wid = GUN_GAME_LADDER[clamped];
+    this.grenades = 0;
+    this.smokeGrenades = 0;
+    this.hasNuke = false;
+    this.hasJetpack = false;
+    this.jetpacking = false;
+    this.hasKnife = true;
+    this.bloom = 0;
+    if (wid === 'knife') {
+      this.hasPrimary = false;
+      this.weapons = [new WeaponState('knife'), new WeaponState('knife'), new WeaponState('knife')];
+      this.slot = 2;
+    } else {
+      this.hasPrimary = true;
+      this.weapons = [new WeaponState(wid), new WeaponState(wid), new WeaponState('knife')];
+      this.slot = 0;
+    }
+    this.switchT = instant ? 0.06 : 0.18;
   }
 
   spawn(x: number, y: number): void {
@@ -209,11 +235,16 @@ export class Stickman implements Body {
     this.jetpackOverheated = false;
     this.hasPrimary = true;
     this.hasKnife = true;
-    this.grenades = this.kit.startFrags ?? 1;
-    this.smokeGrenades = this.kit.startSmokes ?? 1;
+    this.grenades = this.gunGame ? 0 : (this.kit.startFrags ?? 1);
+    this.smokeGrenades = this.gunGame ? 0 : (this.kit.startSmokes ?? 1);
     this.killStreak = 0;
     this.carryingFlag = 0;
-    this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
+    if (this.gunGame) {
+      this.shield = 0;
+      this.applyGunGameTier(this.gunTier, false);
+    } else {
+      this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
+    }
   }
 
   // ------------------------------------------------------------- geometry

@@ -28,7 +28,7 @@ import {
   type OnlineRoom,
 } from '../network/NetworkClient';
 import { SessionTracker } from '../services/analytics';
-import { persistOnlineMatchStats } from '../services/supabase';
+import { persistOnlineMatchStats, flushCloudProfileSync } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
 import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
@@ -169,7 +169,9 @@ export class Game {
   private localId = -1;
   private state: AppState = 'menu';
   private endedHandled = false;
-  private nextMatchCountdown = 0;
+  /** Wall-clock UTC epoch ms when the next online match launches (immune to background-tab RAF throttling). */
+  private nextMatchAt = 0;
+  private matchStartAnnounced = false;
   private hitstop = 0;
   private renderDirty = true;
 
@@ -581,9 +583,13 @@ export class Game {
     this.lastTime = performance.now();
     this.raf = requestAnimationFrame(this.loop);
 
-    // Keep host authoritative simulation ticking at 60 Hz even when the host tab is in the background
+    // Keep host authoritative simulation ticking at 60 Hz even when the host tab is in the background,
+    // and immediately sync wall-clock post-match countdown on tab refocus
     document.addEventListener('visibilitychange', () => {
       this.syncBackgroundHostTick();
+      if (!document.hidden && this.endedHandled && this.nextMatchAt > 0) {
+        this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
+      }
     });
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
   }
@@ -772,7 +778,8 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
-    this.nextMatchCountdown = 0;
+    this.nextMatchAt = 0;
+    this.matchStartAnnounced = false;
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = false;
@@ -952,7 +959,8 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
-    this.nextMatchCountdown = 0;
+    this.nextMatchAt = 0;
+    this.matchStartAnnounced = false;
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = this.localId < 0;
@@ -1020,7 +1028,8 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
-    this.nextMatchCountdown = 0;
+    this.nextMatchAt = 0;
+    this.matchStartAnnounced = false;
     this.matchNukes = 0;
     this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
@@ -1135,7 +1144,8 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
-    this.nextMatchCountdown = 0;
+    this.nextMatchAt = 0;
+    this.matchStartAnnounced = false;
     this.syncBackgroundHostTick();
     if (inMatch) {
       // Destination match is already live — match_started arrives right after spawn/spectate handoff
@@ -1219,7 +1229,8 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
-    this.nextMatchCountdown = 0;
+    this.nextMatchAt = 0;
+    this.matchStartAnnounced = false;
     this.syncBackgroundHostTick();
     this.state = 'menu';
     this.input.enabled = false;
@@ -1276,6 +1287,9 @@ export class Game {
     }
 
     this.syncCrosshair();
+    if (this.endedHandled && this.nextMatchAt > 0 && (this.netRole === 'host' || this.netRole === 'client')) {
+      this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
+    }
     this.render();
     this.raf = requestAnimationFrame(this.loop);
   };
@@ -1490,6 +1504,13 @@ export class Game {
       if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
+    // Trigger center-screen animated Match Start Banner + fighting-game announcer right when countdown ends
+    if (this.state === 'playing' && this.world.match.phase === 'live' && !this.matchStartAnnounced) {
+      this.matchStartAnnounced = true;
+      this.hud.showMatchStartBanner(this.world.mode, this.map.name);
+      this.audio.announceMode(this.world.mode);
+    }
+
     // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter waiting freeze)
     if (
       this.state === 'playing' &&
@@ -1591,7 +1612,25 @@ export class Game {
       this.tracker.onMatchEnd();
       this.audio.coin();
       const isOnline = this.netRole === 'host' || this.netRole === 'client';
-      this.nextMatchCountdown = isOnline ? ONLINE_NEXT_MATCH_SEC : 0;
+      if (isOnline) {
+        if (this.netRole === 'host') {
+          this.nextMatchAt = Date.now() + ONLINE_NEXT_MATCH_SEC * 1000;
+          this.world.nextMatchAt = this.nextMatchAt;
+          res.nextMatchAt = this.nextMatchAt;
+          this.net.sendWorldState(this.world.serializeNet());
+        } else {
+          this.nextMatchAt =
+            this.world.nextMatchAt > 0
+              ? this.world.nextMatchAt
+              : res.nextMatchAt && res.nextMatchAt > 0
+                ? res.nextMatchAt
+                : Date.now() + ONLINE_NEXT_MATCH_SEC * 1000;
+        }
+      } else {
+        this.nextMatchAt = 0;
+      }
+      const initialSecs = isOnline ? Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)) : 0;
+      const unlockedKits = this.profile.data.unlockedKits;
       this.hud.showEndOverlay(
         this.world,
         res,
@@ -1599,30 +1638,44 @@ export class Game {
         breakdown,
         {
           onPlayAgain: () => {
-            this.nextMatchCountdown = 0;
+            this.nextMatchAt = 0;
             if (this.netRole === 'host') this.startOnlineAsHost(false);
             else if (this.netRole === 'offline') this.startMatch(false);
             else this.toLobby();
           },
           onLobby: () => {
-            this.nextMatchCountdown = 0;
+            this.nextMatchAt = 0;
             this.toLobby();
           },
+          onQuickKitChange: isOnline
+            ? (kid: KitId) => {
+                if (!this.profile.hasKit(kid)) return;
+                this.profile.selectKit(kid);
+                void flushCloudProfileSync(this.profile);
+                if (this.net.inRoom) this.net.updateMember({ kit: kid });
+                this.audio.ui();
+              }
+            : undefined,
         },
         this.netRole,
-        isOnline ? ONLINE_NEXT_MATCH_SEC : 0,
+        initialSecs,
+        isOnline ? { current: this.profile.data.kit, unlocked: unlockedKits } : undefined,
       );
     }
 
-    // Automatic 10-second rematch countdown in online rooms (promotes non-ghost spectators on launch)
+    // Wall-clock 10-second rematch countdown in online rooms (tab-throttle proof; promotes non-ghost spectators)
     if (
       this.endedHandled &&
-      this.nextMatchCountdown > 0 &&
+      this.nextMatchAt > 0 &&
       (this.netRole === 'host' || this.netRole === 'client')
     ) {
-      this.nextMatchCountdown = Math.max(0, this.nextMatchCountdown - dt);
-      this.hud.updateEndCountdown(Math.ceil(this.nextMatchCountdown));
-      if (this.nextMatchCountdown <= 0 && this.netRole === 'host' && this.net.inRoom) {
+      if (this.netRole === 'client' && this.world.nextMatchAt > 0 && this.world.nextMatchAt !== this.nextMatchAt) {
+        this.nextMatchAt = this.world.nextMatchAt;
+      }
+      const secsLeft = Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000));
+      this.hud.updateEndCountdown(secsLeft);
+      if (Date.now() >= this.nextMatchAt && this.netRole === 'host' && this.net.inRoom) {
+        this.nextMatchAt = 0;
         this.startOnlineAsHost(false);
       }
     }
@@ -1814,6 +1867,13 @@ export class Game {
         if (e.shooterId === this.localId) {
           this.camera.kick(-Math.cos(e.angle), -Math.sin(e.angle), def.shake * 8);
           this.camera.shake(def.shake * 0.35);
+          // Subtle dry metallic warning click on the last ~25% (or <= 2) rounds of the magazine
+          if (shooter && !shooter.weapon.isMelee && shooter.weapon.def.mag > 0) {
+            const lowThresh = Math.max(2, Math.ceil(shooter.weapon.def.mag * 0.25));
+            if (shooter.weapon.ammo <= lowThresh) {
+              this.audio.lowAmmoClick(shooter.weapon.ammo / shooter.weapon.def.mag);
+            }
+          }
         }
         break;
       }
@@ -1914,8 +1974,25 @@ export class Game {
         break;
       }
       case 'reload':
-        if (e.id === this.localId) this.audio.reload();
+        if (e.id === this.localId) {
+          const lp = this.world.get(this.localId);
+          this.audio.reload(lp?.weapon.def.reload ?? 1.4, lp?.weapon.def.id);
+        }
         break;
+      case 'gungame': {
+        if (e.id === this.localId) {
+          const wName = WEAPONS[e.weaponId].name.toUpperCase();
+          if (e.delta > 0) {
+            this.audio.gunTierUp();
+            const finalTag = e.tier >= e.total - 1 ? 'FINAL TIER — ' : '';
+            this.hud.announceNuke(`⬆ ${finalTag}TIER ${e.tier + 1}/${e.total} • ${wName}`, false);
+          } else {
+            this.audio.gunTierDown();
+            this.hud.announceNuke(`⬇ HUMILIATED! DEMOTED TO TIER ${e.tier + 1}/${e.total} • ${wName}`, true);
+          }
+        }
+        break;
+      }
       case 'dryfire':
         if (e.id === this.localId) this.audio.dry();
         break;
@@ -2358,7 +2435,7 @@ export class Game {
     ctx.lineCap = 'round';
     for (const pr of this.world.projectiles) {
       const sp = pr.speed || 1;
-      const len = pr.weaponId === 'sniper' ? 58 : pr.weaponId === 'shotgun' ? 22 : 34;
+      const len = pr.weaponId === 'sniper' ? 58 : pr.weaponId === 'dmr' ? 46 : pr.weaponId === 'shotgun' ? 22 : 34;
       const tx = pr.x - (pr.vx / sp) * len;
       const ty = pr.y - (pr.vy / sp) * len;
       ctx.strokeStyle = pr.weaponId === 'sniper' ? 'rgba(220,248,255,0.95)' : 'rgba(255,220,130,0.92)';
