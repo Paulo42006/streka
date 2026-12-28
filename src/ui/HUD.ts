@@ -60,6 +60,8 @@ export class HUD {
   private nukeBannerText = '';
   private nukeBannerIncoming = false;
   private modalEl: HTMLElement | null = null;
+  private endCountdownEl: HTMLElement | null = null;
+  private lastEndCountdownShown = -1;
   private overlay: HTMLElement;
   private vigGrad: CanvasGradient | null = null;
   private vigW = 0;
@@ -370,18 +372,17 @@ export class HUD {
     this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
     this.setSpectateBackVisible(Boolean(!this.modalEl && !local && world.match.phase !== 'ended'));
 
-    const lmsWaiting =
+    const waitingForPlayers =
       world.match.phase === 'live' &&
-      world.mode === 'lms' &&
       world.players.filter((p) => !p.disconnected).length < 2;
-    if (lmsWaiting) {
-      const txt = 'WAITING FOR PLAYERS • NEED 2+ FIGHTERS FOR LMS';
+    if (waitingForPlayers) {
+      const txt = 'WAITING FOR PLAYERS • TIMER FROZEN AT 2:00 (NEED 2+ FIGHTERS)';
       ctx.save();
       ctx.font = '700 13px "Chakra Petch", sans-serif';
-      const bw = Math.max(380, ctx.measureText(txt).width + 32);
+      const bw = Math.max(410, ctx.measureText(txt).width + 32);
       const bh = 30;
       const bx = cssW / 2 - bw / 2;
-      const by = 88;
+      const by = world.mode === 'ctf' ? 108 : 88;
       ctx.fillStyle = 'rgba(18, 22, 32, 0.9)';
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeStyle = 'rgba(245, 185, 66, 0.72)';
@@ -1079,9 +1080,12 @@ export class HUD {
     localId: number,
     coins: CoinBreakdown,
     cb: EndOverlayCallbacks,
-    isOnlineClient = false,
+    netRole: 'offline' | 'host' | 'client' = 'offline',
+    autoNextSec = 0,
   ): void {
     this.hideModal();
+    const isOnline = netRole === 'host' || netRole === 'client';
+    const isOnlineClient = netRole === 'client';
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
 
@@ -1163,9 +1167,18 @@ export class HUD {
           <tbody>${rows}</tbody>
         </table>
         ${breakdownHtml}
+        ${
+          isOnline && autoNextSec > 0
+            ? `<div class="end-countdown-bar" data-end-countdown style="margin:6px 0 8px;padding:7px 12px;border-radius:6px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.45);color:#fde68a;font-family:var(--font-display);font-size:13px;font-weight:700;letter-spacing:0.1em;text-align:center;">NEXT MATCH IN ${autoNextSec}s...</div>`
+            : ''
+        }
         <div class="modal-actions">
-          <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">${isOnlineClient ? 'Leave Room' : 'Lobby'}</button>
-          <button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;" ${isOnlineClient ? 'disabled' : ''}>${isOnlineClient ? 'Waiting for Host...' : 'Play Again'}</button>
+          <button class="btn-secondary" data-act="lobby" style="flex:0 0 auto;padding:10px 18px;">${netRole === 'host' ? 'Return to Room' : isOnlineClient ? 'Back to Lobby' : 'Lobby'}</button>
+          ${
+            !isOnlineClient
+              ? `<button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;">${netRole === 'host' ? 'Start Now' : 'Play Again'}</button>`
+              : ''
+          }
         </div>
       </div>
     `;
@@ -1183,6 +1196,16 @@ export class HUD {
 
     this.overlay.appendChild(wrap);
     this.modalEl = wrap;
+    this.endCountdownEl = wrap.querySelector<HTMLElement>('[data-end-countdown]');
+    this.lastEndCountdownShown = autoNextSec;
+  }
+
+  updateEndCountdown(secsLeft: number): void {
+    if (!this.endCountdownEl) return;
+    const clamped = Math.max(0, Math.ceil(secsLeft));
+    if (clamped === this.lastEndCountdownShown) return;
+    this.lastEndCountdownShown = clamped;
+    this.endCountdownEl.textContent = clamped > 0 ? `NEXT MATCH IN ${clamped}s...` : 'STARTING NEXT MATCH...';
   }
 
   showPauseOverlay(
@@ -1193,13 +1216,13 @@ export class HUD {
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
     const lobbyLabel =
-      netRole === 'client' ? 'Leave Room' : netRole === 'host' ? 'End Match to Room' : 'Back to Lobby';
+      netRole === 'client' ? 'Leave Room' : netRole === 'host' ? 'Return to Room' : 'Back to Lobby';
     wrap.innerHTML = `
       <div class="modal-card" style="width:min(380px,90vw);text-align:center;">
         <div class="end-title gold" style="font-size:32px;">${netRole === 'offline' ? 'PAUSED' : 'MATCH MENU'}</div>
         <div class="modal-actions" style="flex-direction:column;gap:8px;margin-top:6px;">
           <button class="play-btn" data-act="resume" style="width:100%;padding:11px;font-size:17px;">Resume</button>
-          ${netRole !== 'client' ? '<button class="btn-secondary" data-act="restart" style="padding:10px;">Restart Round</button>' : ''}
+          ${netRole === 'offline' ? '<button class="btn-secondary" data-act="restart" style="padding:10px;">Restart Round</button>' : ''}
           <button class="btn-secondary" data-act="lobby" style="padding:10px;">${lobbyLabel}</button>
         </div>
       </div>
@@ -1225,6 +1248,8 @@ export class HUD {
       this.modalEl.remove();
       this.modalEl = null;
     }
+    this.endCountdownEl = null;
+    this.lastEndCountdownShown = -1;
   }
 }
 

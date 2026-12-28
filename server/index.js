@@ -762,8 +762,15 @@ io.on('connection', (socket) => {
     const wantSpectate = Boolean(payload?.spectate);
     const visibleCount = room.members.filter((m) => !m.ghost).length;
 
-    // Allow ANY player joining an in-progress room to choose SPECTATE or BACK TO LOBBY
-    if (room.inMatch && !wantSpectate) {
+    // Determine whether an in-progress match is currently frozen waiting for players (< 2 active fighters)
+    const botFighters = Array.isArray(room.matchInfo?.roster)
+      ? room.matchInfo.roster.filter((r) => r && r.isBot).length
+      : 0;
+    const activeHumanFighters = room.members.filter((m) => !m.ghost && !m.spectator).length;
+    const isWaitingFrozen = room.inMatch && botFighters + activeHumanFighters < 2;
+
+    // Reserve SPECTATE / BACK TO LOBBY strictly for already-active matches (>= 2 fighters running)
+    if (room.inMatch && !wantSpectate && !isWaitingFrozen) {
       if (typeof ack === 'function') {
         ack({ ok: true, inProgress: true, room: serializeRoom(room) });
       }
@@ -777,14 +784,16 @@ io.on('connection', (socket) => {
     }
 
     removeFromRoom(socket);
+    const autoSpawnNow = isWaitingFrozen && !wantSpectate;
     const member = {
       socketId: socket.id,
       name: String(payload?.name || 'Player_1').slice(0, 14),
       level: Math.max(1, Number(payload?.level) || 1),
       kit: String(payload?.kit || 'assault'),
       skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
-      ready: false,
-      spectator: wantSpectate || room.inMatch,
+      ready: autoSpawnNow ? true : false,
+      spectator: autoSpawnNow ? false : wantSpectate || room.inMatch,
+      liveSpawn: autoSpawnNow,
       joinedAt: Date.now(),
       joinOrder: nextJoinOrder++,
     };
@@ -795,10 +804,18 @@ io.on('connection', (socket) => {
       meta.kit = member.kit;
       meta.skin = member.skin;
     }
-    addMemberToRoom(socket, room, member, true, true);
+    addMemberToRoom(socket, room, member, true, !autoSpawnNow);
+    if (autoSpawnNow) {
+      // Spawn joiner directly as an active fighter to unfreeze the 2:00 match immediately
+      io.to(room.hostId).emit('host_spawn_midmatch', {
+        member: { ...member, isAdmin: isSocketAdmin(socket.id) },
+      });
+    }
 
     const dto = serializeRoom(room);
-    if (typeof ack === 'function') ack({ ok: true, room: dto, spectating: Boolean(member.spectator) });
+    if (typeof ack === 'function') {
+      ack({ ok: true, room: dto, spectating: Boolean(member.spectator), autoSpawning: autoSpawnNow });
+    }
   });
 
   // Host (or verified Admin) kicks a player from their Waiting Room / match

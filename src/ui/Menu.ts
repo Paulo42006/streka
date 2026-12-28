@@ -1294,6 +1294,10 @@ export class Menu {
       if (res.inProgress) {
         this.pendingSpectateRoom = res.room;
         this.roomMsg = `Room ${res.room.code} is currently in a match.`;
+      } else if (res.autoSpawning) {
+        this.roomChatLog = Array.isArray(res.room.chatLog) ? [...res.room.chatLog] : [];
+        this.waitingRoomOpen = false;
+        this.roomMsg = `Joining ${res.room.code} — spawning into match...`;
       } else {
         this.roomChatLog = Array.isArray(res.room.chatLog) ? [...res.room.chatLog] : [];
         this.waitingRoomOpen = true;

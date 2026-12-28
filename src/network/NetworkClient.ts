@@ -684,21 +684,25 @@ export class NetworkClient {
     kit: KitId;
     skin: SkinLoadout;
     spectate?: boolean;
-  }): Promise<{ room: OnlineRoom; inProgress: boolean }> {
+  }): Promise<{ room: OnlineRoom; inProgress: boolean; autoSpawning: boolean }> {
     const s = await this.ensureSocket();
     this.kickedSuppressUntil = 0;
     return new Promise((resolve, reject) => {
       s.emit(
         'join_room',
         payload,
-        (res: { ok: boolean; room?: OnlineRoom; inProgress?: boolean; error?: string }) => {
+        (res: { ok: boolean; room?: OnlineRoom; inProgress?: boolean; autoSpawning?: boolean; error?: string }) => {
           if (res?.ok && res.room) {
             if (!res.inProgress) {
               this.isGhostSpectating = false;
               this.room = res.room;
               this.syncWebRtcForRoom();
             }
-            resolve({ room: res.room, inProgress: Boolean(res.inProgress) });
+            resolve({
+              room: res.room,
+              inProgress: Boolean(res.inProgress),
+              autoSpawning: Boolean(res.autoSpawning),
+            });
           } else {
             reject(new Error(res?.error || 'Failed to join room.'));
           }

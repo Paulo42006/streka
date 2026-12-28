@@ -53,9 +53,10 @@ export class Match {
     }
 
     const activeFighters = world.players.filter((p) => !p.disconnected).length;
-    if (this.mode === 'lms' && activeFighters < 2) {
-      // Prevent instant solo LMS win/reward farming when bots are OFF and only 1 player is present
+    if (activeFighters < 2) {
+      // Hold timer frozen at 2:00 (120s) in ALL modes until at least 2 active fighters are present
       this.waitingForPlayers = true;
+      this.timeLeft = this.duration;
       return;
     }
     this.waitingForPlayers = false;

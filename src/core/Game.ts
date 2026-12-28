@@ -70,6 +70,8 @@ const XP_WIN_PVP = 75;
 const XP_WIN_BOT = 25;
 const XP_TIME_PER_30S = 5;
 
+const ONLINE_NEXT_MATCH_SEC = 10;
+
 /**
  * Top-level game runner: owns the canvas, fixed-timestep loop, FX/ragdolls,
  * audio, menu, HUD, and bot controllers.
@@ -167,6 +169,7 @@ export class Game {
   private localId = -1;
   private state: AppState = 'menu';
   private endedHandled = false;
+  private nextMatchCountdown = 0;
   private hitstop = 0;
   private renderDirty = true;
 
@@ -769,6 +772,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
+    this.nextMatchCountdown = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = false;
@@ -810,6 +814,7 @@ export class Game {
 
   private spawnMidmatchPlayer(member: OnlineMember): void {
     if (this.socketToPlayerId.has(member.socketId)) return;
+    const wasWaiting = this.world.match.waitingForPlayers;
     const isTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
     let team: TeamId = 0;
     if (isTeam) {
@@ -824,6 +829,19 @@ export class Game {
     this.socketToPlayerId.set(member.socketId, p.id);
     this.playerLevels.set(p.id, member.level);
     this.world.events.push({ type: 'spawn', id: p.id });
+
+    // If the match was frozen at 2:00 waiting for a 2nd fighter, unfreeze cleanly at full 2:00
+    if (wasWaiting && this.world.players.filter((pl) => !pl.disconnected).length >= 2) {
+      this.world.match.waitingForPlayers = false;
+      this.world.match.timeLeft = this.world.match.duration;
+      this.activePlaySec = 0;
+      for (const pl of this.world.players) {
+        if (!pl.disconnected && !pl.alive) {
+          const rsp = this.world.match.pickSpawn(this.world, pl);
+          pl.spawn(rsp.x, rsp.y);
+        }
+      }
+    }
 
     const entry: MatchRosterEntry = {
       id: p.id,
@@ -934,6 +952,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
+    this.nextMatchCountdown = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
     this.isSpectating = this.localId < 0;
@@ -1001,6 +1020,7 @@ export class Game {
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
+    this.nextMatchCountdown = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
@@ -1115,6 +1135,7 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
+    this.nextMatchCountdown = 0;
     this.syncBackgroundHostTick();
     if (inMatch) {
       // Destination match is already live — match_started arrives right after spawn/spectate handoff
@@ -1198,6 +1219,7 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
+    this.nextMatchCountdown = 0;
     this.syncBackgroundHostTick();
     this.state = 'menu';
     this.input.enabled = false;
@@ -1468,13 +1490,13 @@ export class Game {
       if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
-    // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter LMS waiting)
+    // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter waiting freeze)
     if (
       this.state === 'playing' &&
       this.world.match.phase === 'live' &&
       local &&
       !this.isSpectating &&
-      !(this.world.mode === 'lms' && this.world.players.filter((p) => !p.disconnected).length < 2)
+      this.world.players.filter((p) => !p.disconnected).length >= 2
     ) {
       this.activePlaySec += dt;
     }
@@ -1568,6 +1590,8 @@ export class Game {
       const breakdown = this.awardMatchRewards(local, res);
       this.tracker.onMatchEnd();
       this.audio.coin();
+      const isOnline = this.netRole === 'host' || this.netRole === 'client';
+      this.nextMatchCountdown = isOnline ? ONLINE_NEXT_MATCH_SEC : 0;
       this.hud.showEndOverlay(
         this.world,
         res,
@@ -1575,14 +1599,32 @@ export class Game {
         breakdown,
         {
           onPlayAgain: () => {
+            this.nextMatchCountdown = 0;
             if (this.netRole === 'host') this.startOnlineAsHost(false);
             else if (this.netRole === 'offline') this.startMatch(false);
             else this.toLobby();
           },
-          onLobby: () => this.toLobby(),
+          onLobby: () => {
+            this.nextMatchCountdown = 0;
+            this.toLobby();
+          },
         },
-        this.netRole === 'client',
+        this.netRole,
+        isOnline ? ONLINE_NEXT_MATCH_SEC : 0,
       );
+    }
+
+    // Automatic 10-second rematch countdown in online rooms (promotes non-ghost spectators on launch)
+    if (
+      this.endedHandled &&
+      this.nextMatchCountdown > 0 &&
+      (this.netRole === 'host' || this.netRole === 'client')
+    ) {
+      this.nextMatchCountdown = Math.max(0, this.nextMatchCountdown - dt);
+      this.hud.updateEndCountdown(Math.ceil(this.nextMatchCountdown));
+      if (this.nextMatchCountdown <= 0 && this.netRole === 'host' && this.net.inRoom) {
+        this.startOnlineAsHost(false);
+      }
     }
   }
 
