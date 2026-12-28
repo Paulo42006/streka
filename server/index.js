@@ -421,7 +421,13 @@ function resetRoomAfterMatch(room) {
   room.inMatch = false;
   room.matchInfo = null;
   for (const m of room.members) {
-    if (!m.stickySpectate) m.spectator = false;
+    // Only Admin Ghost Spectators stay permanently hidden/spectating; all regular spectators become active players
+    if (m.ghost) {
+      m.spectator = true;
+    } else {
+      m.spectator = false;
+      m.stickySpectate = false;
+    }
     m.ready = m.socketId === room.hostId;
   }
 }
@@ -945,13 +951,27 @@ io.on('connection', (socket) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || room.hostId !== socket.id) return;
     room.inMatch = true;
+    // Automatically clear spectating flag for every regular (non-ghost) spectator when a new match starts;
+    // keep Admin Ghost Spectators strictly hidden and spectating across match transitions.
+    for (const m of room.members) {
+      if (m.ghost) {
+        m.spectator = true;
+      } else {
+        m.spectator = false;
+        m.stickySpectate = false;
+      }
+    }
     const resolvedMap = String(payload?.resolvedMap || room.map);
     room.matchInfo = { resolvedMap, roster: payload?.roster || [] };
-    io.to(room.code).emit('match_started', {
-      room: serializeRoom(room),
-      resolvedMap,
-      roster: room.matchInfo.roster,
-    });
+    const dto = serializeRoom(room);
+    for (const m of room.members) {
+      io.to(m.socketId).emit('match_started', {
+        room: dto,
+        resolvedMap,
+        roster: room.matchInfo.roster,
+        ghost: Boolean(m.ghost),
+      });
+    }
     broadcastRoom(room);
   });
 
@@ -1154,7 +1174,7 @@ io.on('connection', (socket) => {
     );
     member.ghost = isGhost;
     member.spectator = isSpec;
-    member.stickySpectate = isSpec;
+    member.stickySpectate = isGhost;
 
     // Bridge hidden solo/bot room when Admin clicks GHOST or JOIN
     if (room.isHiddenSolo) {

@@ -48,16 +48,27 @@ const FIXED_DT = 1 / 60;
 const HOST_SNAPSHOT_HZ = 24;
 /** Max upstream non-host continuous input send rate when aim/held keys are changing. */
 const CLIENT_INPUT_HZ = 45;
-/** Harder-earned Strekas match payouts (crates cost 150 Strekas; ~4–7 rounds per crate). */
-const COIN_KILL = 6;
-const COIN_HS = 4;
-const COIN_WIN = 20;
-const COIN_MATCH = 8;
-const XP_KILL = 35;
-const XP_HS = 20;
+/**
+ * Skill-based Strekas & XP economy (crates cost 150 Strekas):
+ * - Time played: 1 Streka per 30 full active seconds (capped at 4 Strekas for 120s); 0 for spectators.
+ * - Combat kills & headshots drive the bulk of earnings; positive K/D (>= 3 kills) grants a tiered bonus.
+ * - Win bonus is modest and strictly requires a valid match (>= 2 fighters & >= 15s active play).
+ * - Solo bot-only matches use 50% combat/K/D rate and 0 win Strekas to prevent bot-farm exploits.
+ */
+const COIN_KILL = 10;
+const COIN_HS = 6;
+const COIN_WIN_PVP = 12;
+const COIN_TIME_PER_30S = 1;
+const COIN_TIME_MAX = 4;
+const BOT_ONLY_MULT = 0.5;
+const MIN_VALID_MATCH_SEC = 15;
+
+const XP_KILL = 55;
+const XP_HS = 35;
 const XP_PICKUP = 15;
-const XP_WIN = 100;
-const XP_MATCH = 30;
+const XP_WIN_PVP = 75;
+const XP_WIN_BOT = 25;
+const XP_TIME_PER_30S = 5;
 
 /**
  * Top-level game runner: owns the canvas, fixed-timestep loop, FX/ragdolls,
@@ -144,9 +155,12 @@ export class Game {
   private chat: Chat;
   private pickupXp = 0;
   private matchStartedAt = 0;
+  private activePlaySec = 0;
   private matchNukes = 0;
   private matchKitUsed: KitId = 'assault';
   private dropHintT = 7;
+  private isSpectating = false;
+  private isGhostSpectating = false;
 
   private world: World;
   private bots: BotController[] = [];
@@ -303,9 +317,9 @@ export class Game {
       onHostMigrated: ({ room, previousHostId, newHostId, newHostName, inMatch }) => {
         this.handleHostMigrated(room, previousHostId, newHostId, newHostName, inMatch);
       },
-      onMatchStarted: ({ room, resolvedMap, roster }) => {
+      onMatchStarted: ({ room, resolvedMap, roster, ghost }) => {
         if (!this.net.isHost) {
-          this.startOnlineAsClient(room, resolvedMap, roster);
+          this.startOnlineAsClient(room, resolvedMap, roster, Boolean(ghost));
         }
       },
       onWorldState: (snap) => {
@@ -754,8 +768,11 @@ export class Game {
     this.hud.hideModal();
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
+    this.activePlaySec = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
+    this.isSpectating = false;
+    this.isGhostSpectating = false;
     this.matchKitUsed = this.profile.data.kit;
     this.chat.clear();
     this.chat.setVisible(true);
@@ -858,7 +875,12 @@ export class Game {
     this.playerLevels.clear();
 
     const roster: MatchRosterEntry[] = [];
-    const activePlayers = room.players.filter((m) => !m.spectator);
+    // Promote all regular (non-ghost) spectators into active fighters on every new match start;
+    // server excludes Admin Ghost Spectators from `room.players`, keeping them hidden & spectating.
+    for (const m of room.players) {
+      if (m.spectator) m.spectator = false;
+    }
+    const activePlayers = room.players;
     const totalTarget = room.fillBots ? Math.max(6, activePlayers.length) : activePlayers.length;
     const isTeam = room.mode === 'tdm' || room.mode === 'ctf';
 
@@ -911,8 +933,11 @@ export class Game {
     this.spectateId = -1;
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
+    this.activePlaySec = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
+    this.isSpectating = this.localId < 0;
+    this.isGhostSpectating = false;
     const myHostMember = room.players.find((m) => m.socketId === this.net.socketId);
     this.matchKitUsed = myHostMember?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
@@ -933,7 +958,12 @@ export class Game {
     this.net.sendWorldState(world.serializeNet());
   }
 
-  private startOnlineAsClient(room: OnlineRoom, resolvedMap: World['map']['id'], roster: MatchRosterEntry[]): void {
+  private startOnlineAsClient(
+    room: OnlineRoom,
+    resolvedMap: World['map']['id'],
+    roster: MatchRosterEntry[],
+    ghost = false,
+  ): void {
     this.audio.unlock();
     this.netRole = 'client';
     this.clientFirstSnap = true;
@@ -960,29 +990,33 @@ export class Game {
       p.id = r.id;
       p.isAdmin = Boolean(r.isAdmin);
       this.playerLevels.set(r.id, r.level);
-      if (r.socketId === this.net.socketId) this.localId = r.id;
+      if (!ghost && r.socketId === this.net.socketId) this.localId = r.id;
     }
     this.activeRoster = roster;
+    this.isGhostSpectating = ghost;
+    this.isSpectating = ghost || this.localId < 0;
     world.start();
     this.world = world;
     this.spectateId = -1;
     this.pickupXp = 0;
     this.matchStartedAt = performance.now();
+    this.activePlaySec = 0;
     this.matchNukes = 0;
     this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
     this.matchKitUsed = myClientEntry?.kit ?? this.profile.data.kit;
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
+    this.hud.setSpectateBackVisible(this.isSpectating);
     this.tabHeld = false;
     this.menu.hide();
     this.hud.hideModal();
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     this.chat.setVisible(true);
     this.state = 'playing';
-    this.input.enabled = !this.adminPanel.isOpen;
+    this.input.enabled = !this.adminPanel.isOpen && !this.isSpectating;
     this.setMatchProtection(true);
-    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
+    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen && !this.isSpectating);
     this.tracker.onMatchStart(room.mode, resolvedMap, this.matchKitUsed);
     if (this.pendingMovedBanner) {
       const banner = this.pendingMovedBanner;
@@ -1079,6 +1113,8 @@ export class Game {
     this.net.closeHiddenSolo();
     this.soloBridged = false;
     this.netRole = 'offline';
+    this.isSpectating = false;
+    this.isGhostSpectating = false;
     this.syncBackgroundHostTick();
     if (inMatch) {
       // Destination match is already live — match_started arrives right after spawn/spectate handoff
@@ -1134,9 +1170,9 @@ export class Game {
   private resume(): void {
     this.hud.hideModal();
     this.state = 'playing';
-    this.input.enabled = !this.chat.typing;
+    this.input.enabled = !this.chat.typing && !this.adminPanel.isOpen && !this.isSpectating;
     this.setMatchProtection(true);
-    this.canvas.classList.add('playing');
+    this.canvas.classList.toggle('playing', !this.adminPanel.isOpen && !this.isSpectating);
     this.renderDirty = true;
   }
 
@@ -1160,6 +1196,8 @@ export class Game {
     this.net.closeHiddenSolo();
     this.soloBridged = false;
     this.netRole = 'offline';
+    this.isSpectating = false;
+    this.isGhostSpectating = false;
     this.syncBackgroundHostTick();
     this.state = 'menu';
     this.input.enabled = false;
@@ -1430,6 +1468,17 @@ export class Game {
       if (local && local.dropT > 0) this.dropHintT = 0;
     }
 
+    // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter LMS waiting)
+    if (
+      this.state === 'playing' &&
+      this.world.match.phase === 'live' &&
+      local &&
+      !this.isSpectating &&
+      !(this.world.mode === 'lms' && this.world.players.filter((p) => !p.disconnected).length < 2)
+    ) {
+      this.activePlaySec += dt;
+    }
+
     // Update FX & ragdolls
     if (this.map.hasLava) this.particles.lavaAmbient(this.map.lava, dt);
     this.particles.motes({ x: this.camera.left, y: this.camera.top, w: this.camera.viewW, h: this.camera.viewH }, dt);
@@ -1541,53 +1590,124 @@ export class Game {
     this.matchNukes++;
   }
 
+  private isBotOnlyMatch(): boolean {
+    return !this.world.players.some((p) => !p.isBot && p.id !== this.localId);
+  }
+
   private awardMatchRewards(local: Stickman | undefined, res: NonNullable<World['match']['result']>): CoinBreakdown {
-    const kills = local?.kills ?? 0;
-    const headshots = local?.headshots ?? 0;
-    const deaths = local?.deaths ?? 0;
-    const won =
-      !!local &&
+    // Pure spectators (including Ghost Spectators) earn 0 Strekas/XP/stats for the match
+    if (!local || this.isSpectating || this.isGhostSpectating) {
+      return {
+        spectated: true,
+        activeSec: 0,
+        timeCoins: 0,
+        kills: 0,
+        killCoins: 0,
+        headshots: 0,
+        headshotCoins: 0,
+        kdRatio: 0,
+        kdBonus: 0,
+        winBonus: 0,
+        total: 0,
+        xpEarned: 0,
+      };
+    }
+
+    const kills = local.kills;
+    const headshots = local.headshots;
+    const deaths = local.deaths;
+    const kdRatio = kills / Math.max(1, deaths);
+    const activeSec = Math.max(0, Math.floor(this.activePlaySec));
+    const totalFighters = this.world.players.length;
+    const isBotOnly = this.isBotOnlyMatch();
+    const combatMult = isBotOnly ? BOT_ONLY_MULT : 1;
+
+    const tooFewFighters = totalFighters < 2 || Boolean(res.invalidMatch);
+    const tooShort = activeSec < MIN_VALID_MATCH_SEC;
+    const isValidMatch = !tooFewFighters && !tooShort;
+
+    const rawWon =
       !res.draw &&
       (((res.mode === 'tdm' || res.mode === 'ctf') && res.winnerTeam === local.team) ||
         (res.mode !== 'tdm' && res.mode !== 'ctf' && res.winnerId === local.id));
-    const killCoins = kills * COIN_KILL;
-    const headshotCoins = headshots * COIN_HS;
-    const winBonus = won ? COIN_WIN : 0;
-    const participation = COIN_MATCH;
-    const total = killCoins + headshotCoins + winBonus + participation;
+    const won = isValidMatch && rawWon;
 
-    const xpEarned = kills * XP_KILL + headshots * XP_HS + this.pickupXp + (won ? XP_WIN : 0) + XP_MATCH;
-    const xpRes = this.profile.addXp(xpEarned);
-    this.profile.addCoins(total);
+    // 1. Minimal time-based participation: 1 Streka per 30 full active seconds (capped at 4 for 120s)
+    const timeBlocks = isValidMatch ? Math.min(COIN_TIME_MAX, Math.floor(activeSec / 30)) : 0;
+    const timeCoins = timeBlocks * COIN_TIME_PER_30S;
 
-    const durationSec =
-      this.matchStartedAt > 0
-        ? Math.max(1, Math.round((performance.now() - this.matchStartedAt) / 1000))
-        : 120;
+    // 2. Skill-based combat payouts (blocked entirely when < 2 fighters)
+    const killCoins = tooFewFighters ? 0 : Math.round(kills * COIN_KILL * combatMult);
+    const headshotCoins = tooFewFighters ? 0 : Math.round(headshots * COIN_HS * combatMult);
+
+    // 3. Tiered K/D performance bonus (valid match + at least 3 kills + positive K/D >= 1.5)
+    let baseKdCoins = 0;
+    let baseKdXp = 0;
+    if (isValidMatch && kills >= 3) {
+      if (kdRatio >= 3.0) {
+        baseKdCoins = 24;
+        baseKdXp = 120;
+      } else if (kdRatio >= 2.0) {
+        baseKdCoins = 16;
+        baseKdXp = 80;
+      } else if (kdRatio >= 1.5) {
+        baseKdCoins = 8;
+        baseKdXp = 45;
+      }
+    }
+    const kdBonus = Math.round(baseKdCoins * combatMult);
+    const kdXp = Math.round(baseKdXp * combatMult);
+
+    // 4. Modest conditional win bonus (online human matches only; 0 Strekas in bot-only matches)
+    const winBonus = won && !isBotOnly ? COIN_WIN_PVP : 0;
+    const winXp = won ? (isBotOnly ? XP_WIN_BOT : XP_WIN_PVP) : 0;
+
+    const total = tooFewFighters ? 0 : timeCoins + killCoins + headshotCoins + kdBonus + winBonus;
+    const xpEarned = tooFewFighters
+      ? 0
+      : Math.round((kills * XP_KILL + headshots * XP_HS) * combatMult) +
+        kdXp +
+        winXp +
+        timeBlocks * XP_TIME_PER_30S +
+        this.pickupXp;
+
+    let newLevel = this.profile.level;
+    let levelsGained = 0;
+    if (xpEarned > 0) {
+      const xpRes = this.profile.addXp(xpEarned);
+      newLevel = xpRes.newLevel;
+      levelsGained = xpRes.levelsGained;
+    }
+    if (total > 0) {
+      this.profile.addCoins(total);
+    }
+
+    const durationSec = Math.max(1, activeSec > 0 ? activeSec : Math.round((performance.now() - this.matchStartedAt) / 1000));
     const isOnlineMatch = this.netRole === 'host' || this.netRole === 'client';
     const isLoggedIn = !this.profile.isGuest && Boolean(this.profile.userId);
 
-    // For logged-in accounts, online matches persist authoritative combat stats to Supabase.
-    // Guests accumulate stats in memory only (Profile.save() skips persistence when isGuest = true).
-    if (isOnlineMatch || !isLoggedIn) {
-      this.profile.data.stats.matches++;
-      this.profile.data.stats.kills += kills;
-      this.profile.data.stats.deaths += deaths;
-      this.profile.data.stats.headshots += headshots;
-      if (won) this.profile.data.stats.wins++;
-      this.profile.recordKitPlay(this.matchKitUsed, durationSec, this.matchNukes);
-    }
+    // Never record empty/solo (<2 fighter) matches or invalid wins into profile or Supabase
+    if (!tooFewFighters) {
+      if (isOnlineMatch || !isLoggedIn) {
+        if (isValidMatch) this.profile.data.stats.matches++;
+        this.profile.data.stats.kills += kills;
+        this.profile.data.stats.deaths += deaths;
+        this.profile.data.stats.headshots += headshots;
+        if (won) this.profile.data.stats.wins++;
+        this.profile.recordKitPlay(this.matchKitUsed, durationSec, this.matchNukes);
+      }
 
-    if (isOnlineMatch && isLoggedIn) {
-      void persistOnlineMatchStats(this.profile, {
-        kills,
-        deaths,
-        headshots,
-        nukes: this.matchNukes,
-        timePlayedSec: durationSec,
-        kit: this.matchKitUsed,
-        won,
-      });
+      if (isOnlineMatch && isLoggedIn && (isValidMatch || kills > 0 || deaths > 0)) {
+        void persistOnlineMatchStats(this.profile, {
+          kills,
+          deaths,
+          headshots,
+          nukes: this.matchNukes,
+          timePlayedSec: durationSec,
+          kit: this.matchKitUsed,
+          won,
+        });
+      }
     }
 
     // Occasional bot GG message in chat at round end
@@ -1601,17 +1721,28 @@ export class Game {
       });
     }
 
+    const invalidReason = tooFewFighters
+      ? 'Need 2+ fighters for match rewards & wins'
+      : tooShort
+        ? 'Under 15s played — time, K/D & win bonuses disabled'
+        : undefined;
+
     return {
+      invalidReason,
+      isBotOnly,
+      activeSec,
+      timeCoins,
       kills,
       killCoins,
       headshots,
       headshotCoins,
+      kdRatio,
+      kdBonus,
       winBonus,
-      participation,
       total,
       xpEarned,
-      newLevel: xpRes.newLevel,
-      levelsGained: xpRes.levelsGained,
+      newLevel,
+      levelsGained,
     };
   }
 
@@ -1719,10 +1850,13 @@ export class Game {
           if (e.headshot) this.audio.hit(true, 0.9);
           this.camera.shake(e.headshot ? 0.36 : 0.28);
           this.hitstop = Math.max(this.hitstop, e.headshot ? 0.062 : 0.03);
+          const popMult = this.isBotOnlyMatch() ? BOT_ONLY_MULT : 1;
+          const popKill = Math.round(COIN_KILL * popMult);
+          const popHs = Math.round((COIN_KILL + COIN_HS) * popMult);
           this.particles.text(
             victim.x,
             victim.y - 58,
-            e.headshot ? `+${COIN_KILL + COIN_HS} HEADSHOT!` : `+${COIN_KILL} KILL`,
+            e.headshot ? `+${popHs} HEADSHOT!` : `+${popKill} KILL`,
             e.headshot ? '#ff3b47' : '#f5b942',
             true,
           );

@@ -19,12 +19,18 @@ export interface KillFeedEntry {
 }
 
 export interface CoinBreakdown {
+  spectated?: boolean;
+  invalidReason?: string;
+  isBotOnly?: boolean;
+  activeSec: number;
+  timeCoins: number;
   kills: number;
   killCoins: number;
   headshots: number;
   headshotCoins: number;
+  kdRatio: number;
+  kdBonus: number;
   winBonus: number;
-  participation: number;
   total: number;
   xpEarned?: number;
   newLevel?: number;
@@ -364,6 +370,30 @@ export class HUD {
     this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
     this.setSpectateBackVisible(Boolean(!this.modalEl && !local && world.match.phase !== 'ended'));
 
+    const lmsWaiting =
+      world.match.phase === 'live' &&
+      world.mode === 'lms' &&
+      world.players.filter((p) => !p.disconnected).length < 2;
+    if (lmsWaiting) {
+      const txt = 'WAITING FOR PLAYERS • NEED 2+ FIGHTERS FOR LMS';
+      ctx.save();
+      ctx.font = '700 13px "Chakra Petch", sans-serif';
+      const bw = Math.max(380, ctx.measureText(txt).width + 32);
+      const bh = 30;
+      const bx = cssW / 2 - bw / 2;
+      const by = 88;
+      ctx.fillStyle = 'rgba(18, 22, 32, 0.9)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = 'rgba(245, 185, 66, 0.72)';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#fde68a';
+      ctx.fillText(txt, cssW / 2, by + bh / 2 + 0.5);
+      ctx.restore();
+    }
+
     if (this.nukeBannerT > 0) {
       const a = Math.min(1, this.nukeBannerT * 2.2);
       ctx.save();
@@ -562,13 +592,15 @@ export class HUD {
       ctx.textAlign = 'center';
       ctx.fillText(`LEADER: ${leader ? `${leader.name} (${leader.kills})` : '—'}   •   YOU: ${mine}`, cx, ty + th + 13);
     } else {
-      const alive = world.players.filter((p) => p.alive).length;
+      const activeTotal = world.players.filter((p) => !p.disconnected).length;
+      const alive = world.players.filter((p) => p.alive && !p.disconnected).length;
+      const waiting = activeTotal < 2;
       ctx.fillStyle = 'rgba(12,14,19,0.82)';
-      ctx.fillRect(cx - 72, ty + th + 2, 144, 22);
-      ctx.font = '700 13px "Chakra Petch", sans-serif';
-      ctx.fillStyle = alive <= 2 ? '#ff5c5c' : '#e8eaee';
+      ctx.fillRect(cx - 88, ty + th + 2, 176, 22);
+      ctx.font = '700 12.5px "Chakra Petch", sans-serif';
+      ctx.fillStyle = waiting ? '#f5b942' : alive <= 2 ? '#ff5c5c' : '#e8eaee';
       ctx.textAlign = 'center';
-      ctx.fillText(`${alive} ALIVE`, cx, ty + th + 13);
+      ctx.fillText(waiting ? 'WAITING FOR PLAYERS' : `${alive} ALIVE`, cx, ty + th + 13);
     }
 
     ctx.restore();
@@ -1083,6 +1115,27 @@ export class HUD {
           ? 'FREE-FOR-ALL'
           : 'LAST MAN STANDING';
 
+    const breakdownHtml = coins.spectated
+      ? `<div class="coin-breakdown">
+          <span style="color:#94a3b8;">SPECTATED — 0 match rewards (you will auto-join as a player next match)</span>
+          <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} +0 STREKAS</span>
+        </div>`
+      : `<div class="coin-breakdown">
+          <span>Time Played (${coins.activeSec}s) <b>+${coins.timeCoins}</b></span>
+          <span>Kills (${coins.kills}) <b>+${coins.killCoins}</b></span>
+          <span>Headshots (${coins.headshots}) <b>+${coins.headshotCoins}</b></span>
+          <span>K/D Bonus (${coins.kdRatio.toFixed(2)}) <b>+${coins.kdBonus}</b></span>
+          <span>Win Bonus <b>+${coins.winBonus}</b></span>
+          ${coins.xpEarned ? `<span>XP <b style="color:#60a5fa">+${coins.xpEarned}${coins.levelsGained ? ` (LV. ${coins.newLevel}!)` : ''}</b></span>` : ''}
+          <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
+        </div>${
+          coins.invalidReason
+            ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11.5px;color:#fbbf24;text-align:center;">${escapeHtml(coins.invalidReason)}</div>`
+            : coins.isBotOnly
+              ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% combat rate • Play online PvP for full Strekas &amp; Win Bonus)</div>`
+              : ''
+        }`;
+
     wrap.innerHTML = `
       <div class="modal-card">
         <div class="end-banner">
@@ -1109,14 +1162,7 @@ export class HUD {
           </thead>
           <tbody>${rows}</tbody>
         </table>
-        <div class="coin-breakdown">
-          <span>Kills (${coins.kills}) <b>+${coins.killCoins}</b></span>
-          <span>Headshots (${coins.headshots}) <b>+${coins.headshotCoins}</b></span>
-          ${coins.winBonus > 0 ? `<span>Win Bonus <b>+${coins.winBonus}</b></span>` : ''}
-          <span>Match <b>+${coins.participation}</b></span>
-          ${coins.xpEarned ? `<span>XP <b style="color:#60a5fa">+${coins.xpEarned}${coins.levelsGained ? ` (LV. ${coins.newLevel}!)` : ''}</b></span>` : ''}
-          <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
-        </div>
+        ${breakdownHtml}
         <div class="modal-actions">
           <button class="btn-secondary" data-act="lobby" style="flex:0 0 130px;">${isOnlineClient ? 'Leave Room' : 'Lobby'}</button>
           <button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;" ${isOnlineClient ? 'disabled' : ''}>${isOnlineClient ? 'Waiting for Host...' : 'Play Again'}</button>

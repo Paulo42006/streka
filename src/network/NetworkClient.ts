@@ -397,6 +397,7 @@ export class NetworkClient {
         this.rtc.closeAll();
         this.p2pPingMs = 0;
       } else {
+        this.isGhostSpectating = false;
         this.syncWebRtcForRoom();
       }
       this.handlers.onMatchStarted?.(data);

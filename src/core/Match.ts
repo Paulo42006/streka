@@ -12,6 +12,7 @@ export interface MatchResult {
   winnerId: number; // ffa / lms (-1 if none)
   title: string;
   mvpId: number;
+  invalidMatch?: boolean;
 }
 
 export const ROUND_TIME: MatchDuration = 120;
@@ -26,6 +27,7 @@ export class Match {
   timeLeft: number;
   teamScore: Record<1 | 2, number> = { 1: 0, 2: 0 };
   result: MatchResult | null = null;
+  waitingForPlayers = false;
   endT = 0;
   round = 1;
 
@@ -49,6 +51,15 @@ export class Match {
       this.endT += dt;
       return;
     }
+
+    const activeFighters = world.players.filter((p) => !p.disconnected).length;
+    if (this.mode === 'lms' && activeFighters < 2) {
+      // Prevent instant solo LMS win/reward farming when bots are OFF and only 1 player is present
+      this.waitingForPlayers = true;
+      return;
+    }
+    this.waitingForPlayers = false;
+
     this.timeLeft -= dt;
 
     if (this.mode !== 'lms') {
@@ -62,7 +73,7 @@ export class Match {
         }
       }
     } else {
-      const alive = world.players.filter((p) => p.alive);
+      const alive = world.players.filter((p) => p.alive && !p.disconnected);
       if (alive.length <= 1) {
         this.end(world);
         return;
@@ -140,8 +151,21 @@ export class Match {
 
   private end(world: World): void {
     this.phase = 'ended';
+    this.waitingForPlayers = false;
     this.endT = 0;
     const players = world.players;
+    if (players.length < 2) {
+      this.result = {
+        mode: this.mode,
+        draw: true,
+        winnerTeam: 0,
+        winnerId: -1,
+        title: 'WAITING FOR PLAYERS',
+        mvpId: -1,
+        invalidMatch: true,
+      };
+      return;
+    }
     const byPerf = [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
     const mvp = byPerf[0];
     let res: MatchResult;
