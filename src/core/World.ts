@@ -418,14 +418,14 @@ export class World {
       p.updateWeapons(dt, this.emit);
       if (live) {
         this.handleCombat(p, cmd);
-        // Flamethrower burn DoT tick (5 dmg every 0.35s for ~2.0s)
+        // Flamethrower burn DoT tick (8 dmg every 0.30s over 2.4s = ~64 total burn damage)
         if (p.burnT > 0 && p.alive) {
           p.burnT = Math.max(0, p.burnT - dt);
           p.burnTickT -= dt;
           if (p.burnTickT <= 0) {
-            p.burnTickT = 0.35;
+            p.burnTickT = 0.3;
             if (p.spawnProtect <= 0) {
-              this.damage(p, 5, p.burnAttackerId, 'flamer', false, 0, -0.5, p.x, p.y - 26, p.x, p.y - 18);
+              this.damage(p, 8, p.burnAttackerId, 'flamer', false, 0, -0.5, p.x, p.y - 26, p.x, p.y - 18);
             }
           }
         }
@@ -1788,8 +1788,8 @@ export class World {
         } else if (isFlamer) {
           if (!pr.hitIds) pr.hitIds = new Set();
           pr.hitIds.add(hitVictim.id);
-          hitVictim.burnT = 2.0;
-          if (hitVictim.burnTickT <= 0) hitVictim.burnTickT = 0.35;
+          hitVictim.burnT = 2.4;
+          if (hitVictim.burnTickT <= 0) hitVictim.burnTickT = 0.3;
           hitVictim.burnAttackerId = pr.ownerId;
           this.damage(hitVictim, pr.damage(), pr.ownerId, 'flamer', false, dirX, dirY, hx, hy, fromX, fromY);
           pr.px = x0;

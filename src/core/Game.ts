@@ -2788,15 +2788,15 @@ export class Game {
       }
       if (pr.weaponId === 'flamer') {
         const lifeN = Math.min(1, pr.traveled / Math.max(1, pr.def.range));
-        const r = 6 + lifeN * 14;
-        ctx.globalAlpha = Math.max(0.18, 0.85 * (1 - lifeN * 0.72));
+        const r = 7 + lifeN * 18;
+        ctx.globalAlpha = Math.max(0.22, 0.88 * (1 - lifeN * 0.66));
         ctx.fillStyle = lifeN > 0.55 ? '#ef4444' : '#f97316';
         ctx.beginPath();
         ctx.arc(pr.x, pr.y, r, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#fef08a';
         ctx.beginPath();
-        ctx.arc(pr.x, pr.y, r * 0.48, 0, Math.PI * 2);
+        ctx.arc(pr.x, pr.y, r * 0.5, 0, Math.PI * 2);
         ctx.fill();
         ctx.globalAlpha = 1;
         continue;

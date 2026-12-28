@@ -349,7 +349,7 @@ export class BotController {
 
   // ============================================================ combat move
   private preferredRange(bot: Stickman): [number, number] {
-    if (bot.weapon.def.id === 'flamer') return [50, 210];
+    if (bot.weapon.def.id === 'flamer') return [70, 390];
     if (bot.weapon.def.id === 'gl') return [200, 520];
     if (bot.weapon.def.id === 'rpg') return [260, 680];
     if (bot.gunGame) {

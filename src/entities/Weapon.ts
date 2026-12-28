@@ -130,10 +130,10 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     grip: 10, fore: 13, muzzle: 29, moveMult: 0.85, shake: 0.36, powerWeapon: true, splashRadius: 132, selfDamageMult: 0.45,
   },
   flamer: {
-    ...base, id: 'flamer', name: 'Flamethrower', kind: 'flamer', damage: 8, headMult: 1, interval: 0.055, auto: true,
-    mag: 100, reserve: 0, reload: 0, draw: 0.42, spread: 0.145, moveSpread: 0.04, bloom: 0, maxBloom: 0,
-    speed: 640, range: 268, falloffStart: 150, falloffEnd: 268, falloffMin: 0.65, knockback: 18, killForce: 520,
-    grip: 10, fore: 14, muzzle: 34, moveMult: 0.86, shake: 0.06, powerWeapon: true, selfDamageMult: 0,
+    ...base, id: 'flamer', name: 'Flamethrower', kind: 'flamer', damage: 14, headMult: 1, interval: 0.055, auto: true,
+    mag: 100, reserve: 0, reload: 0, draw: 0.42, spread: 0.16, moveSpread: 0.04, bloom: 0, maxBloom: 0,
+    speed: 960, range: 440, falloffStart: 260, falloffEnd: 440, falloffMin: 0.72, knockback: 22, killForce: 620,
+    grip: 10, fore: 14, muzzle: 34, moveMult: 1.04, shake: 0.07, powerWeapon: true, selfDamageMult: 0,
   },
   rpg: {
     ...base, id: 'rpg', name: 'Rocket Launcher', kind: 'launcher', damage: 105, headMult: 1, interval: 1.25,
