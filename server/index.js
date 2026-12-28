@@ -77,6 +77,29 @@ function detectSocketSource(socket) {
   return 'web';
 }
 
+function isSocketAdmin(socketId) {
+  if (!ADMIN_USER_ID) return false;
+  const ident = socketIdentity.get(socketId);
+  return Boolean(ident && String(ident.userId).toLowerCase() === ADMIN_USER_ID);
+}
+
+function pushRoomChat(room, msg) {
+  if (!room.chatLog) room.chatLog = [];
+  const entry = {
+    level: Math.max(0, Number(msg.level) || 0),
+    author: String(msg.author || 'SYSTEM').slice(0, 20),
+    text: String(msg.text || '').slice(0, 140),
+    system: Boolean(msg.system),
+    isAdmin: Boolean(msg.isAdmin),
+    color: msg.color || undefined,
+    at: Date.now(),
+  };
+  room.chatLog.push(entry);
+  if (room.chatLog.length > 30) room.chatLog.shift();
+  io.to(room.code).emit('chat_message', entry);
+  return entry;
+}
+
 function buildAdminStats() {
   const roomList = [...rooms.values()].map((r) => ({
     code: r.code,
@@ -84,7 +107,9 @@ function buildAdminStats() {
     map: r.map,
     duration: r.duration || 60,
     inMatch: r.inMatch,
+    isHiddenSolo: Boolean(r.isHiddenSolo),
     fillBots: r.fillBots,
+    chatLog: (r.chatLog || []).slice(-20),
     players: r.members.map((m) => {
       const ident = socketIdentity.get(m.socketId);
       const meta = clientMeta.get(m.socketId);
@@ -93,13 +118,16 @@ function buildAdminStats() {
         userId: ident?.userId ?? null,
         callsign: m.name,
         isGuest: !ident,
+        isAdmin: isSocketAdmin(m.socketId),
         level: m.level,
         ping: m.ping || meta?.ping || 0,
         kit: m.kit,
         kills: m.kills ?? 0,
         hp: typeof m.hp === 'number' ? m.hp : null,
         isHost: m.socketId === r.hostId,
+        ready: Boolean(m.ready),
         spectator: Boolean(m.spectator),
+        ghost: Boolean(m.ghost),
       };
     }),
   }));
@@ -113,7 +141,7 @@ function buildAdminStats() {
     const member = room ? room.members.find((m) => m.socketId === sock.id) : null;
     const userId = ident?.userId ?? null;
     const isGuest = !ident;
-    const isAdmin = Boolean(ADMIN_USER_ID && userId && userId.toLowerCase() === ADMIN_USER_ID);
+    const isAdmin = isSocketAdmin(sock.id);
     const callsign =
       member?.name ||
       ident?.username ||
@@ -130,6 +158,7 @@ function buildAdminStats() {
       ping: member?.ping || meta?.ping || 0,
       status: room ? 'IN_ROOM' : 'LOBBY',
       roomCode: room ? room.code : null,
+      isHiddenSolo: Boolean(room?.isHiddenSolo),
     });
   }
 
@@ -273,40 +302,47 @@ function serializeRoom(room) {
     duration: room.duration || 60,
     fillBots: room.fillBots,
     inMatch: room.inMatch,
-    players: room.members.map((m) => ({
-      socketId: m.socketId,
-      name: m.name,
-      level: m.level,
-      kit: m.kit,
-      skin: m.skin,
-      ready: m.ready,
-      isHost: m.socketId === room.hostId,
-      spectator: Boolean(m.spectator),
-    })),
+    isHiddenSolo: Boolean(room.isHiddenSolo),
+    chatLog: (room.chatLog || []).slice(-25),
+    // Ghost spectators are completely invisible to regular room members & scoreboards
+    players: room.members
+      .filter((m) => !m.ghost)
+      .map((m) => ({
+        socketId: m.socketId,
+        name: m.name,
+        level: m.level,
+        kit: m.kit,
+        skin: m.skin,
+        ready: Boolean(m.ready),
+        isHost: m.socketId === room.hostId,
+        isAdmin: isSocketAdmin(m.socketId),
+        spectator: Boolean(m.spectator),
+      })),
   };
 }
 
 function broadcastRoom(room) {
+  if (room.isHiddenSolo) return;
   io.to(room.code).emit('room_update', serializeRoom(room));
 }
 
-/** Adds a member to a room (admin paths bypass code/lock/cap). Mid-match joiners spectate the live match. */
-function addMemberToRoom(sock, room, member, announce = true) {
-  if (room.inMatch) member.spectator = true;
+/** Adds a member to a room (admin paths bypass code/lock/cap). Mid-match joiners spectate unless spawning live. */
+function addMemberToRoom(sock, room, member, announce = true, emitMatchImmediately = true) {
+  if (room.inMatch && !member.liveSpawn) member.spectator = true;
   room.members.push(member);
   sock.data.roomCode = room.code;
   sock.join(room.code);
-  if (announce) {
-    io.to(room.code).emit('chat_message', {
+  if (announce && !member.ghost) {
+    pushRoomChat(room, {
       level: 0,
       author: 'SYSTEM',
-      text: `${member.name} [Lv. ${member.level}] joined the room.`,
+      text: `${member.name} [Lv. ${member.level}] ${member.spectator ? 'started spectating' : 'joined the room'}.`,
       system: true,
     });
   }
-  broadcastRoom(room);
-  if (room.inMatch && room.matchInfo) {
-    sock.emit('match_started', { room: serializeRoom(room), ...room.matchInfo });
+  if (!member.ghost) broadcastRoom(room);
+  if (emitMatchImmediately && room.inMatch && room.matchInfo) {
+    sock.emit('match_started', { room: serializeRoom(room), ...room.matchInfo, ghost: Boolean(member.ghost) });
   }
 }
 
@@ -315,17 +351,18 @@ function resetRoomAfterMatch(room) {
   room.matchInfo = null;
   for (const m of room.members) {
     if (!m.stickySpectate) m.spectator = false;
+    m.ready = m.socketId === room.hostId;
   }
 }
 
-function sanitizeMember(socket, payload, fallbackName) {
+function sanitizeMember(socket, payload, fallbackName, defaultReady = true) {
   return {
     socketId: socket.id,
     name: String(payload?.name || fallbackName || 'Player_1').slice(0, 14),
     level: Math.max(1, Number(payload?.level) || 1),
     kit: String(payload?.kit || 'assault'),
     skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
-    ready: true,
+    ready: Boolean(defaultReady),
   };
 }
 
@@ -342,33 +379,74 @@ function removeFromRoom(socket, reason = 'left') {
   const wasHost = room.hostId === socket.id;
   room.members = room.members.filter((m) => m.socketId !== socket.id);
 
+  // If a ghost leaves a room, vanish completely silently (and stop solo bridge if no observers remain)
+  if (member?.ghost) {
+    if (room.isHiddenSolo && room.bridged && room.members.length <= 1) {
+      room.bridged = false;
+      io.to(room.hostId).emit('solo_bridge_stop');
+    }
+    if (room.members.length === 0) rooms.delete(code);
+    return;
+  }
+
   if (room.members.length === 0) {
     rooms.delete(code);
+    return;
+  }
+
+  // If the solo host closes/disconnects a hidden solo room, notify any bridged ghosts and delete the room
+  if (wasHost && room.isHiddenSolo) {
+    rooms.delete(code);
+    io.to(code).emit('match_aborted', { reason: 'Solo player ended their match.' });
+    for (const m of room.members) {
+      const s = io.sockets.sockets.get(m.socketId);
+      if (s) {
+        s.data.roomCode = null;
+        s.leave(code);
+      }
+    }
+    return;
+  }
+
+  // Never transfer host to a ghost spectator
+  const visibleMembers = room.members.filter((m) => !m.ghost);
+  if (visibleMembers.length === 0) {
+    rooms.delete(code);
+    io.to(code).emit('match_aborted', { reason: 'All players left the room.' });
+    for (const m of room.members) {
+      const s = io.sockets.sockets.get(m.socketId);
+      if (s) {
+        s.data.roomCode = null;
+        s.leave(code);
+      }
+    }
     return;
   }
 
   if (wasHost && room.inMatch) {
     // Host was running the active match simulation; cleanly return remaining players to room lobby
     resetRoomAfterMatch(room);
-    room.hostId = room.members[0].socketId;
+    room.hostId = visibleMembers[0].socketId;
+    visibleMembers[0].ready = true;
     io.to(code).emit('match_aborted', { reason: 'Host disconnected. Returned to room lobby.' });
     broadcastRoom(room);
     return;
   }
 
   if (wasHost) {
-    room.hostId = room.members[0].socketId;
+    room.hostId = visibleMembers[0].socketId;
+    visibleMembers[0].ready = true;
   }
 
   if (member) {
-    io.to(code).emit('chat_message', {
+    pushRoomChat(room, {
       level: 0,
       author: 'SYSTEM',
       text: `${member.name} ${
         reason === 'disconnect'
           ? 'disconnected'
           : reason === 'kicked'
-            ? 'was removed by an admin'
+            ? 'was kicked from the room'
             : reason === 'moved'
               ? 'was moved to another room'
               : 'left the room'
@@ -441,7 +519,17 @@ io.on('connection', (socket) => {
     const meta = clientMeta.get(socket.id);
     if (meta) {
       meta.callsign = username;
+      if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
       if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
+    }
+    const activeRoom = rooms.get(socket.data.roomCode);
+    if (activeRoom && !activeRoom.isHiddenSolo) {
+      const m = activeRoom.members.find((x) => x.socketId === socket.id);
+      if (m) {
+        m.name = username;
+        if (payload?.level) m.level = Math.max(1, Number(payload.level) || 1);
+        broadcastRoom(activeRoom);
+      }
     }
 
     let set = userSockets.get(userId);
@@ -534,7 +622,6 @@ io.on('connection', (socket) => {
     }
     const rawDur = Number(payload?.duration);
     const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
-    /** @type {Room} */
     const room = {
       code,
       hostId: socket.id,
@@ -543,11 +630,19 @@ io.on('connection', (socket) => {
       duration,
       fillBots: payload?.fillBots !== false,
       inMatch: false,
+      isHiddenSolo: false,
+      chatLog: [],
       members: [member],
     };
     rooms.set(code, room);
     socket.data.roomCode = code;
     socket.join(code);
+    pushRoomChat(room, {
+      level: 0,
+      author: 'SYSTEM',
+      text: `Room ${code} created by ${member.name} [Lv. ${member.level}].`,
+      system: true,
+    });
     const dto = serializeRoom(room);
     if (typeof ack === 'function') ack({ ok: true, room: dto });
     broadcastRoom(room);
@@ -556,16 +651,24 @@ io.on('connection', (socket) => {
   socket.on('join_room', (payload, ack) => {
     const code = String(payload?.code || '').trim().toUpperCase();
     const room = rooms.get(code);
-    if (!room) {
+    if (!room || room.isHiddenSolo) {
       if (typeof ack === 'function') ack({ ok: false, error: 'Room not found.' });
       return;
     }
-    if (room.inMatch) {
-      if (typeof ack === 'function') ack({ ok: false, error: 'Match already in progress.' });
+    const wantSpectate = Boolean(payload?.spectate);
+    const visibleCount = room.members.filter((m) => !m.ghost).length;
+
+    // Allow ANY player joining an in-progress room to choose SPECTATE or BACK TO LOBBY
+    if (room.inMatch && !wantSpectate) {
+      if (typeof ack === 'function') {
+        ack({ ok: true, inProgress: true, room: serializeRoom(room) });
+      }
       return;
     }
-    if (room.members.length >= MAX_ROOM_PLAYERS) {
-      if (typeof ack === 'function') ack({ ok: false, error: 'Room is full (max 6 players).' });
+
+    const cap = wantSpectate ? MAX_ROOM_PLAYERS + 6 : MAX_ROOM_PLAYERS;
+    if (visibleCount >= cap) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Room is full.' });
       return;
     }
 
@@ -576,7 +679,8 @@ io.on('connection', (socket) => {
       level: Math.max(1, Number(payload?.level) || 1),
       kit: String(payload?.kit || 'assault'),
       skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
-      ready: true,
+      ready: false,
+      spectator: wantSpectate || room.inMatch,
     };
     const meta = clientMeta.get(socket.id);
     if (meta) {
@@ -585,19 +689,120 @@ io.on('connection', (socket) => {
       meta.kit = member.kit;
       meta.skin = member.skin;
     }
-    room.members.push(member);
-    socket.data.roomCode = code;
-    socket.join(code);
+    addMemberToRoom(socket, room, member, true, true);
 
     const dto = serializeRoom(room);
-    if (typeof ack === 'function') ack({ ok: true, room: dto });
-    io.to(code).emit('chat_message', {
-      level: 0,
-      author: 'SYSTEM',
-      text: `${member.name} [Lv. ${member.level}] joined the room.`,
-      system: true,
-    });
-    broadcastRoom(room);
+    if (typeof ack === 'function') ack({ ok: true, room: dto, spectating: Boolean(member.spectator) });
+  });
+
+  // Host (or verified Admin) kicks a player from their Waiting Room / match
+  socket.on('room_kick_player', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room) {
+      reply({ ok: false, error: 'Not in a room.' });
+      return;
+    }
+    const allowed = room.hostId === socket.id || isSocketAdmin(socket.id);
+    if (!allowed) {
+      reply({ ok: false, error: 'Only the room host or an admin can kick players.' });
+      return;
+    }
+    const targetId = String(payload?.targetSocketId || '');
+    if (!targetId || targetId === socket.id) {
+      reply({ ok: false, error: 'Invalid target.' });
+      return;
+    }
+    const target = io.sockets.sockets.get(targetId);
+    if (!target || target.data.roomCode !== room.code) {
+      reply({ ok: false, error: 'Player is not in this room.' });
+      return;
+    }
+    const reason = String(payload?.reason || (isSocketAdmin(socket.id) ? 'Kicked by ADMIN Paulo42006.' : 'Kicked by room host.')).slice(0, 120);
+    target.emit('admin_kicked', { reason, disconnect: false });
+    removeFromRoom(target, 'kicked');
+    reply({ ok: true });
+  });
+
+  // Silent Solo / Bot room registration (bot physics stay 100% local on player's client; zero Render CPU)
+  socket.on('register_hidden_solo', (payload, ack) => {
+    const existing = rooms.get(socket.data.roomCode);
+    if (existing && !existing.isHiddenSolo) {
+      if (typeof ack === 'function') ack({ ok: false });
+      return;
+    }
+    if (existing && existing.isHiddenSolo) {
+      removeFromRoom(socket, 'left');
+    }
+    const code = makeCode();
+    const meta = clientMeta.get(socket.id);
+    const member = {
+      socketId: socket.id,
+      name: String(payload?.name || meta?.callsign || 'Player_1').slice(0, 14),
+      level: Math.max(1, Number(payload?.level) || meta?.level || 1),
+      kit: String(payload?.kit || meta?.kit || 'assault'),
+      skin: payload?.skin || meta?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
+      ready: true,
+    };
+    if (meta) {
+      meta.callsign = member.name;
+      meta.level = member.level;
+      meta.kit = member.kit;
+      meta.skin = member.skin;
+    }
+    const rawDur = Number(payload?.duration);
+    const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
+    const resolvedMap = String(payload?.map || 'industrial');
+    const room = {
+      code,
+      hostId: socket.id,
+      mode: String(payload?.mode || 'tdm'),
+      map: resolvedMap,
+      duration,
+      fillBots: true,
+      inMatch: true,
+      isHiddenSolo: true,
+      bridged: false,
+      chatLog: [],
+      matchInfo: { resolvedMap, roster: Array.isArray(payload?.roster) ? payload.roster : [] },
+      members: [member],
+    };
+    rooms.set(code, room);
+    socket.data.roomCode = code;
+    socket.join(code);
+    if (typeof ack === 'function') ack({ ok: true, code });
+  });
+
+  socket.on('close_hidden_solo', () => {
+    const room = rooms.get(socket.data.roomCode);
+    if (room && room.isHiddenSolo && room.hostId === socket.id) {
+      removeFromRoom(socket, 'left');
+    }
+  });
+
+  // Host finishes spawning a mid-match pulled/joined player and confirms updated roster
+  socket.on('host_midmatch_ready', (payload) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || !room.inMatch || room.hostId !== socket.id) return;
+    const targetSocketId = String(payload?.targetSocketId || '');
+    const roster = Array.isArray(payload?.roster) ? payload.roster : room.matchInfo?.roster || [];
+    const entry = payload?.entry || null;
+    if (room.matchInfo) room.matchInfo.roster = roster;
+    if (entry) {
+      for (const m of room.members) {
+        if (m.socketId !== socket.id && m.socketId !== targetSocketId) {
+          io.to(m.socketId).emit('roster_player_added', { entry });
+        }
+      }
+    }
+    const target = io.sockets.sockets.get(targetSocketId);
+    if (target && target.data.roomCode === room.code && room.matchInfo) {
+      target.emit('match_started', {
+        room: serializeRoom(room),
+        resolvedMap: room.matchInfo.resolvedMap,
+        roster,
+      });
+    }
   });
 
   socket.on('leave_room', () => {
@@ -679,18 +884,21 @@ io.on('connection', (socket) => {
     socket.to(room.code).emit('world_events', events);
   });
 
-  // Room-wide live chat (lobby & in-game) with level tag
+  // Room-wide live chat (lobby & in-game) with verified level & admin tag
   socket.on('chat_message', (msg) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room) return;
-    const text = String(msg?.text || '').trim().slice(0, 90);
+    const text = String(msg?.text || '').trim().slice(0, 120);
     if (!text) return;
     const m = room.members.find((x) => x.socketId === socket.id);
-    io.to(room.code).emit('chat_message', {
-      level: m?.level ?? Math.max(1, Number(msg?.level) || 1),
+    const meta = clientMeta.get(socket.id);
+    const isAdmin = isSocketAdmin(socket.id);
+    pushRoomChat(room, {
+      level: m?.level ?? meta?.level ?? Math.max(1, Number(msg?.level) || 1),
       author: m?.name ?? String(msg?.author || 'Player').slice(0, 14),
       text,
-      color: msg?.color || '#f5b942',
+      isAdmin,
+      color: isAdmin ? '#c084fc' : msg?.color || '#f5b942',
     });
   });
 
@@ -702,12 +910,14 @@ io.on('connection', (socket) => {
       if (ping > 0) meta.ping = ping;
       if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
       if (payload?.callsign) meta.callsign = String(payload.callsign).trim().slice(0, 16);
+      if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
     }
     const room = rooms.get(socket.data.roomCode);
     if (!room) return;
     const m = room.members.find((x) => x.socketId === socket.id);
     if (!m) return;
     m.ping = ping;
+    if (payload?.level) m.level = Math.max(1, Number(payload.level) || 1);
     m.kills = Math.max(0, Math.min(9999, Math.round(Number(payload?.kills) || 0)));
     m.hp = typeof payload?.hp === 'number' ? Math.max(0, Math.min(250, Math.round(payload.hp))) : null;
   });
@@ -735,13 +945,60 @@ io.on('connection', (socket) => {
     const code = String(p.roomCode || '').trim().toUpperCase();
     const room = rooms.get(code);
     if (!room) throw new Error('Room not found.');
-    if (socket.data.roomCode === code) return { ok: true, room: serializeRoom(room) };
+    const isGhost = Boolean(p.ghost);
+    const isSpec = isGhost || Boolean(p.spectate);
+    if (socket.data.roomCode === code) return { ok: true, room: serializeRoom(room), ghost: isGhost };
     removeFromRoom(socket, 'left');
-    const member = sanitizeMember(socket, p, 'Admin');
-    member.spectator = Boolean(p.spectate);
-    member.stickySpectate = Boolean(p.spectate);
-    addMemberToRoom(socket, room, member, !p.spectate);
-    return { ok: true, room: serializeRoom(room) };
+
+    const meta = clientMeta.get(socket.id);
+    const ident = socketIdentity.get(socket.id);
+    const member = sanitizeMember(
+      socket,
+      {
+        name: ident?.username || p.name || meta?.callsign,
+        level: Number(p.level) || meta?.level || 1,
+        kit: p.kit || meta?.kit,
+        skin: p.skin || meta?.skin,
+      },
+      'Paulo42006',
+      true,
+    );
+    member.ghost = isGhost;
+    member.spectator = isSpec;
+    member.stickySpectate = isSpec;
+
+    // Bridge hidden solo/bot room when Admin clicks GHOST or JOIN
+    if (room.isHiddenSolo) {
+      if (isGhost) {
+        room.bridged = true;
+        addMemberToRoom(socket, room, member, false, true);
+        io.to(room.hostId).emit('solo_bridge_start', { silent: true, room: serializeRoom(room) });
+        return { ok: true, room: serializeRoom(room), ghost: true };
+      } else {
+        // Promote solo match into a live bridged room so Admin can join/play/chat in real time!
+        room.isHiddenSolo = false;
+        room.bridged = true;
+        const canSpawnLive = !isSpec && room.mode !== 'lms';
+        member.liveSpawn = canSpawnLive;
+        member.spectator = !canSpawnLive;
+        addMemberToRoom(socket, room, member, true, !canSpawnLive);
+        io.to(room.hostId).emit('solo_bridge_start', {
+          silent: false,
+          room: serializeRoom(room),
+          spawnMember: canSpawnLive ? { ...member, isAdmin: true } : null,
+        });
+        return { ok: true, room: serializeRoom(room), ghost: false };
+      }
+    }
+
+    // Normal public/private room
+    const canSpawnLive = room.inMatch && !isSpec && room.mode !== 'lms';
+    member.liveSpawn = canSpawnLive;
+    addMemberToRoom(socket, room, member, !isGhost, !canSpawnLive);
+    if (canSpawnLive) {
+      io.to(room.hostId).emit('host_spawn_midmatch', { member: { ...member, isAdmin: true } });
+    }
+    return { ok: true, room: serializeRoom(room), ghost: isGhost };
   });
 
   onAdmin('admin:move_player', (p) => {
@@ -759,17 +1016,85 @@ io.on('connection', (socket) => {
     const ident = socketIdentity.get(target.id);
     const meta = clientMeta.get(target.id);
     removeFromRoom(target, 'moved');
-    const member = prev
-      ? { socketId: target.id, name: prev.name, level: prev.level, kit: prev.kit, skin: prev.skin, ready: true }
-      : sanitizeMember(
-          target,
-          { name: ident?.username || meta?.callsign, level: meta?.level, kit: meta?.kit, skin: meta?.skin },
-          ident?.username || meta?.callsign || 'Guest',
-        );
-    // Tell the target first so it leaves any running match before the destination's match_started arrives
-    target.emit('admin_moved', { room: serializeRoom(dest), reason: `Moved to room ${dest.code} by an admin.` });
-    addMemberToRoom(target, dest, member);
+
+    // Preserve the player's REAL level, callsign, kit, and skin (fixes Lv.1 default bug)
+    const realLevel = Math.max(1, Number(prev?.level ?? meta?.level) || 1);
+    const realName = prev?.name || ident?.username || meta?.callsign || 'Guest';
+    const member = {
+      socketId: target.id,
+      name: String(realName).slice(0, 14),
+      level: realLevel,
+      kit: String(prev?.kit || meta?.kit || 'assault'),
+      skin: prev?.skin || meta?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+      ready: dest.inMatch ? true : false,
+      spectator: false,
+      liveSpawn: false,
+    };
+
+    const banner = `You were moved to room ${dest.code} by ADMIN Paulo42006`;
+
+    // Flow 2: Destination match is ALREADY IN PROGRESS
+    if (dest.inMatch) {
+      const spawnLive = dest.mode !== 'lms';
+      member.liveSpawn = spawnLive;
+      member.spectator = !spawnLive;
+      // Tell target first so it cleanly resets out of any previous solo/online match
+      target.emit('admin_moved', {
+        room: serializeRoom(dest),
+        reason: banner,
+        banner,
+        inMatch: true,
+        spectating: !spawnLive,
+      });
+      addMemberToRoom(target, dest, member, false, !spawnLive);
+      pushRoomChat(dest, {
+        level: 0,
+        author: 'SYSTEM',
+        text: `${member.name} [Lv. ${member.level}] was pulled into the match by ADMIN Paulo42006.`,
+        system: true,
+      });
+      if (spawnLive) {
+        io.to(dest.hostId).emit('host_spawn_midmatch', {
+          member: { ...member, isAdmin: isSocketAdmin(target.id) },
+        });
+      }
+      return { ok: true };
+    }
+
+    // Flow 1: Destination is in Waiting Room
+    target.emit('admin_moved', {
+      room: serializeRoom(dest),
+      reason: banner,
+      banner,
+      inMatch: false,
+      spectating: false,
+    });
+    addMemberToRoom(target, dest, member, false, false);
+    pushRoomChat(dest, {
+      level: 0,
+      author: 'SYSTEM',
+      text: `${member.name} [Lv. ${member.level}] was moved to the room by ADMIN Paulo42006.`,
+      system: true,
+    });
     return { ok: true };
+  });
+
+  onAdmin('admin:room_chat', (p) => {
+    const code = String(p.roomCode || '').trim().toUpperCase();
+    const message = String(p.message || '').trim().slice(0, 120);
+    if (!message) throw new Error('Message is empty.');
+    const room = rooms.get(code);
+    if (!room) throw new Error('Room not found.');
+    const meta = clientMeta.get(socket.id);
+    const level = Math.max(1, Number(p.level) || meta?.level || 1);
+    pushRoomChat(room, {
+      level,
+      author: 'Paulo42006',
+      text: message,
+      isAdmin: true,
+      color: '#c084fc',
+    });
+    return { ok: true, chatLog: (room.chatLog || []).slice(-20) };
   });
 
   onAdmin('admin:kick_player', (p) => {

@@ -1,6 +1,7 @@
 import { KITS, getKit } from '../data/kits';
 import type { Profile } from '../data/storage';
 import type { NetworkClient } from '../network/NetworkClient';
+import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
 import {
   fetchDirectMessages,
   fetchFriendships,
@@ -165,6 +166,7 @@ export class SocialPanel {
       userId: acc.userId,
       username: acc.username,
       accessToken: acc.accessToken,
+      level: this.profile.level,
     });
     if (this.net.inRoom) {
       this.net.updateMember({
@@ -331,10 +333,11 @@ export class SocialPanel {
 
   renderTopBarAccountHtml(): string {
     if (this.account && !this.profile.isGuest) {
+      const admin = isAdminAccount(this.account, false);
       return `
-        <button class="acct-pill logged-in" data-social-act="goto-profile" title="View Operator Profile">
+        <button class="acct-pill logged-in ${admin ? 'is-admin' : ''}" data-social-act="goto-profile" title="View Operator Profile">
           <span class="presence-dot online"></span>
-          <span>${esc(this.account.username)}</span>
+          <span>${renderStyledNameHtml(this.account.username, admin)}</span>
         </button>
       `;
     }

@@ -1,17 +1,22 @@
 // Compact, level-tagged tactical chat box.
 // Structured cleanly so Phase 2 Socket.io can swap local echo with live room chat.
 
+import { renderStyledNameHtml } from '../services/admin';
+
 export interface ChatMessage {
   level: number;
   author: string;
   text: string;
   system?: boolean;
+  isAdmin?: boolean;
   color?: string;
+  at?: number;
 }
 
 export interface ChatCallbacks {
   getPlayerName: () => string;
   getPlayerLevel: () => number;
+  isPlayerAdmin?: () => boolean;
   onTypingChange: (typing: boolean) => void;
   /** Phase 2 Socket.io seam: return true if server will broadcast the echo back. */
   onSend?: (msg: ChatMessage) => boolean | void;
@@ -51,11 +56,13 @@ export class Chat {
         this.inputEl.value = '';
         this.setTyping(false);
         if (text) {
+          const isAdmin = Boolean(this.cb.isPlayerAdmin?.());
           const msg: ChatMessage = {
             level: this.cb.getPlayerLevel(),
             author: this.cb.getPlayerName(),
             text,
-            color: '#f5b942',
+            isAdmin,
+            color: isAdmin ? '#c084fc' : '#f5b942',
           };
           const handledByServer = this.cb.onSend?.(msg);
           if (!handledByServer) this.push(msg);
@@ -124,7 +131,10 @@ export class Chat {
           return `<div class="chat-line sys">${escapeHtml(m.text)}</div>`;
         }
         const col = m.color ?? '#cbd5e1';
-        return `<div class="chat-line"><span class="chat-lv">[Lv. ${m.level}]</span> <span class="chat-author" style="color:${col}">${escapeHtml(m.author)}:</span> <span class="chat-text">${escapeHtml(m.text)}</span></div>`;
+        const authorHtml = m.isAdmin
+          ? `${renderStyledNameHtml(m.author, true)}:`
+          : `<span class="chat-author" style="color:${col}">${escapeHtml(m.author)}:</span>`;
+        return `<div class="chat-line"><span class="chat-lv">[Lv. ${m.level}]</span> ${authorHtml} <span class="chat-text">${escapeHtml(m.text)}</span></div>`;
       })
       .join('');
     this.listEl.scrollTop = this.listEl.scrollHeight;

@@ -73,6 +73,7 @@ export class Stickman implements Body {
 
   alive = false;
   disconnected = false;
+  isAdmin = false;
   hp = 100;
   maxHp = 100;
   shield = 0;
@@ -1867,7 +1868,7 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
   }
 }
 
-/** Overhead tag: name, team chevron and a tiny HP bar when hurt. */
+/** Overhead tag: name (with animated rainbow + purple ADMIN badge for verified admin), team chevron and tiny HP bar. */
 export function drawNameTag(
   ctx: CanvasRenderingContext2D,
   s: Stickman,
@@ -1880,8 +1881,47 @@ export function drawNameTag(
   const col = showTeam ? TEAM_COLORS[s.team] : isLocal ? '#ffd166' : '#e8eaee';
   ctx.save();
   ctx.textAlign = 'center';
-  ctx.font = '700 10px Rajdhani, "Arial Narrow", sans-serif';
-  if (!isLocal) {
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '700 10.5px "Chakra Petch", Rajdhani, sans-serif';
+
+  if (s.isAdmin) {
+    // Verified Admin nameplate: crisp purple ADMIN badge + zero-allocation animated rainbow wave text
+    const badgeText = 'ADMIN';
+    ctx.font = '700 8px "Chakra Petch", sans-serif';
+    const bw = ctx.measureText(badgeText).width + 8;
+    ctx.font = '700 10.5px "Chakra Petch", Rajdhani, sans-serif';
+    const nw = ctx.measureText(s.name).width;
+    const gap = 4;
+    const totalW = bw + gap + nw;
+    const startX = s.x - totalW / 2;
+    const baseY = top - 7;
+
+    // Purple ADMIN pill
+    ctx.fillStyle = '#7c3aed';
+    ctx.fillRect(startX, baseY - 8.5, bw, 10.5);
+    ctx.strokeStyle = '#d8b4fe';
+    ctx.lineWidth = 0.9;
+    ctx.strokeRect(startX, baseY - 8.5, bw, 10.5);
+    ctx.font = '700 8px "Chakra Petch", sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.fillText(badgeText, startX + bw / 2, baseY - 0.6);
+
+    // Animated rainbow gradient username (per-character HSL wave — zero createLinearGradient calls)
+    ctx.font = '700 10.5px "Chakra Petch", Rajdhani, sans-serif';
+    ctx.textAlign = 'left';
+    let cx = startX + bw + gap;
+    const hueBase = (s.time * 210) % 360;
+    for (let i = 0; i < s.name.length; i++) {
+      const ch = s.name[i];
+      ctx.fillStyle = 'rgba(0,0,0,0.75)';
+      ctx.fillText(ch, cx + 0.8, baseY + 0.8);
+      ctx.fillStyle = `hsl(${(hueBase + i * 28) % 360}, 100%, 66%)`;
+      ctx.fillText(ch, cx, baseY);
+      cx += ctx.measureText(ch).width;
+    }
+    ctx.textAlign = 'center';
+  } else if (!isLocal) {
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillText(s.name, s.x + 0.8, top - 6.2);
     ctx.fillStyle = col;
@@ -1889,7 +1929,7 @@ export function drawNameTag(
     ctx.fillText(s.name, s.x, top - 7);
   }
   ctx.globalAlpha = 1;
-  ctx.fillStyle = col;
+  ctx.fillStyle = s.isAdmin ? '#c084fc' : col;
   ctx.beginPath();
   ctx.moveTo(s.x - 4, top - 3);
   ctx.lineTo(s.x + 4, top - 3);

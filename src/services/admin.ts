@@ -14,18 +14,48 @@ export function isAdminAccount(account: AccountSummary | null | undefined, isGue
   return account.username.trim().toLowerCase() === ADMIN_USERNAME.toLowerCase();
 }
 
+function escapeNameHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Renders a player's name with the verified rainbow gradient + purple ADMIN badge when `isAdmin` is true. */
+export function renderStyledNameHtml(name: string, isAdmin?: boolean, badgeBefore = true): string {
+  const safe = escapeNameHtml(name);
+  if (!isAdmin) return safe;
+  const badge = `<span class="admin-purple-badge">ADMIN</span>`;
+  const rainbow = `<span class="admin-rainbow-name">${safe}</span>`;
+  return badgeBefore ? `${badge} ${rainbow}` : `${rainbow} ${badge}`;
+}
+
+export interface LiveRoomChatEntry {
+  level: number;
+  author: string;
+  text: string;
+  system?: boolean;
+  isAdmin?: boolean;
+  color?: string;
+  at?: number;
+}
+
 export interface LiveRoomPlayerStat {
   socketId: string;
   userId: string | null;
   callsign: string;
   isGuest: boolean;
+  isAdmin?: boolean;
   level: number;
   ping: number;
   kit: string;
   kills: number;
   hp: number | null;
   isHost: boolean;
+  ready?: boolean;
   spectator: boolean;
+  ghost?: boolean;
 }
 
 export interface LiveRoomStat {
@@ -34,8 +64,10 @@ export interface LiveRoomStat {
   map: string;
   duration: number;
   inMatch: boolean;
+  isHiddenSolo?: boolean;
   fillBots: boolean;
   players: LiveRoomPlayerStat[];
+  chatLog?: LiveRoomChatEntry[];
 }
 
 export interface ConnectedClientStat {
@@ -49,6 +81,7 @@ export interface ConnectedClientStat {
   ping: number;
   status: 'IN_ROOM' | 'LOBBY';
   roomCode: string | null;
+  isHiddenSolo?: boolean;
 }
 
 export interface LiveServerStats {
@@ -254,6 +287,28 @@ export async function adminUnlockKit(targetUserId: string, kitId: string, unlock
   });
   if (error) throw new Error(error.message);
   return Number(data ?? 0);
+}
+
+export async function adminSetSkins(targetUserId: string, skinIds: string[]): Promise<string[]> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured.');
+  const { data, error } = await sb.rpc('admin_set_skins', {
+    target_user_id: targetUserId,
+    skin_ids: skinIds,
+  });
+  if (error) throw new Error(error.message);
+  return Array.isArray(data) ? (data as string[]) : skinIds;
+}
+
+export async function adminSetKits(targetUserId: string, kitIds: string[]): Promise<string[]> {
+  const sb = getSupabase();
+  if (!sb) throw new Error('Supabase is not configured.');
+  const { data, error } = await sb.rpc('admin_set_kits', {
+    target_user_id: targetUserId,
+    kit_ids: kitIds,
+  });
+  if (error) throw new Error(error.message);
+  return Array.isArray(data) ? (data as string[]) : kitIds;
 }
 
 export async function adminUpdateStats(

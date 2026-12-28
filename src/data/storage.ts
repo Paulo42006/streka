@@ -219,22 +219,38 @@ export class Profile {
     this.userId = payload.userId;
     this.cloudInventoryHydrated = payload.inventoryHydrated ?? true;
 
-    const unlockedKits = Array.from(
-      new Set([
-        ...d.unlockedKits,
-        ...((payload.unlockedKits ?? []).filter((k): k is KitId => KITS.some((x) => x.id === k))),
-      ]),
-    );
-    const unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...(payload.unlockedSkins ?? [])]));
+    const unlockedKits =
+      payload.unlockedKits !== undefined
+        ? Array.from(new Set(payload.unlockedKits.filter((k): k is KitId => KITS.some((x) => x.id === k))))
+        : [...d.unlockedKits];
+    if (unlockedKits.length === 0) unlockedKits.push('assault');
+
+    const unlockedSkins =
+      payload.unlockedSkins !== undefined
+        ? Array.from(new Set(payload.unlockedSkins))
+        : [...FREE_SKIN_IDS];
     const skinCounts: Record<string, number> = { ...(payload.skinCounts ?? {}) };
     for (const id of unlockedSkins) {
       if (!skinCounts[id] || skinCounts[id] < 1) skinCounts[id] = 1;
     }
     const reqKit = (payload.selectedKit as KitId | undefined) ?? 'assault';
-    const validKit: KitId = unlockedKits.includes(reqKit) ? reqKit : 'assault';
+    const validKit: KitId = unlockedKits.includes(reqKit) ? reqKit : unlockedKits[0] ?? 'assault';
     const kitUsage: Record<KitId, number> = {
       ...defaultKitUsage(),
       ...(payload.stats?.kitUsage ?? {}),
+    };
+
+    // If an equipped cosmetic was revoked by admin, fall back that slot cleanly to DEFAULT_SKIN
+    const rawEq: SkinLoadout = { ...DEFAULT_SKIN, ...(payload.equipped ?? {}) };
+    const hasEquippedVal = (cat: SkinItem['category'], val: string): boolean => {
+      const match = SKIN_ITEMS.find((s) => s.category === cat && s.value === val);
+      return !match || unlockedSkins.includes(match.id);
+    };
+    const safeEquipped: SkinLoadout = {
+      color: hasEquippedVal('color', rawEq.color) ? rawEq.color : DEFAULT_SKIN.color,
+      head: hasEquippedVal('head', rawEq.head) ? rawEq.head : DEFAULT_SKIN.head,
+      visor: hasEquippedVal('visor', rawEq.visor) ? rawEq.visor : DEFAULT_SKIN.visor,
+      weapon: hasEquippedVal('weapon', rawEq.weapon) ? rawEq.weapon : DEFAULT_SKIN.weapon,
     };
 
     this.data = {
@@ -244,7 +260,7 @@ export class Profile {
       level: Math.max(1, payload.level || 1),
       xp: Math.max(0, payload.xp || 0),
       coins: Math.max(0, payload.coins ?? STARTING_STREKAS),
-      equipped: { ...DEFAULT_SKIN, ...(payload.equipped ?? {}) },
+      equipped: safeEquipped,
       kit: validKit,
       mode,
       map,

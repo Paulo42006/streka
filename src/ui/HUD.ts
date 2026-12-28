@@ -3,6 +3,7 @@ import { TEAM_COLORS, clamp, type GameMode, type KillCause, type TeamId } from '
 import type { World } from '../core/World';
 import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
 import { drawWeaponIcon } from '../entities/Weapon';
+import { renderStyledNameHtml } from '../services/admin';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
 export interface KillFeedEntry {
@@ -60,7 +61,10 @@ export class HUD {
   private deathTintEl: HTMLDivElement;
   private nukeBtnEl: HTMLButtonElement;
   private nukeBtnVisible = false;
+  private specLobbyBtnEl: HTMLButtonElement;
+  private specLobbyBtnVisible = false;
   onNukeClick: (() => void) | null = null;
+  onSpectateBack: (() => void) | null = null;
 
   constructor(overlay: HTMLElement) {
     this.overlay = overlay;
@@ -82,18 +86,35 @@ export class HUD {
       this.onNukeClick?.();
     });
     this.overlay.appendChild(this.nukeBtnEl);
+
+    this.specLobbyBtnEl = document.createElement('button');
+    this.specLobbyBtnEl.type = 'button';
+    this.specLobbyBtnEl.className = 'hud-spec-back-btn';
+    this.specLobbyBtnEl.textContent = '← BACK TO LOBBY';
+    this.specLobbyBtnEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onSpectateBack?.();
+    });
+    this.overlay.appendChild(this.specLobbyBtnEl);
   }
 
   announceNuke(text: string, incoming: boolean): void {
     this.nukeBannerText = text;
     this.nukeBannerIncoming = incoming;
-    this.nukeBannerT = incoming ? 2.8 : 2.4;
+    this.nukeBannerT = incoming ? 3.8 : 2.8;
   }
 
   setNukeButtonVisible(show: boolean): void {
     if (this.nukeBtnVisible === show) return;
     this.nukeBtnVisible = show;
     this.nukeBtnEl.classList.toggle('active', show);
+  }
+
+  setSpectateBackVisible(show: boolean): void {
+    if (this.specLobbyBtnVisible === show) return;
+    this.specLobbyBtnVisible = show;
+    this.specLobbyBtnEl.classList.toggle('active', show);
   }
 
   setDeathTint(active: boolean): void {
@@ -125,7 +146,7 @@ export class HUD {
             : `<span class="team-dot" style="background:${p.skin.color === 'rainbow' ? '#ffd44d' : p.skin.color}"></span>`;
         const status = p.alive ? '<span style="color:#4ade80;font-size:11px;">ALIVE</span>' : '<span style="color:#f87171;font-size:11px;">DEAD</span>';
         return `<tr class="${p.id === localId ? 'me' : ''}">
-          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${escapeHtml(p.name)}</td>
+          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${renderStyledNameHtml(p.name, p.isAdmin)}</td>
           <td>${status}</td>
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>
@@ -176,6 +197,7 @@ export class HUD {
     this.killBannerT = 0;
     this.nukeBannerT = 0;
     this.setNukeButtonVisible(false);
+    this.setSpectateBackVisible(false);
     this.hideModal();
   }
 
@@ -296,21 +318,23 @@ export class HUD {
       this.drawBottomRight(ctx, cssW, cssH, local, coins);
     }
     this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
+    this.setSpectateBackVisible(Boolean(!this.modalEl && !local && world.match.phase !== 'ended'));
 
     if (this.nukeBannerT > 0) {
       const a = Math.min(1, this.nukeBannerT * 2.2);
       ctx.save();
       ctx.globalAlpha = a;
-      const bw = 430;
-      const bh = 30;
+      ctx.font = '700 13.5px "Chakra Petch", sans-serif';
+      const txtW = ctx.measureText(this.nukeBannerText).width;
+      const bw = Math.min(cssW - 32, Math.max(430, txtW + 34));
+      const bh = 32;
       const bx = cssW / 2 - bw / 2;
       const by = world.mode === 'ctf' ? 108 : 88;
-      ctx.fillStyle = this.nukeBannerIncoming ? 'rgba(127, 18, 22, 0.88)' : 'rgba(20, 24, 32, 0.9)';
+      ctx.fillStyle = this.nukeBannerIncoming ? 'rgba(127, 18, 22, 0.9)' : 'rgba(20, 24, 32, 0.92)';
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeStyle = this.nukeBannerIncoming ? '#ff4d4f' : '#f5b942';
       ctx.lineWidth = 1.5;
       ctx.strokeRect(bx, by, bw, bh);
-      ctx.font = '700 14px "Chakra Petch", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = this.nukeBannerIncoming ? '#fecaca' : '#fde68a';
@@ -370,13 +394,13 @@ export class HUD {
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(10,12,16,0.82)';
-      ctx.fillRect(cssW / 2 - 175, cssH - 64, 350, 34);
+      ctx.fillStyle = 'rgba(10,12,16,0.84)';
+      ctx.fillRect(cssW / 2 - 190, cssH - 96, 380, 32);
       ctx.strokeStyle = 'rgba(245,185,66,0.55)';
-      ctx.strokeRect(cssW / 2 - 175, cssH - 64, 350, 34);
+      ctx.strokeRect(cssW / 2 - 190, cssH - 96, 380, 32);
       ctx.font = '700 12.5px "JetBrains Mono", monospace';
       ctx.fillStyle = '#fde68a';
-      ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 46.5);
+      ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 80);
       ctx.restore();
     }
 
@@ -999,7 +1023,7 @@ export class HUD {
         const isMe = p.id === localId;
         const isMvp = mvp && p.id === mvp.id;
         return `<tr class="${isMe ? 'me' : ''}">
-          <td>${dot}${escapeHtml(p.name)}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
+          <td>${dot}${renderStyledNameHtml(p.name, p.isAdmin)}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>
           <td class="num">${p.headshots}</td>

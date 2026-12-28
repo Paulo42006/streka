@@ -1,17 +1,18 @@
 import { KITS } from '../data/kits';
-import { SKIN_ITEMS } from '../data/skins';
+import { RARITY_META, SKIN_ITEMS, type SkinCategory } from '../data/skins';
 import type { Profile } from '../data/storage';
 import type { NetworkClient } from '../network/NetworkClient';
 import {
   adminGiveCurrency,
   adminListPlayers,
   adminSetBan,
-  adminUnlockKit,
-  adminUnlockSkin,
+  adminSetKits,
+  adminSetSkins,
   adminUpdateStats,
   fetchAdminAnalytics,
   fetchLiveServerStats,
   isAdminAccount,
+  renderStyledNameHtml,
   type AdminPlayerRecord,
   type AnalyticsSummary,
   type LiveServerStats,
@@ -90,8 +91,15 @@ export class AdminPanel {
   private playerSearch = '';
   private announceTarget = 'ALL';
   private announceDraft = '';
+  private roomChatDraft: Record<string, string> = {};
   private moveDestDraft: Record<string, string> = {};
   private banReasonDraft: Record<string, string> = {};
+  private manageModal: {
+    mode: 'skins' | 'kits';
+    userId: string;
+    username: string;
+    selected: Set<string>;
+  } | null = null;
 
   constructor(overlay: HTMLElement, profile: Profile, net: NetworkClient, cb: AdminPanelCallbacks) {
     this.overlay = overlay;
@@ -204,7 +212,7 @@ export class AdminPanel {
             <span class="dev-chip">GOD MODE</span>
             <div>
               <div class="dev-title">STREKA DEVELOPER CONSOLE</div>
-              <div class="dev-sub">Authenticated: <b>Paulo42006</b> • ${myRoomTag} • <kbd>F9</kbd> Toggle</div>
+              <div class="dev-sub">Authenticated: ${renderStyledNameHtml('Paulo42006', true)} • ${myRoomTag} • <kbd>F9</kbd> Toggle</div>
             </div>
           </div>
           <div class="dev-head-actions">
@@ -227,6 +235,7 @@ export class AdminPanel {
 
         <div class="dev-body">${bodyHtml}</div>
       </div>
+      ${this.renderManageModalHtml()}
     `;
 
     const bodyEl = this.root.querySelector<HTMLElement>('.dev-body');
@@ -365,11 +374,12 @@ export class AdminPanel {
               const pRows = rm.players
                 .map((pl) => {
                   const isSelf = pl.socketId === mySid;
-                  return `<tr>
+                  return `<tr class="${pl.isAdmin ? 'dev-row-admin' : ''}">
                     <td>
-                      <b>${esc(pl.callsign)}</b>
+                      ${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}
+                      <span class="chat-lv">Lv.${pl.level}</span>
                       ${pl.isHost ? '<span class="dev-tag gold">HOST</span>' : ''}
-                      ${pl.spectator ? '<span class="dev-tag">SPEC</span>' : ''}
+                      ${pl.ghost ? '<span class="dev-tag purple">GHOST</span>' : pl.spectator ? '<span class="dev-tag">SPEC</span>' : ''}
                       ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
                     </td>
                     <td><span class="dev-tag ${pl.isGuest ? 'guest' : 'acct'}">${pl.isGuest ? 'GUEST' : 'ACCT'}</span></td>
@@ -395,19 +405,35 @@ export class AdminPanel {
                 })
                 .join('');
 
-              return `<div class="dev-room-card ${isMine ? 'mine' : ''}">
+              const chatLog = rm.chatLog ?? [];
+              const chatLines =
+                chatLog.length === 0
+                  ? `<div class="dev-muted" style="font-size:11px;">No messages in this room yet.</div>`
+                  : chatLog
+                      .slice(-8)
+                      .map((m) =>
+                        m.system
+                          ? `<div class="dev-rchat-line sys">${esc(m.text)}</div>`
+                          : `<div class="dev-rchat-line"><span class="chat-lv">[Lv.${m.level}]</span> ${
+                              m.isAdmin ? renderStyledNameHtml(m.author, true) : `<b>${esc(m.author)}</b>`
+                            }: ${esc(m.text)}</div>`,
+                      )
+                      .join('');
+
+              return `<div class="dev-room-card ${isMine ? 'mine' : ''} ${rm.isHiddenSolo ? 'solo' : ''}">
                 <div class="dev-room-head">
                   <div>
                     <span class="dev-room-code">${esc(rm.code)}</span>
-                    <span class="dev-tag ${rm.inMatch ? 'live' : ''}">${rm.inMatch ? 'LIVE MATCH' : 'IN LOBBY'}</span>
-                    <span class="dev-room-meta">${esc(rm.mode.toUpperCase())} • ${esc(rm.map.toUpperCase())} • ${rm.duration}s • ${rm.players.length} human(s)${rm.fillBots ? ' + bots' : ''}</span>
+                    ${rm.isHiddenSolo ? '<span class="dev-tag purple">SOLO / BOT MATCH</span>' : ''}
+                    <span class="dev-tag ${rm.inMatch ? 'live' : ''}">${rm.inMatch ? 'LIVE MATCH' : 'WAITING ROOM'}</span>
+                    <span class="dev-room-meta">${esc(rm.mode.toUpperCase())} • ${esc(rm.map.toUpperCase())} • ${rm.duration}s • ${rm.players.filter((x) => !x.ghost).length} human(s)${rm.fillBots ? ' + bots' : ''}</span>
                   </div>
                   <div class="dev-btn-group">
                     ${
                       isMine
                         ? `<span class="dev-tag acct">CURRENT ROOM</span>`
                         : `<button type="button" class="dev-act-btn primary" data-join-room="${esc(rm.code)}">Join</button>
-                           <button type="button" class="dev-act-btn" data-spec-room="${esc(rm.code)}">Spectate</button>`
+                           <button type="button" class="dev-act-btn purple" data-ghost-room="${esc(rm.code)}" title="Spectate silently (invisible to players &amp; chat)">👁 Ghost</button>`
                     }
                     <button type="button" class="dev-act-btn warn" data-nuke-room="${esc(rm.code)}" ${rm.inMatch ? '' : 'disabled'}>☢ Nuke</button>
                     <button type="button" class="dev-act-btn" data-end-room="${esc(rm.code)}" ${rm.inMatch ? '' : 'disabled'}>⏹ End Round</button>
@@ -427,6 +453,13 @@ export class AdminPanel {
                   </thead>
                   <tbody>${pRows}</tbody>
                 </table>
+                <div class="dev-rchat-box">
+                  <div class="dev-rchat-feed">${chatLines}</div>
+                  <form class="dev-rchat-form" data-rchat-form="${esc(rm.code)}">
+                    <input type="text" class="dev-rchat-inp" maxlength="120" data-rchat-inp="${esc(rm.code)}" value="${esc(this.roomChatDraft[rm.code] ?? '')}" placeholder="Send remote message to room ${esc(rm.code)}..." />
+                    <button type="submit" class="dev-act-btn purple">Send</button>
+                  </form>
+                </div>
               </div>`;
             })
             .join('');
@@ -449,13 +482,14 @@ export class AdminPanel {
               const canPull = !isSelf && Boolean(myRoomCode) && c.roomCode !== myRoomCode;
               const statusBadge =
                 c.status === 'IN_ROOM' && c.roomCode
-                  ? `<span class="dev-tag live">IN ROOM: ${esc(c.roomCode)}</span>`
+                  ? c.isHiddenSolo
+                    ? `<span class="dev-tag purple">SOLO / BOT: ${esc(c.roomCode)}</span>`
+                    : `<span class="dev-tag live">IN ROOM: ${esc(c.roomCode)}</span>`
                   : `<span class="dev-tag">LOBBY</span>`;
 
               return `<tr class="${c.isAdmin ? 'dev-row-admin' : ''}">
                 <td>
-                  <b>${esc(c.callsign)}</b>
-                  ${c.isAdmin ? '<span class="dev-tag admin">ADMIN</span>' : ''}
+                  ${c.isAdmin ? renderStyledNameHtml(c.callsign, true) : `<b>${esc(c.callsign)}</b>`}
                   ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
                 </td>
                 <td><span class="dev-tag ${c.isGuest ? 'guest' : 'acct'}">${c.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
@@ -469,7 +503,8 @@ export class AdminPanel {
                       ? '<span class="dev-muted">Active Admin Tab</span>'
                       : `${
                           c.status === 'IN_ROOM' && c.roomCode
-                            ? `<button type="button" class="dev-act-btn primary" data-join-room="${esc(c.roomCode)}" ${canJoin ? '' : 'disabled'}>Join</button>`
+                            ? `<button type="button" class="dev-act-btn primary" data-join-room="${esc(c.roomCode)}" ${canJoin ? '' : 'disabled'}>Join</button>
+                               <button type="button" class="dev-act-btn purple" data-ghost-room="${esc(c.roomCode)}" ${canJoin ? '' : 'disabled'}>Ghost</button>`
                             : ''
                         }
                         <button type="button" class="dev-act-btn" data-pull-sid="${esc(c.socketId)}" ${canPull ? '' : `disabled title="${myRoomCode ? 'Already in your room' : 'Create or join a room first'}"`}>Pull to Me</button>
@@ -542,8 +577,8 @@ export class AdminPanel {
                     <button type="button" class="dev-act-btn gold" data-grant-uid="${esc(u.userId)}" data-grant-amt="1000">+1k</button>
                     <button type="button" class="dev-act-btn gold" data-grant-uid="${esc(u.userId)}" data-grant-amt="10000">+10k</button>
                     <button type="button" class="dev-act-btn gold" data-grant-uid="${esc(u.userId)}" data-grant-amt="100000">+100k Strekas</button>
-                    <button type="button" class="dev-act-btn primary" data-all-skins="${esc(u.userId)}">Unlock All Skins</button>
-                    <button type="button" class="dev-act-btn primary" data-all-kits="${esc(u.userId)}">Unlock All Kits</button>
+                    <button type="button" class="dev-act-btn primary" data-mgr-skins="${esc(u.userId)}">Manage Skins (${u.unlockedSkins.length}/${totalSkins})</button>
+                    <button type="button" class="dev-act-btn purple" data-mgr-kits="${esc(u.userId)}">Manage Kits (${u.unlockedKits.length}/${totalKits})</button>
                   </div>
 
                   <div class="dev-stat-edit" data-stat-box="${esc(u.userId)}">
@@ -659,21 +694,44 @@ export class AdminPanel {
       });
     });
 
-    r.querySelectorAll<HTMLElement>('[data-spec-room]').forEach((btn) => {
+    r.querySelectorAll<HTMLElement>('[data-ghost-room]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const roomCode = btn.dataset.specRoom!;
+        const roomCode = btn.dataset.ghostRoom!;
         this.cb.onUiSound();
         await this.runAction(async (token) => {
           await this.net.adminJoinRoom(token, {
             roomCode,
             spectate: true,
+            ghost: true,
             name: this.profile.data.name || 'Paulo42006',
             level: this.profile.level,
             kit: this.profile.data.kit,
             skin: { ...this.profile.data.equipped },
           });
           this.close();
-          return `Spectating room ${roomCode}.`;
+          return `Ghost spectating room ${roomCode}.`;
+        });
+      });
+    });
+
+    r.querySelectorAll<HTMLInputElement>('[data-rchat-inp]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        this.roomChatDraft[inp.dataset.rchatInp!] = inp.value;
+      });
+    });
+    r.querySelectorAll<HTMLFormElement>('[data-rchat-form]').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const code = form.dataset.rchatForm!;
+        const text = (this.roomChatDraft[code] ?? '').trim();
+        if (!text) return;
+        this.cb.onUiSound();
+        await this.runAction(async (token) => {
+          const log = await this.net.adminRoomChat(token, code, text, this.profile.level);
+          this.roomChatDraft[code] = '';
+          const rm = this.liveStats?.rooms.find((x) => x.code === code);
+          if (rm) rm.chatLog = log;
+          return `Sent message to room ${code}.`;
         });
       });
     });
@@ -769,27 +827,91 @@ export class AdminPanel {
       });
     });
 
-    r.querySelectorAll<HTMLElement>('[data-all-skins]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const uid = btn.dataset.allSkins!;
+    r.querySelectorAll<HTMLElement>('[data-mgr-skins]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = btn.dataset.mgrSkins!;
+        const pl = this.players.find((x) => x.userId === uid);
+        if (!pl) return;
         this.cb.onUiSound();
-        await this.runPlayerMutation(uid, async (token) => {
-          const count = await adminUnlockSkin(uid, '', true);
-          await this.net.adminRefreshUser(token, uid);
-          return `Unlocked all ${count} skins!`;
-        });
+        this.manageModal = {
+          mode: 'skins',
+          userId: pl.userId,
+          username: pl.username,
+          selected: new Set(pl.unlockedSkins),
+        };
+        this.render();
       });
     });
 
-    r.querySelectorAll<HTMLElement>('[data-all-kits]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const uid = btn.dataset.allKits!;
+    r.querySelectorAll<HTMLElement>('[data-mgr-kits]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = btn.dataset.mgrKits!;
+        const pl = this.players.find((x) => x.userId === uid);
+        if (!pl) return;
         this.cb.onUiSound();
-        await this.runPlayerMutation(uid, async (token) => {
-          const count = await adminUnlockKit(uid, '', true);
+        this.manageModal = {
+          mode: 'kits',
+          userId: pl.userId,
+          username: pl.username,
+          selected: new Set(pl.unlockedKits),
+        };
+        this.render();
+      });
+    });
+
+    // Granular Skins / Kits Manager Modal handlers
+    r.querySelector('[data-mgr-act="close"]')?.addEventListener('click', () => {
+      this.manageModal = null;
+      this.cb.onUiSound();
+      this.render();
+    });
+    r.querySelector('.dev-mgr-backdrop')?.addEventListener('mousedown', (e) => {
+      if (e.target === e.currentTarget) {
+        this.manageModal = null;
+        this.render();
+      }
+    });
+    r.querySelector('[data-mgr-act="all"]')?.addEventListener('click', () => {
+      if (!this.manageModal) return;
+      this.cb.onUiSound();
+      const ids = this.manageModal.mode === 'skins' ? SKIN_ITEMS.map((s) => s.id) : KITS.map((k) => k.id);
+      this.manageModal.selected = new Set(ids);
+      this.render();
+    });
+    r.querySelector('[data-mgr-act="none"]')?.addEventListener('click', () => {
+      if (!this.manageModal) return;
+      this.cb.onUiSound();
+      this.manageModal.selected = new Set();
+      this.render();
+    });
+    r.querySelectorAll<HTMLElement>('[data-mgr-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.manageModal) return;
+        const id = btn.dataset.mgrToggle!;
+        if (this.manageModal.selected.has(id)) this.manageModal.selected.delete(id);
+        else this.manageModal.selected.add(id);
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+    r.querySelector('[data-mgr-act="save"]')?.addEventListener('click', async () => {
+      const m = this.manageModal;
+      if (!m) return;
+      this.cb.onUiSound();
+      const ids = [...m.selected];
+      const uid = m.userId;
+      const mode = m.mode;
+      this.manageModal = null;
+      await this.runPlayerMutation(uid, async (token) => {
+        if (mode === 'skins') {
+          const saved = await adminSetSkins(uid, ids);
           await this.net.adminRefreshUser(token, uid);
-          return `Unlocked all ${count} tactical kits!`;
-        });
+          return `Saved ${saved.length}/${SKIN_ITEMS.length} skins for ${m.username}.`;
+        } else {
+          const saved = await adminSetKits(uid, ids);
+          await this.net.adminRefreshUser(token, uid);
+          return `Saved ${saved.length}/${KITS.length} kits for ${m.username}.`;
+        }
       });
     });
 
@@ -872,5 +994,78 @@ export class AdminPanel {
       }
       return msg;
     });
+  }
+
+  private renderManageModalHtml(): string {
+    const m = this.manageModal;
+    if (!m) return '';
+
+    let contentHtml = '';
+    let totalCount = 0;
+
+    if (m.mode === 'skins') {
+      totalCount = SKIN_ITEMS.length;
+      const groups: { cat: SkinCategory; label: string }[] = [
+        { cat: 'color', label: 'Accent Colors' },
+        { cat: 'head', label: 'Hats & Masks' },
+        { cat: 'visor', label: 'Visors & Optics' },
+        { cat: 'weapon', label: 'Weapon Finishes' },
+      ];
+      contentHtml = groups
+        .map((g) => {
+          const items = SKIN_ITEMS.filter((s) => s.category === g.cat);
+          const chips = items
+            .map((s) => {
+              const on = m.selected.has(s.id);
+              const rmeta = RARITY_META[s.rarity];
+              return `<button type="button" class="dev-toggle-chip ${on ? 'on' : ''}" data-mgr-toggle="${esc(s.id)}" style="border-left-color:${rmeta.color}">
+                <span class="dev-chip-name">${esc(s.name)}</span>
+                <span class="dev-chip-state">${on ? 'ON' : 'OFF'}</span>
+              </button>`;
+            })
+            .join('');
+          return `<div class="dev-mgr-group">
+            <div class="dev-mgr-gtitle">${g.label} (${items.filter((s) => m.selected.has(s.id)).length}/${items.length})</div>
+            <div class="dev-mgr-grid">${chips}</div>
+          </div>`;
+        })
+        .join('');
+    } else {
+      totalCount = KITS.length;
+      const chips = KITS.map((k) => {
+        const on = m.selected.has(k.id);
+        return `<button type="button" class="dev-toggle-chip kit ${on ? 'on' : ''}" data-mgr-toggle="${esc(k.id)}">
+          <div>
+            <div class="dev-chip-name">${esc(k.name)} <span class="dev-muted">(${esc(k.role)})</span></div>
+            <div class="dev-muted" style="font-size:10.5px;">${esc(k.primary.toUpperCase())} + ${esc(k.secondary.toUpperCase())}</div>
+          </div>
+          <span class="dev-chip-state">${on ? 'ON' : 'OFF'}</span>
+        </button>`;
+      }).join('');
+      contentHtml = `<div class="dev-mgr-grid kits">${chips}</div>`;
+    }
+
+    return `
+      <div class="dev-mgr-backdrop">
+        <div class="dev-mgr-card" role="dialog" aria-label="Manage Player Inventory">
+          <div class="dev-head">
+            <div>
+              <div class="dev-title">${m.mode === 'skins' ? 'MANAGE SKINS' : 'MANAGE KITS'} — ${esc(m.username)}</div>
+              <div class="dev-sub">Toggle individual unlocks ON or OFF (${m.selected.size}/${totalCount} enabled)</div>
+            </div>
+            <div class="dev-btn-group">
+              <button type="button" class="dev-act-btn primary" data-mgr-act="all">All</button>
+              <button type="button" class="dev-act-btn danger" data-mgr-act="none">None</button>
+              <button type="button" class="mkt-btn" data-mgr-act="close">✕</button>
+            </div>
+          </div>
+          <div class="dev-mgr-body">${contentHtml}</div>
+          <div class="dev-mgr-foot">
+            <button type="button" class="btn-secondary" data-mgr-act="close" style="padding:7px 14px;font-size:12.5px;">Cancel</button>
+            <button type="button" class="play-btn" data-mgr-act="save" style="padding:8px 22px;font-size:14px;">Save Changes</button>
+          </div>
+        </div>
+      </div>
+    `;
   }
 }

@@ -28,6 +28,7 @@ export interface OnlineMember {
   skin: SkinLoadout;
   ready: boolean;
   isHost: boolean;
+  isAdmin?: boolean;
   spectator?: boolean;
 }
 
@@ -39,6 +40,8 @@ export interface OnlineRoom {
   duration: MatchDuration;
   fillBots: boolean;
   inMatch: boolean;
+  isHiddenSolo?: boolean;
+  chatLog?: ChatMessage[];
   players: OnlineMember[];
 }
 
@@ -49,6 +52,7 @@ export interface MatchRosterEntry {
   level: number;
   team: TeamId;
   isBot: boolean;
+  isAdmin?: boolean;
   kit: KitId;
   skin: SkinLoadout;
 }
@@ -143,7 +147,7 @@ export interface NetWorldSnapshot {
 
 export interface NetworkHandlers {
   onRoomUpdate?: (room: OnlineRoom | null) => void;
-  onMatchStarted?: (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[] }) => void;
+  onMatchStarted?: (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => void;
   onWorldState?: (snap: NetWorldSnapshot) => void;
   onWorldEvents?: (events: GameEvent[]) => void;
   onRemoteInput?: (socketId: string, cmd: PlayerCommand) => void;
@@ -154,9 +158,13 @@ export interface NetworkHandlers {
   onDisconnect?: (reason: string) => void;
   onAdminAnnounce?: (message: string) => void;
   onAdminKicked?: (reason: string) => void;
-  onAdminMoved?: (data: { room: OnlineRoom; reason: string }) => void;
+  onAdminMoved?: (data: { room: OnlineRoom; reason: string; banner?: string; inMatch?: boolean; spectating?: boolean }) => void;
   onAdminMatchCmd?: (cmd: 'nuke' | 'end_round') => void;
   onAdminRefreshProfile?: () => void;
+  onHostSpawnMidmatch?: (member: OnlineMember) => void;
+  onRosterPlayerAdded?: (entry: MatchRosterEntry) => void;
+  onSoloBridgeStart?: (data: { silent: boolean; room?: OnlineRoom; spawnMember?: OnlineMember | null }) => void;
+  onSoloBridgeStop?: () => void;
 }
 
 export interface SocialHandlers {
@@ -173,7 +181,7 @@ export class NetworkClient {
   private socket: Socket | null = null;
   private handlers: NetworkHandlers = {};
   private socialHandlers: SocialHandlers = {};
-  private socialIdentity: { userId: string; username: string; accessToken: string } | null = null;
+  private socialIdentity: { userId: string; username: string; accessToken: string; level?: number } | null = null;
   private clientHello: {
     callsign: string;
     isGuest: boolean;
@@ -187,6 +195,7 @@ export class NetworkClient {
   private reconnectTimer = 0;
 
   room: OnlineRoom | null = null;
+  hiddenSoloCode: string | null = null;
   pingMs = 0;
   connected = false;
 
@@ -253,7 +262,7 @@ export class NetworkClient {
       this.room = room;
       this.handlers.onRoomUpdate?.(room);
     });
-    s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[] }) => {
+    s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => {
       this.room = data.room;
       this.handlers.onMatchStarted?.(data);
     });
@@ -279,10 +288,17 @@ export class NetworkClient {
       }
       this.handlers.onAdminKicked?.(data?.reason || 'Removed by an admin.');
     });
-    s.on('admin_moved', (data: { room?: OnlineRoom; reason?: string }) => {
+    s.on('admin_moved', (data: { room?: OnlineRoom; reason?: string; banner?: string; inMatch?: boolean; spectating?: boolean }) => {
       if (data?.room) {
+        this.hiddenSoloCode = null;
         this.room = data.room;
-        this.handlers.onAdminMoved?.({ room: data.room, reason: data.reason || 'Moved to another room by an admin.' });
+        this.handlers.onAdminMoved?.({
+          room: data.room,
+          reason: data.reason || 'Moved to another room by an admin.',
+          banner: data.banner || data.reason,
+          inMatch: Boolean(data.inMatch),
+          spectating: Boolean(data.spectating),
+        });
       }
     });
     s.on('admin_match_cmd', (data: { cmd?: 'nuke' | 'end_round' }) => {
@@ -292,6 +308,26 @@ export class NetworkClient {
     });
     s.on('admin_refresh_profile', () => {
       this.handlers.onAdminRefreshProfile?.();
+    });
+    s.on('host_spawn_midmatch', (data: { member?: OnlineMember }) => {
+      if (data?.member) this.handlers.onHostSpawnMidmatch?.(data.member);
+    });
+    s.on('roster_player_added', (data: { entry?: MatchRosterEntry }) => {
+      if (data?.entry) this.handlers.onRosterPlayerAdded?.(data.entry);
+    });
+    s.on('solo_bridge_start', (data: { silent?: boolean; room?: OnlineRoom; spawnMember?: OnlineMember | null }) => {
+      if (!data?.silent && data?.room) {
+        this.hiddenSoloCode = null;
+        this.room = data.room;
+      }
+      this.handlers.onSoloBridgeStart?.({
+        silent: Boolean(data?.silent),
+        room: data?.room,
+        spawnMember: data?.spawnMember ?? null,
+      });
+    });
+    s.on('solo_bridge_stop', () => {
+      this.handlers.onSoloBridgeStop?.();
     });
 
     // Social Presence & Real-Time 1-on-1 DM events
@@ -350,7 +386,7 @@ export class NetworkClient {
     }
   }
 
-  async connectSocial(identity: { userId: string; username: string; accessToken: string }): Promise<void> {
+  async connectSocial(identity: { userId: string; username: string; accessToken: string; level?: number }): Promise<void> {
     this.socialIdentity = identity;
     this.kickedSuppressUntil = 0;
     try {
@@ -448,18 +484,81 @@ export class NetworkClient {
     });
   }
 
-  async joinRoom(payload: { code: string; name: string; level: number; kit: KitId; skin: SkinLoadout }): Promise<OnlineRoom> {
+  async joinRoom(payload: {
+    code: string;
+    name: string;
+    level: number;
+    kit: KitId;
+    skin: SkinLoadout;
+    spectate?: boolean;
+  }): Promise<{ room: OnlineRoom; inProgress: boolean }> {
     const s = await this.ensureSocket();
+    this.kickedSuppressUntil = 0;
     return new Promise((resolve, reject) => {
-      s.emit('join_room', payload, (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
-        if (res?.ok && res.room) {
-          this.room = res.room;
-          resolve(res.room);
-        } else {
-          reject(new Error(res?.error || 'Failed to join room.'));
-        }
+      s.emit(
+        'join_room',
+        payload,
+        (res: { ok: boolean; room?: OnlineRoom; inProgress?: boolean; error?: string }) => {
+          if (res?.ok && res.room) {
+            if (!res.inProgress) this.room = res.room;
+            resolve({ room: res.room, inProgress: Boolean(res.inProgress) });
+          } else {
+            reject(new Error(res?.error || 'Failed to join room.'));
+          }
+        },
+      );
+    });
+  }
+
+  async roomKickPlayer(targetSocketId: string, reason?: string): Promise<void> {
+    if (!this.inRoom || !this.socket) throw new Error('Not in a room.');
+    return new Promise((resolve, reject) => {
+      this.socket!.emit('room_kick_player', { targetSocketId, reason }, (res: { ok: boolean; error?: string }) => {
+        if (res?.ok) resolve();
+        else reject(new Error(res?.error || 'Failed to kick player.'));
       });
     });
+  }
+
+  registerHiddenSolo(payload: {
+    mode: GameMode;
+    map: PlayableMapId;
+    duration: MatchDuration;
+    name: string;
+    level: number;
+    kit: KitId;
+    skin: SkinLoadout;
+    roster: MatchRosterEntry[];
+  }): void {
+    if (this.inRoom) return;
+    if (!this.socket || !this.socket.connected) {
+      void this.ensureSocket()
+        .then((s) => {
+          if (this.inRoom) return;
+          s.emit('register_hidden_solo', payload, (res: { ok?: boolean; code?: string }) => {
+            if (res?.ok && res.code) this.hiddenSoloCode = res.code;
+          });
+        })
+        .catch(() => {});
+      return;
+    }
+    this.socket.emit('register_hidden_solo', payload, (res: { ok?: boolean; code?: string }) => {
+      if (res?.ok && res.code) this.hiddenSoloCode = res.code;
+    });
+  }
+
+  closeHiddenSolo(): void {
+    if (!this.hiddenSoloCode) return;
+    this.hiddenSoloCode = null;
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('close_hidden_solo');
+    }
+  }
+
+  confirmMidmatchSpawn(targetSocketId: string, entry: MatchRosterEntry, roster: MatchRosterEntry[]): void {
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('host_midmatch_ready', { targetSocketId, entry, roster });
+    }
   }
 
   leaveRoom(): void {
@@ -497,13 +596,13 @@ export class NetworkClient {
   }
 
   sendWorldState(snap: NetWorldSnapshot): void {
-    if (this.inRoom && this.isHost) {
+    if ((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) {
       this.socket?.emit('world_state', snap);
     }
   }
 
   sendWorldEvents(events: GameEvent[]): void {
-    if (this.inRoom && this.isHost && events.length > 0) {
+    if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && events.length > 0) {
       this.socket?.emit('world_events', events);
     }
   }
@@ -514,9 +613,9 @@ export class NetworkClient {
     }
   }
 
-  sendTelemetry(ping: number, kills: number, hp: number | null): void {
-    if (this.inRoom) {
-      this.socket?.emit('client_telemetry', { ping, kills, hp });
+  sendTelemetry(ping: number, kills: number, hp: number | null, level?: number): void {
+    if (this.inRoom || (this.hiddenSoloCode && this.connected)) {
+      this.socket?.emit('client_telemetry', { ping, kills, hp, level });
     }
   }
 
@@ -544,20 +643,31 @@ export class NetworkClient {
     payload: {
       roomCode: string;
       spectate?: boolean;
+      ghost?: boolean;
       name: string;
       level: number;
       kit: KitId;
       skin: SkinLoadout;
     },
   ): Promise<OnlineRoom> {
-    const res = await this.emitAdmin<{ ok: boolean; room?: OnlineRoom; error?: string }>('admin:join_room', {
+    const res = await this.emitAdmin<{ ok: boolean; room?: OnlineRoom; ghost?: boolean; error?: string }>('admin:join_room', {
       accessToken,
       ...payload,
     });
     if (!res.room) throw new Error('Failed to join room.');
     this.room = res.room;
-    this.handlers.onRoomUpdate?.(res.room);
+    if (!payload.ghost) this.handlers.onRoomUpdate?.(res.room);
     return res.room;
+  }
+
+  async adminRoomChat(accessToken: string, roomCode: string, message: string, level: number): Promise<ChatMessage[]> {
+    const res = await this.emitAdmin<{ ok: boolean; chatLog?: ChatMessage[]; error?: string }>('admin:room_chat', {
+      accessToken,
+      roomCode,
+      message,
+      level,
+    });
+    return Array.isArray(res.chatLog) ? res.chatLog : [];
   }
 
   async adminMovePlayer(accessToken: string, targetSocketId: string, destinationRoomCode: string): Promise<void> {

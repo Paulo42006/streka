@@ -19,7 +19,13 @@ import {
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
 import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
-import { NetworkClient, type MatchRosterEntry, type NetWorldSnapshot, type OnlineRoom } from '../network/NetworkClient';
+import {
+  NetworkClient,
+  type MatchRosterEntry,
+  type NetWorldSnapshot,
+  type OnlineMember,
+  type OnlineRoom,
+} from '../network/NetworkClient';
 import { SessionTracker } from '../services/analytics';
 import { persistOnlineMatchStats } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
@@ -131,6 +137,9 @@ export class Game {
   private adminPanel: AdminPanel;
   private tracker: SessionTracker;
   private telemetryTimer = 0;
+  private soloBridged = false;
+  private activeRoster: MatchRosterEntry[] = [];
+  private pendingMovedBanner = '';
   private chat: Chat;
   private pickupXp = 0;
   private matchStartedAt = 0;
@@ -206,9 +215,14 @@ export class Game {
       this.audio.unlock();
       this.input.requestHudNuke();
     };
+    this.hud.onSpectateBack = () => {
+      this.audio.unlock();
+      this.toLobby();
+    };
     this.chat = new Chat(overlay, {
       getPlayerName: () => this.profile.data.name || 'Player_1',
       getPlayerLevel: () => this.profile.level,
+      isPlayerAdmin: () => this.menu.isAdmin(),
       onTypingChange: (typing) => {
         if (this.state === 'playing') {
           this.input.enabled = !typing && !this.adminPanel?.isOpen;
@@ -284,7 +298,7 @@ export class Game {
     });
 
     this.net.setHandlers({
-      onRoomUpdate: () => this.menu.refresh(),
+      onRoomUpdate: (room) => this.menu.onRoomUpdated(room),
       onMatchStarted: ({ room, resolvedMap, roster }) => {
         if (!this.net.isHost) {
           this.startOnlineAsClient(room, resolvedMap, roster);
@@ -353,12 +367,16 @@ export class Game {
           mergeCommandEdges(st.queue[0], dropped);
         }
       },
-      onChatMessage: (msg) => this.chat.push(msg),
+      onChatMessage: (msg) => {
+        this.chat.push(msg);
+        this.menu.pushRoomChat(msg);
+      },
       onMatchAborted: (reason) => {
         this.returnToLobbyWithMsg(reason);
       },
-      onReturnToRoom: () => {
+      onReturnToRoom: (room) => {
         this.returnToLobbyWithMsg('Returned to room lobby.');
+        if (room) this.menu.openWaitingRoomWithBanner('');
       },
       onPlayerLeft: (socketId) => {
         const pid = this.socketToPlayerId.get(socketId);
@@ -387,11 +405,11 @@ export class Game {
       onAdminKicked: (reason) => {
         this.returnToLobbyWithMsg(`Removed from room: ${reason}`);
       },
-      onAdminMoved: ({ room, reason }) => {
-        this.handleAdminMoved(room, reason);
+      onAdminMoved: ({ room, reason, banner, inMatch }) => {
+        this.handleAdminMoved(room, banner || reason, Boolean(inMatch));
       },
       onAdminMatchCmd: (cmd) => {
-        if (this.netRole === 'host' && (this.state === 'playing' || this.state === 'paused')) {
+        if ((this.netRole === 'host' || this.soloBridged) && (this.state === 'playing' || this.state === 'paused')) {
           if (cmd === 'nuke') this.world.adminTriggerNuke();
           else if (cmd === 'end_round') this.world.adminForceEndRound();
           if (this.world.events.length > 0) this.net.sendWorldEvents(this.world.events);
@@ -401,6 +419,39 @@ export class Game {
       },
       onAdminRefreshProfile: () => {
         void this.menu.rehydrateAccount();
+      },
+      onHostSpawnMidmatch: (member) => {
+        if (this.netRole === 'host' && (this.state === 'playing' || this.state === 'paused')) {
+          this.spawnMidmatchPlayer(member);
+        }
+      },
+      onRosterPlayerAdded: (entry) => {
+        if (this.netRole === 'client' && (this.state === 'playing' || this.state === 'paused')) {
+          if (!this.world.get(entry.id)) {
+            const p = this.world.addPlayer(entry.name, entry.team, entry.isBot, { ...entry.skin }, getKit(entry.kit));
+            p.id = entry.id;
+            p.isAdmin = Boolean(entry.isAdmin);
+            p.alive = true;
+            this.playerLevels.set(entry.id, entry.level);
+          }
+        }
+      },
+      onSoloBridgeStart: ({ silent, room, spawnMember }) => {
+        if (this.state !== 'playing' && this.state !== 'paused') return;
+        this.soloBridged = true;
+        if (!silent && room) {
+          // Promote local solo match cleanly into a live online host match!
+          this.netRole = 'host';
+          this.socketToPlayerId.set(this.net.socketId, this.localId);
+          this.syncBackgroundHostTick();
+          if (spawnMember) {
+            this.spawnMidmatchPlayer(spawnMember);
+          }
+        }
+        this.net.sendWorldState(this.world.serializeNet());
+      },
+      onSoloBridgeStop: () => {
+        this.soloBridged = false;
       },
     });
 
@@ -660,6 +711,7 @@ export class Game {
     const pTeam: TeamId = isTeam ? 1 : 0;
     const localKit = getKit(this.profile.data.kit);
     const local = world.addPlayer(this.profile.data.name || 'Player_1', pTeam, false, { ...this.profile.data.equipped }, localKit);
+    local.isAdmin = this.menu.isAdmin();
     this.localId = local.id;
 
     for (let i = 1; i < total; i++) {
@@ -684,6 +736,7 @@ export class Game {
 
   private startMatch(resetRound: boolean): void {
     this.netRole = 'offline';
+    this.soloBridged = false;
     this.socketToPlayerId.clear();
     this.remoteQueues.clear();
     this.interpTargets.clear();
@@ -706,6 +759,63 @@ export class Game {
     this.setMatchProtection(true);
     this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
     this.tracker.onMatchStart(this.world.mode, this.map.id, this.matchKitUsed);
+
+    // Silently register a hidden solo/bot room on streka-server (0% Render CPU unless Admin bridges in)
+    const roster: MatchRosterEntry[] = this.world.players.map((pl) => ({
+      id: pl.id,
+      socketId: pl.isBot ? null : this.net.socketId || null,
+      name: pl.name,
+      level: pl.isBot ? Math.max(1, ((pl.id * 3) % 7) + 1) : this.profile.level,
+      team: pl.team,
+      isBot: pl.isBot,
+      isAdmin: pl.isAdmin,
+      kit: pl.kit.id,
+      skin: { ...pl.skin },
+    }));
+    this.activeRoster = roster;
+    this.net.registerHiddenSolo({
+      mode: this.world.mode,
+      map: this.map.id,
+      duration: this.profile.data.duration ?? 60,
+      name: this.profile.data.name || 'Player_1',
+      level: this.profile.level,
+      kit: this.matchKitUsed,
+      skin: { ...this.profile.data.equipped },
+      roster,
+    });
+  }
+
+  private spawnMidmatchPlayer(member: OnlineMember): void {
+    if (this.socketToPlayerId.has(member.socketId)) return;
+    const isTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
+    let team: TeamId = 0;
+    if (isTeam) {
+      const rCount = this.world.players.filter((p) => p.team === 1 && !p.disconnected).length;
+      const bCount = this.world.players.filter((p) => p.team === 2 && !p.disconnected).length;
+      team = rCount <= bCount ? 1 : 2;
+    }
+    const p = this.world.addPlayer(member.name, team, false, { ...member.skin }, getKit(member.kit));
+    p.isAdmin = Boolean(member.isAdmin);
+    const sp = this.world.match.pickSpawn(this.world, p);
+    p.spawn(sp.x, sp.y);
+    this.socketToPlayerId.set(member.socketId, p.id);
+    this.playerLevels.set(p.id, member.level);
+    this.world.events.push({ type: 'spawn', id: p.id });
+
+    const entry: MatchRosterEntry = {
+      id: p.id,
+      socketId: member.socketId,
+      name: member.name,
+      level: member.level,
+      team,
+      isBot: false,
+      isAdmin: Boolean(member.isAdmin),
+      kit: member.kit,
+      skin: { ...member.skin },
+    };
+    this.activeRoster = [...this.activeRoster, entry];
+    this.net.confirmMidmatchSpawn(member.socketId, entry, this.activeRoster);
+    this.net.sendWorldState(this.world.serializeNet());
   }
 
   private startOnlineAsHost(resetRound: boolean): void {
@@ -748,13 +858,25 @@ export class Game {
 
     // Add active (non-spectator) human players from the room
     this.localId = -1;
+    this.soloBridged = false;
     activePlayers.forEach((m, i) => {
       const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const p = world.addPlayer(m.name, team, false, { ...m.skin }, getKit(m.kit));
+      p.isAdmin = Boolean(m.isAdmin);
       this.socketToPlayerId.set(m.socketId, p.id);
       this.playerLevels.set(p.id, m.level);
       if (m.socketId === this.net.socketId) this.localId = p.id;
-      roster.push({ id: p.id, socketId: m.socketId, name: m.name, level: m.level, team, isBot: false, kit: m.kit, skin: { ...m.skin } });
+      roster.push({
+        id: p.id,
+        socketId: m.socketId,
+        name: m.name,
+        level: m.level,
+        team,
+        isBot: false,
+        isAdmin: Boolean(m.isAdmin),
+        kit: m.kit,
+        skin: { ...m.skin },
+      });
     });
 
     // Optional Fill with Bots
@@ -769,8 +891,9 @@ export class Game {
       this.bots.push(new BotController(b.id));
       const bLv = Math.max(1, ((b.id * 3) % 7) + 1);
       this.playerLevels.set(b.id, bLv);
-      roster.push({ id: b.id, socketId: null, name: bName, level: bLv, team, isBot: true, kit: kit.id, skin });
+      roster.push({ id: b.id, socketId: null, name: bName, level: bLv, team, isBot: true, isAdmin: false, kit: kit.id, skin });
     }
+    this.activeRoster = roster;
 
     world.start();
     const local = world.get(this.localId);
@@ -829,9 +952,11 @@ export class Game {
     for (const r of roster) {
       const p = world.addPlayer(r.name, r.team, r.isBot, { ...r.skin }, getKit(r.kit));
       p.id = r.id;
+      p.isAdmin = Boolean(r.isAdmin);
       this.playerLevels.set(r.id, r.level);
       if (r.socketId === this.net.socketId) this.localId = r.id;
     }
+    this.activeRoster = roster;
     world.start();
     this.world = world;
     this.spectateId = -1;
@@ -853,6 +978,13 @@ export class Game {
     this.setMatchProtection(true);
     this.canvas.classList.toggle('playing', !this.adminPanel.isOpen);
     this.tracker.onMatchStart(room.mode, resolvedMap, this.matchKitUsed);
+    if (this.pendingMovedBanner) {
+      const banner = this.pendingMovedBanner;
+      this.pendingMovedBanner = '';
+      this.audio.nukeReady();
+      this.hud.announceNuke(`⚡ ${banner}`, true);
+      this.chat.push({ level: 0, author: 'ADMIN', text: banner, system: true });
+    }
   }
 
   private applyClientSnapshot(snap: NetWorldSnapshot): void {
@@ -880,10 +1012,27 @@ export class Game {
     this.menu.setRoomMessage(msg);
   }
 
-  /** Transitions cleanly when an admin pulls/moves this player to another room (without calling leaveRoom). */
-  private handleAdminMoved(_room: OnlineRoom, reason: string): void {
+  /** Transitions cleanly when an admin pulls/moves this player (Waiting Room OR Live Match flow). */
+  private handleAdminMoved(_room: OnlineRoom, banner: string, inMatch: boolean): void {
+    this.net.closeHiddenSolo();
+    this.soloBridged = false;
     this.netRole = 'offline';
     this.syncBackgroundHostTick();
+    if (inMatch) {
+      // Destination match is already live — match_started arrives right after spawn/spectate handoff
+      this.pendingMovedBanner = banner;
+      this.state = 'menu';
+      this.input.enabled = false;
+      this.setMatchProtection(false);
+      this.canvas.classList.remove('playing');
+      this.hud.setDeathTint(false);
+      this.hud.setTabBoard(false);
+      this.tabHeld = false;
+      this.hud.hideModal();
+      this.menu.show();
+      this.menu.openWaitingRoomWithBanner(banner);
+      return;
+    }
     this.state = 'menu';
     this.input.enabled = false;
     this.setMatchProtection(false);
@@ -896,7 +1045,7 @@ export class Game {
     this.round = 1;
     this.world = this.createWorld('tdm', true);
     this.menu.show();
-    if (reason) this.menu.setRoomMessage(reason);
+    this.menu.openWaitingRoomWithBanner(banner);
   }
 
   private pause(): void {
@@ -944,6 +1093,8 @@ export class Game {
     } else if (this.netRole === 'client' && this.net.inRoom) {
       this.net.leaveRoom();
     }
+    this.net.closeHiddenSolo();
+    this.soloBridged = false;
     this.netRole = 'offline';
     this.syncBackgroundHostTick();
     this.state = 'menu';
@@ -1193,13 +1344,13 @@ export class Game {
       }
 
       this.world.step(dt, commands);
-      if (this.netRole === 'host' && this.world.events.length > 0) {
+      if ((this.netRole === 'host' || this.soloBridged) && this.world.events.length > 0) {
         this.net.sendWorldEvents(this.world.events);
       }
       this.consumeEvents();
 
-      // Broadcast authoritative world snapshot at 24 Hz (~41.7 ms) when hosting
-      if (this.netRole === 'host') {
+      // Broadcast authoritative world snapshot at 24 Hz (~41.7 ms) when hosting or silently bridged to an Admin
+      if (this.netRole === 'host' || this.soloBridged) {
         this.netSnapTimer -= dt;
         if (this.netSnapTimer <= 0) {
           this.netSnapTimer = 1 / HOST_SNAPSHOT_HZ;
@@ -1262,11 +1413,11 @@ export class Game {
 
     this.hud.update(dt, local);
     this.chat.update(dt);
-    if (this.net.inRoom) {
+    if (this.net.inRoom || this.net.hiddenSoloCode) {
       this.telemetryTimer -= dt;
       if (this.telemetryTimer <= 0) {
         this.telemetryTimer = 2.5;
-        this.net.sendTelemetry(this.net.pingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null);
+        this.net.sendTelemetry(this.net.pingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null, this.profile.level);
       }
     }
     if (this.tabHeld && this.state === 'playing') {

@@ -28,9 +28,10 @@ import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from 
 import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
-import type { NetworkClient } from '../network/NetworkClient';
-import { isAdminAccount } from '../services/admin';
+import type { NetworkClient, OnlineRoom } from '../network/NetworkClient';
+import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
 import { flushCloudProfileSync, type AccountSummary } from '../services/supabase';
+import type { ChatMessage } from './Chat';
 import { SocialPanel } from './SocialPanel';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
@@ -72,6 +73,13 @@ export class Menu {
   private roomMsg = 'Create a room code or join a friend online.';
   private roomCodeInput = '';
   private roomBusy = false;
+  private waitingRoomOpen = false;
+  private roomChatLog: ChatMessage[] = [];
+  private roomChatDraft = '';
+  private movedBanner = '';
+  private copiedCodeFlash = false;
+  private settingsOpen = false;
+  private pendingSpectateRoom: OnlineRoom | null = null;
   private previewRaf = 0;
   private previewT = 0;
 
@@ -139,6 +147,37 @@ export class Menu {
   setRoomMessage(msg: string): void {
     this.roomMsg = msg;
     if (this.visible) this.render();
+  }
+
+  onRoomUpdated(room: OnlineRoom | null): void {
+    if (!room) {
+      this.waitingRoomOpen = false;
+      this.roomChatLog = [];
+    } else if (Array.isArray(room.chatLog) && room.chatLog.length > 0 && this.roomChatLog.length === 0) {
+      this.roomChatLog = [...room.chatLog];
+    }
+    if (this.visible) this.render();
+  }
+
+  openWaitingRoomWithBanner(banner: string): void {
+    if (banner) this.movedBanner = banner;
+    if (this.net.room) {
+      this.waitingRoomOpen = true;
+      if (Array.isArray(this.net.room.chatLog)) this.roomChatLog = [...this.net.room.chatLog];
+    }
+    if (this.visible) this.render();
+  }
+
+  pushRoomChat(msg: ChatMessage): void {
+    this.roomChatLog.push(msg);
+    if (this.roomChatLog.length > 40) this.roomChatLog.shift();
+    if (this.visible && this.waitingRoomOpen) {
+      const box = this.root?.querySelector<HTMLElement>('.wr-chat-list');
+      if (box) {
+        box.innerHTML = this.renderRoomChatLinesHtml();
+        box.scrollTop = box.scrollHeight;
+      }
+    }
   }
 
   refresh(): void {
@@ -248,32 +287,16 @@ export class Menu {
 
     const roomPanelHtml = room
       ? `
-        <div class="panel-title"><span>Private Room</span><span class="mode-tag" style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'ONLINE'}</span></div>
+        <div class="panel-title"><span>Active Room</span><span class="mode-tag" style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'ONLINE'}</span></div>
         <div class="room-code-bar">
           <span class="room-code-val">${room.code}</span>
           <div style="display:flex;gap:4px;">
-            <button class="mkt-btn" data-act="copy-code">Copy</button>
+            <button class="mkt-btn" data-act="copy-code">${this.copiedCodeFlash ? 'Copied!' : 'Copy'}</button>
             <button class="mkt-btn" data-act="leave-room" style="color:#f87171;">Leave</button>
           </div>
         </div>
-        <div class="room-players">
-          ${room.players
-            .map(
-              (m) => `<div class="room-player-row">
-                <span><span class="chat-lv">[Lv.${m.level}]</span> ${escapeAttr(m.name)}</span>
-                <span class="mode-tag" style="color:${m.isHost ? '#f5b942' : m.spectator ? '#38bdf8' : '#4ade80'}">${m.isHost ? 'HOST' : m.spectator ? 'SPEC' : 'READY'}</span>
-              </div>`,
-            )
-            .join('')}
-        </div>
-        ${
-          isHost
-            ? `<label class="room-toggle" data-act="toggle-bots">
-                <span>Fill with Bots</span>
-                <span style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF (PvP)'}</span>
-              </label>`
-            : `<div class="room-status">Fill with Bots: <strong>${room.fillBots ? 'ON' : 'OFF'}</strong> • Waiting for host to start...</div>`
-        }
+        <div class="room-status">${room.players.length} player${room.players.length === 1 ? '' : 's'} • ${MODE_INFO[room.mode].short} • ${room.duration}s</div>
+        <button class="btn-secondary" data-act="open-waiting-room" style="width:100%;border-color:rgba(245,185,66,0.55);color:#fde68a;">Open Waiting Room</button>
       `
       : `
         <div class="panel-title"><span>Private Room (Code)</span><span class="mode-tag">ONLINE</span></div>
@@ -290,7 +313,7 @@ export class Menu {
     const playBtnHtml = room
       ? isHost
         ? `<button class="play-btn" data-act="start-online">Start Online Match</button>`
-        : `<button class="play-btn" disabled style="opacity:0.6;cursor:default;">Waiting for Host...</button>`
+        : `<button class="play-btn" data-act="open-waiting-room">Open Waiting Room</button>`
       : `<button class="play-btn" data-act="play">Play Match</button>`;
 
     this.root.innerHTML = `
@@ -307,6 +330,7 @@ export class Menu {
             <div class="xp-bar"><i style="width:${xpPct}%"></i></div>
           </div>
           <div class="coin-pill" title="Strekas">${strekasIconSvg(18)}<span>${p.coins}</span><small class="streka-unit">STREKAS</small></div>
+          <button class="icon-btn" data-act="open-settings" title="Audio &amp; Game Controls">⚙ Settings</button>
           <button class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
         </div>
       </div>
@@ -333,7 +357,7 @@ export class Menu {
           ${centerContent}
         </div>
 
-        <div class="panel">
+        <div class="panel panel-right-clean">
           <div class="panel-title"><span>Operator</span><span>${p.isGuest ? 'GUEST' : `Lv. ${p.level}`}</span></div>
           <div>
             <label class="field-label" for="callsign">${p.isGuest ? 'Guest Callsign' : 'Account Username'}</label>
@@ -341,17 +365,6 @@ export class Menu {
           </div>
 
           ${roomPanelHtml}
-
-          <div class="controls-mini">
-            <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
-            <kbd>Space</kbd><span>Jump / Wall-Jump</span>
-            <kbd>S×2</kbd><span>Crouch / Drop Platform</span>
-            <kbd>Shift</kbd><span>Dodge Roll</span>
-            <kbd>4 / 5</kbd><span>Frag / Smoke Grenade</span>
-            <kbd>G / X</kbd><span>Throw Knife / Drop Gun</span>
-            <kbd>N</kbd><span>Call Nuke (5-Streak)</span>
-            <kbd>Tab</kbd><span>Scoreboard • Y Chat</span>
-          </div>
         </div>
       </div>
 
@@ -375,6 +388,9 @@ export class Menu {
           ${playBtnHtml}
         </div>
       </div>
+      ${this.renderWaitingRoomModalHtml()}
+      ${this.renderSpectateChoiceModalHtml()}
+      ${this.renderSettingsModalHtml()}
       ${this.social.renderAuthModalHtml()}
     `;
 
@@ -386,6 +402,7 @@ export class Menu {
     });
     this.paintKitIcons();
     if (this.tab === 'crates') this.paintRouletteIcons();
+    if (this.waitingRoomOpen && this.net.room) this.paintWaitingRoomSkins();
 
     // Restore scroll positions
     const leftEl = this.root.querySelector<HTMLElement>('.panel');
@@ -785,10 +802,12 @@ export class Menu {
       if (this.profile.hasKit(id)) {
         this.profile.selectKit(id);
         void flushCloudProfileSync(this.profile);
+        this.syncLobbyPresence();
         if (this.net.inRoom) this.net.updateMember({ kit: id });
         this.cb.onUiSound();
       } else if (this.profile.buyKit(id)) {
         void flushCloudProfileSync(this.profile);
+        this.syncLobbyPresence();
         if (this.net.inRoom) this.net.updateMember({ kit: id });
         this.cb.onCoinSound();
       } else {
@@ -838,6 +857,7 @@ export class Menu {
         const kid = el.dataset.equipKit as KitId;
         if (this.profile.hasKit(kid)) {
           this.profile.selectKit(kid);
+          this.syncLobbyPresence();
           if (this.net.inRoom) this.net.updateMember({ kit: kid });
           this.cb.onUiSound();
           this.render();
@@ -853,6 +873,7 @@ export class Menu {
         if (this.profile.hasSkin(item.id)) {
           this.profile.equip(item);
           void flushCloudProfileSync(this.profile);
+          this.syncLobbyPresence();
           if (this.net.inRoom) this.net.updateMember({ skin: { ...this.profile.data.equipped } });
           this.cb.onUiSound();
           this.render();
@@ -969,6 +990,8 @@ export class Menu {
         });
         this.roomCodeInput = room.code;
         this.roomMsg = `Room <strong>${room.code}</strong> ready!`;
+        this.roomChatLog = Array.isArray(room.chatLog) ? [...room.chatLog] : [];
+        this.waitingRoomOpen = true;
       } catch (err) {
         this.roomMsg = err instanceof Error ? err.message : 'Could not connect to server.';
       } finally {
@@ -988,13 +1011,20 @@ export class Menu {
       this.roomMsg = `Joining ${this.roomCodeInput}...`;
       this.render();
       try {
-        await this.net.joinRoom({
+        const res = await this.net.joinRoom({
           code: this.roomCodeInput,
           name: this.profile.data.name || 'Player_1',
           level: this.profile.level,
           kit: this.profile.data.kit,
           skin: { ...this.profile.data.equipped },
         });
+        if (res.inProgress) {
+          this.pendingSpectateRoom = res.room;
+          this.roomMsg = `Room ${res.room.code} is currently in a match.`;
+        } else {
+          this.roomChatLog = Array.isArray(res.room.chatLog) ? [...res.room.chatLog] : [];
+          this.waitingRoomOpen = true;
+        }
       } catch (err) {
         this.roomMsg = err instanceof Error ? err.message : 'Failed to join room.';
       } finally {
@@ -1003,35 +1033,195 @@ export class Menu {
       }
     });
 
-    r.querySelector('[data-act="copy-code"]')?.addEventListener('click', () => {
-      if (!this.net.room) return;
-      void navigator.clipboard?.writeText(this.net.room.code);
-      this.cb.onUiSound();
+    r.querySelectorAll<HTMLElement>('[data-act="copy-code"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.net.room) return;
+        void navigator.clipboard?.writeText(this.net.room.code);
+        this.copiedCodeFlash = true;
+        this.cb.onUiSound();
+        this.render();
+        window.setTimeout(() => {
+          this.copiedCodeFlash = false;
+          if (this.visible) this.render();
+        }, 1400);
+      });
     });
 
-    r.querySelector('[data-act="leave-room"]')?.addEventListener('click', () => {
-      this.net.leaveRoom();
-      this.roomMsg = 'Left room. Offline play ready.';
+    r.querySelectorAll<HTMLElement>('[data-act="leave-room"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.net.leaveRoom();
+        this.waitingRoomOpen = false;
+        this.movedBanner = '';
+        this.roomChatLog = [];
+        this.roomMsg = 'Left room. Offline play ready.';
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="open-waiting-room"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.net.room) return;
+        this.waitingRoomOpen = true;
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelector('[data-act="min-waiting-room"]')?.addEventListener('click', () => {
+      this.waitingRoomOpen = false;
       this.cb.onUiSound();
       this.render();
     });
 
-    r.querySelector('[data-act="toggle-bots"]')?.addEventListener('click', () => {
-      if (!this.net.room || !this.net.isHost) return;
-      this.net.updateRoomSettings({ fillBots: !this.net.room.fillBots });
+    r.querySelector('[data-act="dismiss-moved"]')?.addEventListener('click', () => {
+      this.movedBanner = '';
+      this.render();
+    });
+
+    r.querySelector('[data-act="toggle-ready"]')?.addEventListener('click', () => {
+      const rm = this.net.room;
+      if (!rm || this.net.isHost) return;
+      const me = rm.players.find((m) => m.socketId === this.net.socketId);
+      if (!me) return;
+      this.net.updateMember({ ready: !me.ready, level: this.profile.level });
       this.cb.onUiSound();
     });
 
-    r.querySelector('[data-act="start-online"]')?.addEventListener('click', () => {
-      this.cb.onUiSound();
-      this.cb.onStartOnline();
+    r.querySelectorAll<HTMLElement>('[data-wr-kick]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const sid = btn.dataset.wrKick!;
+        this.cb.onUiSound();
+        try {
+          await this.net.roomKickPlayer(sid);
+        } catch (err) {
+          this.roomMsg = err instanceof Error ? err.message : 'Failed to kick player.';
+          this.render();
+        }
+      });
     });
 
-    r.querySelector('[data-act="mute"]')?.addEventListener('click', () => {
-      const muted = this.cb.onToggleMute();
-      this.profile.data.muted = muted;
+    const wrModeSel = r.querySelector<HTMLSelectElement>('#wrModeSel');
+    wrModeSel?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      const m = wrModeSel.value as GameMode;
+      this.profile.data.mode = m;
+      const fixMap = m === 'ctf' && this.net.room?.map === 'sandbox' ? 'industrial' : undefined;
+      if (fixMap) this.profile.data.map = fixMap;
       this.profile.save();
+      this.net.updateRoomSettings({ mode: m, ...(fixMap ? { map: fixMap } : {}) });
+      this.cb.onUiSound();
+    });
+    const wrMapSel = r.querySelector<HTMLSelectElement>('#wrMapSel');
+    wrMapSel?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      const mp = wrMapSel.value as MapId;
+      this.profile.data.map = mp;
+      this.profile.save();
+      this.net.updateRoomSettings({ map: mp });
+      this.cb.onUiSound();
+    });
+    const wrDurSel = r.querySelector<HTMLSelectElement>('#wrDurSel');
+    wrDurSel?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      const d = Number(wrDurSel.value) as MatchDuration;
+      this.profile.data.duration = d;
+      this.profile.save();
+      this.net.updateRoomSettings({ duration: d });
+      this.cb.onUiSound();
+    });
+
+    const wrChatInp = r.querySelector<HTMLInputElement>('#wrChatInput');
+    wrChatInp?.addEventListener('input', () => {
+      this.roomChatDraft = wrChatInp.value;
+    });
+    r.querySelector<HTMLFormElement>('#wrChatForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = this.roomChatDraft.trim();
+      if (!text || !this.net.inRoom) return;
+      this.roomChatDraft = '';
+      if (wrChatInp) wrChatInp.value = '';
+      this.net.sendChat({
+        level: this.profile.level,
+        author: this.profile.data.name || 'Player_1',
+        text,
+        isAdmin: this.isAdmin(),
+        color: this.isAdmin() ? '#c084fc' : '#f5b942',
+      });
+    });
+
+    // In-progress room choice overlay (SPECTATE / BACK TO LOBBY for ALL players)
+    r.querySelector('[data-act="spec-confirm"]')?.addEventListener('click', async () => {
+      const target = this.pendingSpectateRoom;
+      if (!target) return;
+      this.cb.onUiSound();
+      this.pendingSpectateRoom = null;
+      this.roomBusy = true;
       this.render();
+      try {
+        await this.net.joinRoom({
+          code: target.code,
+          name: this.profile.data.name || 'Player_1',
+          level: this.profile.level,
+          kit: this.profile.data.kit,
+          skin: { ...this.profile.data.equipped },
+          spectate: true,
+        });
+      } catch (err) {
+        this.roomMsg = err instanceof Error ? err.message : 'Failed to spectate room.';
+      } finally {
+        this.roomBusy = false;
+        if (this.visible) this.render();
+      }
+    });
+    r.querySelector('[data-act="spec-cancel"]')?.addEventListener('click', () => {
+      this.pendingSpectateRoom = null;
+      this.cb.onUiSound();
+      this.render();
+    });
+
+    // Settings Modal (Audio + Game Controls)
+    r.querySelector('[data-act="open-settings"]')?.addEventListener('click', () => {
+      this.settingsOpen = true;
+      this.cb.onUiSound();
+      this.render();
+    });
+    r.querySelectorAll<HTMLElement>('[data-act="close-settings"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.settingsOpen = false;
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+    r.querySelector('.settings-backdrop')?.addEventListener('mousedown', (e) => {
+      if (e.target === e.currentTarget) {
+        this.settingsOpen = false;
+        this.render();
+      }
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="toggle-bots"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.net.room || !this.net.isHost) return;
+        this.net.updateRoomSettings({ fillBots: !this.net.room.fillBots });
+        this.cb.onUiSound();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="start-online"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.cb.onUiSound();
+        this.cb.onStartOnline();
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="mute"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const muted = this.cb.onToggleMute();
+        this.profile.data.muted = muted;
+        this.profile.save();
+        this.render();
+      });
     });
 
     r.querySelector('[data-act="open-dev"]')?.addEventListener('click', () => {
@@ -1043,6 +1233,274 @@ export class Menu {
     r.querySelector('[data-act="play"]')?.addEventListener('click', () => {
       this.cb.onUiSound();
       this.cb.onPlay();
+    });
+  }
+
+  private renderRoomChatLinesHtml(): string {
+    if (this.roomChatLog.length === 0) {
+      return `<div class="wr-chat-empty">Room chat ready. System events &amp; messages appear here.</div>`;
+    }
+    return this.roomChatLog
+      .map((m) => {
+        if (m.system) return `<div class="wr-chat-line sys">${escapeAttr(m.text)}</div>`;
+        const author = m.isAdmin
+          ? `${renderStyledNameHtml(m.author, true)}:`
+          : `<span style="color:${m.color || '#f5b942'};font-weight:700;">${escapeAttr(m.author)}:</span>`;
+        return `<div class="wr-chat-line"><span class="chat-lv">[Lv.${m.level}]</span> ${author} <span>${escapeAttr(m.text)}</span></div>`;
+      })
+      .join('');
+  }
+
+  private renderWaitingRoomModalHtml(): string {
+    const room = this.net.room;
+    if (!this.waitingRoomOpen || !room) return '';
+    const isHost = this.net.isHost;
+    const isAdmin = this.isAdmin();
+    const mySid = this.net.socketId;
+    const me = room.players.find((m) => m.socketId === mySid);
+    const nonHost = room.players.filter((m) => !m.isHost && !m.spectator);
+    const readyCount = room.players.filter((m) => m.isHost || m.ready).length;
+    const allReady = nonHost.every((m) => m.ready);
+
+    const modeOpts = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
+      .map((m) => `<option value="${m}" ${room.mode === m ? 'selected' : ''}>${MODE_INFO[m].name}</option>`)
+      .join('');
+    const mapPool = room.mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
+    const mapOpts = mapPool
+      .map((mp) => `<option value="${mp.id}" ${room.map === mp.id ? 'selected' : ''}>${mp.name}</option>`)
+      .join('');
+    const durOpts = ([60, 90, 120] as MatchDuration[])
+      .map((d) => `<option value="${d}" ${room.duration === d ? 'selected' : ''}>${d}s</option>`)
+      .join('');
+
+    const playerCards = room.players
+      .map((m, idx) => {
+        const isSelf = m.socketId === mySid;
+        const canKick = !isSelf && (isHost || isAdmin);
+        const kitDef = getKit(m.kit);
+        const statusHtml = m.isHost
+          ? `<span class="wr-pill host">★ HOST</span>`
+          : m.spectator
+            ? `<span class="wr-pill spec">SPEC</span>`
+            : m.ready
+              ? `<span class="wr-pill ready">✓ READY</span>`
+              : `<span class="wr-pill wait">NOT READY</span>`;
+
+        return `<div class="wr-player-card ${isSelf ? 'self' : ''} ${m.isAdmin ? 'is-admin' : ''}">
+          <canvas class="wr-skin-canvas" data-wr-idx="${idx}" width="64" height="78"></canvas>
+          <div class="wr-player-info">
+            <div class="wr-player-name">${renderStyledNameHtml(m.name, m.isAdmin)}</div>
+            <div class="wr-player-meta">
+              <span class="chat-lv">Lv. ${m.level}</span>
+              <span>•</span>
+              <span>${escapeAttr(kitDef.name)}</span>
+            </div>
+            <div class="wr-player-badges">
+              ${statusHtml}
+              ${canKick ? `<button type="button" class="wr-kick-btn" data-wr-kick="${escapeAttr(m.socketId)}">Kick</button>` : ''}
+            </div>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    const mapName = MAP_LIST.find((m) => m.id === room.map)?.name ?? room.map;
+
+    return `
+      <div class="wr-backdrop">
+        <div class="wr-modal" role="dialog" aria-label="Waiting Room">
+          <div class="wr-header">
+            <div class="wr-header-left">
+              <div>
+                <div class="wr-kicker">PRIVATE WAITING ROOM</div>
+                <div class="wr-code-row">
+                  <span class="wr-code">${escapeAttr(room.code)}</span>
+                  <button type="button" class="mkt-btn" data-act="copy-code">${this.copiedCodeFlash ? '✓ Copied!' : 'Copy Code'}</button>
+                  <span class="wr-status-pill ${room.inMatch ? 'live' : ''}">${room.inMatch ? 'LIVE MATCH' : 'WAITING'}</span>
+                </div>
+              </div>
+              <div class="wr-summary-pills">
+                <span>${MODE_INFO[room.mode].short}</span>
+                <span>${escapeAttr(mapName)}</span>
+                <span>${room.duration}s</span>
+                <span>${room.fillBots ? 'Bots ON' : 'PvP Only'}</span>
+              </div>
+            </div>
+            <div class="wr-header-actions">
+              <button type="button" class="btn-secondary" data-act="min-waiting-room" style="padding:7px 12px;font-size:12px;">Customize Kit / Skins</button>
+              <button type="button" class="btn-secondary" data-act="leave-room" style="padding:7px 12px;font-size:12px;color:#fca5a5;border-color:rgba(248,113,113,0.4);">Leave Room</button>
+            </div>
+          </div>
+
+          ${
+            this.movedBanner
+              ? `<div class="wr-moved-banner">
+                  <span>⚡ ${escapeAttr(this.movedBanner)}</span>
+                  <button type="button" class="mkt-btn" data-act="dismiss-moved">✕</button>
+                </div>`
+              : ''
+          }
+
+          ${
+            isHost
+              ? `<div class="wr-host-bar">
+                  <label>Mode <select id="wrModeSel" class="dev-select">${modeOpts}</select></label>
+                  <label>Map <select id="wrMapSel" class="dev-select">${mapOpts}</select></label>
+                  <label>Length <select id="wrDurSel" class="dev-select">${durOpts}</select></label>
+                  <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>
+                </div>`
+              : ''
+          }
+
+          <div class="wr-body">
+            <div class="wr-players-col">
+              <div class="wr-col-head"><span>Squad (${room.players.length}/6)</span><span>${readyCount}/${room.players.length} Ready</span></div>
+              <div class="wr-players-grid">${playerCards}</div>
+            </div>
+
+            <div class="wr-chat-col">
+              <div class="wr-col-head"><span>Room Chat</span><span style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'LIVE'}</span></div>
+              <div class="wr-chat-list">${this.renderRoomChatLinesHtml()}</div>
+              <form class="wr-chat-form" id="wrChatForm">
+                <input id="wrChatInput" class="text-input" maxlength="120" value="${escapeAttr(this.roomChatDraft)}" placeholder="Message room..." />
+                <button type="submit" class="mkt-btn">Send</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="wr-footer">
+            <div class="wr-footer-hint">
+              ${
+                isHost
+                  ? allReady
+                    ? 'All players ready — launch whenever you are set!'
+                    : 'Waiting on players to Ready Up (Host can still Force Start).'
+                  : me?.ready
+                    ? 'You are READY — waiting for Host to launch the match...'
+                    : 'Click READY UP when your kit and skin are set.'
+              }
+            </div>
+            <div class="wr-footer-actions">
+              ${
+                isHost
+                  ? `<button type="button" class="play-btn" data-act="start-online" style="padding:11px 28px;font-size:16px;">${allReady ? `Start Match (${readyCount}/${room.players.length})` : `Force Start (${readyCount}/${room.players.length} Ready)`}</button>`
+                  : `<button type="button" class="play-btn ${me?.ready ? 'wr-ready-cancel' : ''}" data-act="toggle-ready" style="padding:11px 28px;font-size:16px;">${me?.ready ? '✓ Ready (Click to Cancel)' : 'Ready Up'}</button>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSpectateChoiceModalHtml(): string {
+    const rm = this.pendingSpectateRoom;
+    if (!rm) return '';
+    const mapName = MAP_LIST.find((m) => m.id === rm.map)?.name ?? rm.map;
+    return `
+      <div class="settings-backdrop">
+        <div class="spec-choice-card" role="dialog" aria-label="Match In Progress">
+          <div class="wr-kicker">MATCH IN PROGRESS</div>
+          <div class="spec-choice-title">ROOM ${escapeAttr(rm.code)}</div>
+          <div class="spec-choice-sub">${MODE_INFO[rm.mode].name} • ${escapeAttr(mapName)} • ${rm.players.length} Player${rm.players.length === 1 ? '' : 's'}</div>
+          <p class="spec-choice-desc">This match is already underway. You can jump in immediately to watch live and automatically join the next round.</p>
+          <div class="spec-choice-actions">
+            <button type="button" class="btn-secondary" data-act="spec-cancel">Back to Lobby</button>
+            <button type="button" class="play-btn" data-act="spec-confirm" style="padding:10px 24px;font-size:15px;">👁 Spectate Live</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSettingsModalHtml(): string {
+    if (!this.settingsOpen) return '';
+    const muted = this.profile.data.muted;
+    return `
+      <div class="settings-backdrop">
+        <div class="settings-card" role="dialog" aria-label="Settings & Controls">
+          <div class="settings-head">
+            <div>
+              <div class="wr-kicker">OPERATOR CONFIG</div>
+              <div class="settings-title">SETTINGS &amp; CONTROLS</div>
+            </div>
+            <button type="button" class="mkt-btn" data-act="close-settings" style="color:#f87171;">✕ Close</button>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-sec-title">Audio</div>
+            <div class="settings-row">
+              <span>Combat &amp; UI Sound Effects</span>
+              <button type="button" class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-sec-title">Controls</div>
+            <div class="controls-grid-modal">
+              <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
+              <kbd>Space</kbd><span>Jump / Double Jump / Wall-Jump / Jetpack</span>
+              <kbd>S / ↓</kbd><span>Crouch (tightens weapon accuracy)</span>
+              <kbd>S×2 / S+Space</kbd><span>Drop Through One-Way Platforms</span>
+              <kbd>Shift</kbd><span>Tactical Dodge Roll</span>
+              <kbd>LMB</kbd><span>Fire Weapon / Throw Equipped Grenade</span>
+              <kbd>1 / 2 / 3 / F</kbd><span>Primary / Secondary / Tactical Knife</span>
+              <kbd>4 / 5</kbd><span>Hold Frag / Smoke Grenade (RMB Cancels)</span>
+              <kbd>G / RMB</kbd><span>Throw Knife (when Knife is equipped)</span>
+              <kbd>R / X</kbd><span>Reload / Drop Primary Weapon</span>
+              <kbd>N</kbd><span>Call Tactical Nuke (5-Kill Streak)</span>
+              <kbd>Tab / Y / Esc</kbd><span>Scoreboard / Chat / Pause Menu</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private paintWaitingRoomSkins(): void {
+    const r = this.root;
+    const room = this.net.room;
+    if (!r || !room) return;
+    const chatBox = r.querySelector<HTMLElement>('.wr-chat-list');
+    if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+
+    r.querySelectorAll<HTMLCanvasElement>('.wr-skin-canvas').forEach((c) => {
+      const idx = Number(c.dataset.wrIdx);
+      const m = room.players[idx];
+      const ctx = c.getContext('2d');
+      if (!ctx || !m) return;
+      ctx.clearRect(0, 0, c.width, c.height);
+      const kit = getKit(m.kit);
+      const pose = computePose({
+        x: 0,
+        y: 0,
+        facing: 1,
+        aim: -0.06,
+        crouch: false,
+        roll: -1,
+        rollDir: 1,
+        runPhase: 0,
+        speed: 0,
+        grounded: true,
+        vy: 0,
+        wall: 0,
+        ladder: false,
+        holster: false,
+        climbPhase: 0,
+        weapon: kit.primary,
+        slash: -1,
+        recoil: 0,
+        reload: -1,
+        switching: 0,
+        jumpsUsed: 0,
+        time: 0.4,
+        vx: 0,
+      });
+      ctx.save();
+      ctx.translate(c.width / 2 - 4, c.height - 9);
+      ctx.scale(1.12, 1.12);
+      drawStickman(ctx, pose, { skin: m.skin, team: 0 });
+      ctx.restore();
     });
   }
 
