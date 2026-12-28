@@ -46,6 +46,9 @@ export interface OnlineMember {
 
 export interface OnlineRoom {
   code: string;
+  name: string;
+  isPublic: boolean;
+  maxPlayers: number;
   hostId: string;
   mode: GameMode;
   map: MapId;
@@ -55,6 +58,27 @@ export interface OnlineRoom {
   isHiddenSolo?: boolean;
   chatLog?: ChatMessage[];
   players: OnlineMember[];
+}
+
+export interface PublicRoomSummary {
+  code: string;
+  name: string;
+  hostName: string;
+  mode: GameMode;
+  map: MapId;
+  duration: MatchDuration;
+  players: number;
+  maxPlayers: number;
+  inMatch: boolean;
+  fillBots: boolean;
+}
+
+export interface HostMigrationEvent {
+  room: OnlineRoom;
+  previousHostId: string;
+  newHostId: string;
+  newHostName: string;
+  inMatch: boolean;
 }
 
 export interface MatchRosterEntry {
@@ -159,6 +183,7 @@ export interface NetWorldSnapshot {
 
 export interface NetworkHandlers {
   onRoomUpdate?: (room: OnlineRoom | null) => void;
+  onHostMigrated?: (data: HostMigrationEvent) => void;
   onMatchStarted?: (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => void;
   onWorldState?: (snap: NetWorldSnapshot) => void;
   onWorldEvents?: (events: GameEvent[]) => void;
@@ -342,6 +367,28 @@ export class NetworkClient {
       this.room = room;
       this.syncWebRtcForRoom();
       this.handlers.onRoomUpdate?.(room);
+    });
+    s.on('host_migrated', (data: HostMigrationEvent) => {
+      this.room = data.room;
+      // Cleanly dispose every RTCPeerConnection pointing at the previous host/peers
+      this.rtc.closeAll();
+      this.p2pPingMs = 0;
+      if (!this.isGhostSpectating && !data.room.isHiddenSolo) {
+        if (this.isHost) {
+          // New host immediately ready to accept incoming WebRTC offers from remaining peers
+          this.syncWebRtcForRoom();
+        } else {
+          // Give the new host ~150ms to finish promoting before sending WebRTC offer
+          const targetHostId = data.newHostId;
+          window.setTimeout(() => {
+            if (this.room && this.room.hostId === targetHostId && !this.isHost && !this.isGhostSpectating) {
+              this.syncWebRtcForRoom();
+            }
+          }, 150);
+        }
+      }
+      this.handlers.onHostMigrated?.(data);
+      this.handlers.onRoomUpdate?.(data.room);
     });
     s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => {
       this.room = data.room;
@@ -580,30 +627,52 @@ export class NetworkClient {
     }
   }
 
+  async listPublicRooms(): Promise<PublicRoomSummary[]> {
+    if (this.socket && this.socket.connected) {
+      return new Promise((resolve) => {
+        const timer = window.setTimeout(() => resolve([]), 4000);
+        this.socket!.emit('list_public_rooms', (res: { ok?: boolean; rooms?: PublicRoomSummary[] }) => {
+          clearTimeout(timer);
+          resolve(Array.isArray(res?.rooms) ? res.rooms : []);
+        });
+      });
+    }
+    const resp = await fetch(`${SERVER_URL}/rooms/public`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`Server returned HTTP ${resp.status}`);
+    const data = (await resp.json()) as { rooms?: PublicRoomSummary[] };
+    return Array.isArray(data?.rooms) ? data.rooms : [];
+  }
+
   async createRoom(payload: {
     name: string;
+    roomName?: string;
+    isPublic: boolean;
     level: number;
     kit: KitId;
     skin: SkinLoadout;
     mode: GameMode;
     map: MapId;
-    duration: MatchDuration;
+    duration?: MatchDuration;
     fillBots: boolean;
   }): Promise<OnlineRoom> {
     const s = await this.ensureSocket();
     this.kickedSuppressUntil = 0;
     return new Promise((resolve, reject) => {
-      s.emit('create_room', payload, (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
-        if (res?.ok && res.room) {
-          this.isGhostSpectating = false;
-          this.rtc.closeAll();
-          this.p2pPingMs = 0;
-          this.room = res.room;
-          resolve(res.room);
-        } else {
-          reject(new Error(res?.error || 'Failed to create room.'));
-        }
-      });
+      s.emit(
+        'create_room',
+        { ...payload, duration: 120 },
+        (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
+          if (res?.ok && res.room) {
+            this.isGhostSpectating = false;
+            this.rtc.closeAll();
+            this.p2pPingMs = 0;
+            this.room = res.room;
+            resolve(res.room);
+          } else {
+            reject(new Error(res?.error || 'Failed to create room.'));
+          }
+        },
+      );
     });
   }
 

@@ -142,7 +142,7 @@ export class World {
   localVisualOffY = 0;
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
-  constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 60) {
+  constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120) {
     this.map = map;
     this.mode = mode;
     this.match = new Match(mode, duration);

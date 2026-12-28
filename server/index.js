@@ -16,10 +16,13 @@ const TURN_URLS = (process.env.TURN_URLS || '')
   .filter(Boolean);
 const TURN_USERNAME = (process.env.TURN_USERNAME || '').trim();
 const TURN_CREDENTIAL = (process.env.TURN_CREDENTIAL || '').trim();
-const MAX_ROOM_PLAYERS = 6;
+const MAX_ROOM_PLAYERS = 8;
+/** Fixed 2-minute round duration (120 seconds) across all rooms and matches. */
+const FIXED_ROUND_DURATION = 120;
 /** Server-side cap on relayed world_state broadcasts (~30 Hz = 33 ms min interval) to prevent Render congestion. */
 const MIN_SNAPSHOT_RELAY_MS = 33;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let nextJoinOrder = 1;
 
 const app = express();
 app.use(cors({ origin: CLIENT_ORIGIN === '*' ? true : CLIENT_ORIGIN.split(',').map((s) => s.trim()) }));
@@ -112,9 +115,11 @@ function pushRoomChat(room, msg) {
 function buildAdminStats() {
   const roomList = [...rooms.values()].map((r) => ({
     code: r.code,
+    name: r.name || `${r.code}`,
+    isPublic: Boolean(r.isPublic),
     mode: r.mode,
     map: r.map,
-    duration: r.duration || 60,
+    duration: FIXED_ROUND_DURATION,
     inMatch: r.inMatch,
     isHiddenSolo: Boolean(r.isHiddenSolo),
     fillBots: r.fillBots,
@@ -199,6 +204,11 @@ app.get('/admin/stats', async (req, res) => {
   }
   res.set('Cache-Control', 'no-store');
   res.json(buildAdminStats());
+});
+
+app.get('/rooms/public', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ rooms: serializePublicRooms() });
 });
 
 app.get('/net/ice-servers', (_req, res) => {
@@ -317,31 +327,66 @@ function makeCode() {
   return String(Date.now()).slice(-5);
 }
 
+function defaultRoomName(callsign) {
+  const clean = String(callsign || 'Player_1').trim().slice(0, 16) || 'Player_1';
+  return `${clean}'s room`;
+}
+
+function serializePublicRooms() {
+  const list = [];
+  for (const r of rooms.values()) {
+    if (!r.isPublic || r.isHiddenSolo) continue;
+    const visible = r.members.filter((m) => !m.ghost);
+    if (visible.length === 0) continue;
+    const host = visible.find((m) => m.socketId === r.hostId) || visible[0];
+    list.push({
+      code: r.code,
+      name: r.name || defaultRoomName(host?.name),
+      hostName: host?.name || 'Operator',
+      mode: r.mode,
+      map: r.map,
+      duration: FIXED_ROUND_DURATION,
+      players: visible.length,
+      maxPlayers: MAX_ROOM_PLAYERS,
+      inMatch: Boolean(r.inMatch),
+      fillBots: Boolean(r.fillBots),
+    });
+  }
+  list.sort((a, b) => {
+    if (a.inMatch !== b.inMatch) return a.inMatch ? 1 : -1;
+    return b.players - a.players;
+  });
+  return list;
+}
+
 function serializeRoom(room) {
+  const visible = room.members.filter((m) => !m.ghost);
+  const host = visible.find((m) => m.socketId === room.hostId) || visible[0];
   return {
     code: room.code,
+    name: room.name || defaultRoomName(host?.name),
+    isPublic: Boolean(room.isPublic),
+    maxPlayers: MAX_ROOM_PLAYERS,
     hostId: room.hostId,
     mode: room.mode,
     map: room.map,
-    duration: room.duration || 60,
+    duration: FIXED_ROUND_DURATION,
     fillBots: room.fillBots,
     inMatch: room.inMatch,
     isHiddenSolo: Boolean(room.isHiddenSolo),
     chatLog: (room.chatLog || []).slice(-25),
     // Ghost spectators are completely invisible to regular room members & scoreboards
-    players: room.members
-      .filter((m) => !m.ghost)
-      .map((m) => ({
-        socketId: m.socketId,
-        name: m.name,
-        level: m.level,
-        kit: m.kit,
-        skin: m.skin,
-        ready: Boolean(m.ready),
-        isHost: m.socketId === room.hostId,
-        isAdmin: isSocketAdmin(m.socketId),
-        spectator: Boolean(m.spectator),
-      })),
+    players: visible.map((m) => ({
+      socketId: m.socketId,
+      name: m.name,
+      level: m.level,
+      kit: m.kit,
+      skin: m.skin,
+      ready: Boolean(m.ready),
+      isHost: m.socketId === room.hostId,
+      isAdmin: isSocketAdmin(m.socketId),
+      spectator: Boolean(m.spectator),
+    })),
   };
 }
 
@@ -352,6 +397,8 @@ function broadcastRoom(room) {
 
 /** Adds a member to a room (admin paths bypass code/lock/cap). Mid-match joiners spectate unless spawning live. */
 function addMemberToRoom(sock, room, member, announce = true, emitMatchImmediately = true) {
+  if (!member.joinedAt) member.joinedAt = Date.now();
+  if (!member.joinOrder) member.joinOrder = nextJoinOrder++;
   if (room.inMatch && !member.liveSpawn) member.spectator = true;
   room.members.push(member);
   sock.data.roomCode = room.code;
@@ -387,6 +434,8 @@ function sanitizeMember(socket, payload, fallbackName, defaultReady = true) {
     kit: String(payload?.kit || 'assault'),
     skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
     ready: Boolean(defaultReady),
+    joinedAt: Date.now(),
+    joinOrder: nextJoinOrder++,
   };
 }
 
@@ -447,19 +496,17 @@ function removeFromRoom(socket, reason = 'left') {
     return;
   }
 
-  if (wasHost && room.inMatch) {
-    // Host was running the active match simulation; cleanly return remaining players to room lobby
-    resetRoomAfterMatch(room);
-    room.hostId = visibleMembers[0].socketId;
-    visibleMembers[0].ready = true;
-    io.to(code).emit('match_aborted', { reason: 'Host disconnected. Returned to room lobby.' });
-    broadcastRoom(room);
-    return;
-  }
-
+  // Automatic Host Migration (arrival order, excluding ghost spectators)
+  let migratedTo = null;
   if (wasHost) {
-    room.hostId = visibleMembers[0].socketId;
-    visibleMembers[0].ready = true;
+    const ordered = [...visibleMembers].sort(
+      (a, b) => (a.joinOrder || 0) - (b.joinOrder || 0) || (a.joinedAt || 0) - (b.joinedAt || 0),
+    );
+    // During a live match prefer the earliest-joined active player; fall back to earliest visible member
+    const nextHost = (room.inMatch ? ordered.find((m) => !m.spectator) : null) || ordered[0];
+    room.hostId = nextHost.socketId;
+    nextHost.ready = true;
+    migratedTo = nextHost;
   }
 
   if (member) {
@@ -479,6 +526,22 @@ function removeFromRoom(socket, reason = 'left') {
     });
   }
   io.to(code).emit('player_left', { socketId: socket.id });
+
+  if (migratedTo) {
+    pushRoomChat(room, {
+      level: 0,
+      author: 'SYSTEM',
+      text: `${migratedTo.name} is now the HOST`,
+      system: true,
+    });
+    io.to(code).emit('host_migrated', {
+      room: serializeRoom(room),
+      previousHostId: socket.id,
+      newHostId: migratedTo.socketId,
+      newHostName: migratedTo.name,
+      inMatch: Boolean(room.inMatch),
+    });
+  }
   broadcastRoom(room);
 }
 
@@ -626,8 +689,12 @@ io.on('connection', (socket) => {
   });
 
   // --------------------------------------------------------------------------
-  // Private Rooms & Host-Authoritative Match Flow (Untouched)
+  // Public & Private Rooms + Server Browser + Host-Authoritative Match Flow
   // --------------------------------------------------------------------------
+  socket.on('list_public_rooms', (ack) => {
+    if (typeof ack === 'function') ack({ ok: true, rooms: serializePublicRooms() });
+  });
+
   socket.on('create_room', (payload, ack) => {
     removeFromRoom(socket);
     const code = makeCode();
@@ -638,6 +705,8 @@ io.on('connection', (socket) => {
       kit: String(payload?.kit || 'assault'),
       skin: payload?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: true,
+      joinedAt: Date.now(),
+      joinOrder: nextJoinOrder++,
     };
     const meta = clientMeta.get(socket.id);
     if (meta) {
@@ -646,14 +715,17 @@ io.on('connection', (socket) => {
       meta.kit = member.kit;
       meta.skin = member.skin;
     }
-    const rawDur = Number(payload?.duration);
-    const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
+    const isPublic = Boolean(payload?.isPublic);
+    const rawName = String(payload?.roomName || '').trim().slice(0, 32);
+    const roomName = rawName || defaultRoomName(member.name);
     const room = {
       code,
+      name: roomName,
+      isPublic,
       hostId: socket.id,
       mode: String(payload?.mode || 'tdm'),
       map: String(payload?.map || 'industrial'),
-      duration,
+      duration: FIXED_ROUND_DURATION,
       fillBots: payload?.fillBots !== false,
       inMatch: false,
       isHiddenSolo: false,
@@ -666,7 +738,7 @@ io.on('connection', (socket) => {
     pushRoomChat(room, {
       level: 0,
       author: 'SYSTEM',
-      text: `Room ${code} created by ${member.name} [Lv. ${member.level}].`,
+      text: `${isPublic ? 'Public' : 'Private'} room "${roomName}" (${code}) created by ${member.name} [Lv. ${member.level}].`,
       system: true,
     });
     const dto = serializeRoom(room);
@@ -707,6 +779,8 @@ io.on('connection', (socket) => {
       skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: false,
       spectator: wantSpectate || room.inMatch,
+      joinedAt: Date.now(),
+      joinOrder: nextJoinOrder++,
     };
     const meta = clientMeta.get(socket.id);
     if (meta) {
@@ -769,6 +843,8 @@ io.on('connection', (socket) => {
       kit: String(payload?.kit || meta?.kit || 'assault'),
       skin: payload?.skin || meta?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
       ready: true,
+      joinedAt: Date.now(),
+      joinOrder: nextJoinOrder++,
     };
     if (meta) {
       meta.callsign = member.name;
@@ -776,15 +852,15 @@ io.on('connection', (socket) => {
       meta.kit = member.kit;
       meta.skin = member.skin;
     }
-    const rawDur = Number(payload?.duration);
-    const duration = rawDur === 90 || rawDur === 120 ? rawDur : 60;
     const resolvedMap = String(payload?.map || 'industrial');
     const room = {
       code,
+      name: defaultRoomName(member.name),
+      isPublic: false,
       hostId: socket.id,
       mode: String(payload?.mode || 'tdm'),
       map: resolvedMap,
-      duration,
+      duration: FIXED_ROUND_DURATION,
       fillBots: true,
       inMatch: true,
       isHiddenSolo: true,
@@ -860,9 +936,7 @@ io.on('connection', (socket) => {
     if (!room || room.hostId !== socket.id || room.inMatch) return;
     if (payload?.mode) room.mode = String(payload.mode);
     if (payload?.map) room.map = String(payload.map);
-    if (payload?.duration === 60 || payload?.duration === 90 || payload?.duration === 120) {
-      room.duration = payload.duration;
-    }
+    room.duration = FIXED_ROUND_DURATION;
     if (typeof payload?.fillBots === 'boolean') room.fillBots = payload.fillBots;
     broadcastRoom(room);
   });

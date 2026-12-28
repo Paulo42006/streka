@@ -1,4 +1,4 @@
-import { MODE_INFO, type GameMode, type KitId, type MapId, type MatchDuration } from '../core/types';
+import { MODE_INFO, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
   cancelPlayerListing,
@@ -28,7 +28,7 @@ import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from 
 import { drawWeaponIcon } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
-import type { NetworkClient, OnlineRoom } from '../network/NetworkClient';
+import type { NetworkClient, OnlineRoom, PublicRoomSummary } from '../network/NetworkClient';
 import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
 import { flushCloudProfileSync, type AccountSummary } from '../services/supabase';
 import type { ChatMessage } from './Chat';
@@ -70,10 +70,14 @@ export class Menu {
   private cb: MenuCallbacks;
   private root: HTMLElement | null = null;
   private tab: MenuTab = 'kits';
-  private roomMsg = 'Create a room code or join a friend online.';
+  private roomMsg = 'Browse public rooms, host your own, or join by code.';
   private roomCodeInput = '';
   private roomBusy = false;
   private waitingRoomOpen = false;
+  private serverBrowserOpen = false;
+  private publicRooms: PublicRoomSummary[] = [];
+  private browserLoading = false;
+  private browserError = '';
   private roomChatLog: ChatMessage[] = [];
   private roomChatDraft = '';
   private movedBanner = '';
@@ -236,7 +240,6 @@ export class Menu {
     const room = this.net.room;
     const isHost = this.net.isHost;
     const mode = room ? room.mode : p.data.mode;
-    const curDur: MatchDuration = room ? room.duration : p.data.duration ?? 60;
     const rawMap = room ? room.map : p.data.map ?? 'industrial';
     const curMap: MapId = mode === 'ctf' && rawMap === 'sandbox' ? 'industrial' : rawMap;
     const muted = p.data.muted;
@@ -253,10 +256,6 @@ export class Menu {
           <div class="mode-desc">${info.desc}</div>
         </button>`;
       })
-      .join('');
-
-    const durButtons = ([60, 90, 120] as MatchDuration[])
-      .map((d) => `<button class="dur-btn ${curDur === d ? 'active' : ''}" data-dur="${d}">${d}s</button>`)
       .join('');
 
     const visibleMaps = mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
@@ -285,9 +284,11 @@ export class Menu {
     const s = p.data.stats;
     const kd = (s.kills / Math.max(1, s.deaths)).toFixed(2);
 
+    const roomMax = room?.maxPlayers || 8;
     const roomPanelHtml = room
       ? `
-        <div class="panel-title"><span>Active Room</span><span class="mode-tag" style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'ONLINE'}</span></div>
+        <div class="panel-title"><span>Active Room</span><span class="mode-tag" style="color:${room.isPublic ? '#4ade80' : '#f5b942'}">${room.isPublic ? 'PUBLIC' : 'PRIVATE'}</span></div>
+        <div class="room-active-name">${escapeAttr(room.name || `${room.code}`)}</div>
         <div class="room-code-bar">
           <span class="room-code-val">${room.code}</span>
           <div style="display:flex;gap:4px;">
@@ -295,17 +296,19 @@ export class Menu {
             <button class="mkt-btn" data-act="leave-room" style="color:#f87171;">Leave</button>
           </div>
         </div>
-        <div class="room-status">${room.players.length} player${room.players.length === 1 ? '' : 's'} • ${MODE_INFO[room.mode].short} • ${room.duration}s</div>
+        <div class="room-status">${room.players.length}/${roomMax} players • ${MODE_INFO[room.mode].short} • 2:00</div>
         <button class="btn-secondary" data-act="open-waiting-room" style="width:100%;border-color:rgba(245,185,66,0.55);color:#fde68a;">Open Waiting Room</button>
       `
       : `
-        <div class="panel-title"><span>Private Room (Code)</span><span class="mode-tag">ONLINE</span></div>
+        <div class="panel-title"><span>Multiplayer Rooms</span><span class="mode-tag">ONLINE</span></div>
+        <button class="btn-secondary sb-browse-btn" data-act="open-browser" ${this.roomBusy ? 'disabled' : ''}>🌐 Browse Public Servers</button>
         <div class="room-row">
-          <input id="roomCode" class="text-input" maxlength="8" value="${escapeAttr(this.roomCodeInput)}" placeholder="ROOM CODE" style="text-transform:uppercase;letter-spacing:0.1em;font-family:var(--font-mono)" />
+          <button class="btn-secondary room-pub-btn" data-act="create-public-room" ${this.roomBusy ? 'disabled' : ''}>Create Public Room</button>
+          <button class="btn-secondary" data-act="create-private-room" ${this.roomBusy ? 'disabled' : ''}>Create Private Room</button>
         </div>
-        <div class="room-row">
-          <button class="btn-secondary" data-act="create-room" ${this.roomBusy ? 'disabled' : ''}>Create Room</button>
-          <button class="btn-secondary" data-act="join-room" ${this.roomBusy ? 'disabled' : ''}>Join Room</button>
+        <div class="room-row room-join-row">
+          <input id="roomCode" class="text-input" maxlength="8" value="${escapeAttr(this.roomCodeInput)}" placeholder="ROOM CODE" style="text-transform:uppercase;letter-spacing:0.1em;font-family:var(--font-mono)" />
+          <button class="btn-secondary" data-act="join-room" ${this.roomBusy ? 'disabled' : ''} style="flex:0 0 auto;padding:7px 12px;">Join</button>
         </div>
         <div class="room-status">${this.roomMsg}</div>
       `;
@@ -335,12 +338,12 @@ export class Menu {
         </div>
       </div>
 
+      ${this.renderFloatingRoomBarHtml()}
+
       <div class="menu-grid">
         <div class="panel panel-left">
-          <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : `${curDur}s Round`}</span></div>
+          <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : '2:00 Round'}</span></div>
           <div class="mode-list">${modeButtons}</div>
-          <div class="panel-title" style="margin-top:0;"><span>Match Length</span><span>${curDur}s</span></div>
-          <div class="dur-row">${durButtons}</div>
           <div class="panel-title" style="margin-top:0;"><span>Arena Map</span><span>${mode === 'ctf' ? '3 CTF Maps' : '4 Maps'}</span></div>
           <div class="map-grid-compact">${mapButtons}</div>
         </div>
@@ -379,7 +382,7 @@ export class Menu {
         </div>
         <div class="play-cluster">
           <div class="match-ready-pill" title="Current match configuration">
-            <span class="mr-mode">${MODE_INFO[mode].short} • ${curDur}s</span>
+            <span class="mr-mode">${MODE_INFO[mode].short} • 2:00</span>
             <span class="mr-sep">/</span>
             <span class="mr-map">${escapeAttr(MAP_LIST.find((m) => m.id === curMap)?.name ?? 'Arena')}</span>
             <span class="mr-sep">/</span>
@@ -388,6 +391,7 @@ export class Menu {
           ${playBtnHtml}
         </div>
       </div>
+      ${this.renderServerBrowserModalHtml()}
       ${this.renderWaitingRoomModalHtml()}
       ${this.renderSpectateChoiceModalHtml()}
       ${this.renderSettingsModalHtml()}
@@ -763,19 +767,6 @@ export class Menu {
       });
     });
 
-    r.querySelectorAll<HTMLElement>('[data-dur]').forEach((el) => {
-      el.addEventListener('click', () => {
-        if (this.net.inRoom && !this.net.isHost) return;
-        const d = Number(el.dataset.dur) as MatchDuration;
-        if (d !== 60 && d !== 90 && d !== 120) return;
-        this.profile.data.duration = d;
-        this.profile.save();
-        if (this.net.isHost) this.net.updateRoomSettings({ duration: d });
-        this.cb.onUiSound();
-        this.render();
-      });
-    });
-
     r.querySelectorAll<HTMLElement>('[data-map]').forEach((el) => {
       el.addEventListener('click', () => {
         if (this.net.inRoom && !this.net.isHost) return;
@@ -968,69 +959,54 @@ export class Menu {
       roomInput.value = this.roomCodeInput;
     });
 
-    r.querySelector('[data-act="create-room"]')?.addEventListener('click', async () => {
+    r.querySelectorAll<HTMLElement>('[data-act="create-public-room"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void this.handleCreateRoom(true);
+      });
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="create-private-room"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void this.handleCreateRoom(false);
+      });
+    });
+
+    r.querySelector('[data-act="open-browser"]')?.addEventListener('click', () => {
       this.cb.onUiSound();
-      this.roomBusy = true;
-      this.roomMsg = 'Connecting to server...';
+      this.serverBrowserOpen = true;
       this.render();
-      try {
-        const mapChoice =
-          this.profile.data.mode === 'ctf' && this.profile.data.map === 'sandbox'
-            ? 'industrial'
-            : (this.profile.data.map ?? 'industrial');
-        const room = await this.net.createRoom({
-          name: this.profile.data.name || 'Player_1',
-          level: this.profile.level,
-          kit: this.profile.data.kit,
-          skin: { ...this.profile.data.equipped },
-          mode: this.profile.data.mode,
-          map: mapChoice,
-          duration: this.profile.data.duration ?? 60,
-          fillBots: true,
-        });
-        this.roomCodeInput = room.code;
-        this.roomMsg = `Room <strong>${room.code}</strong> ready!`;
-        this.roomChatLog = Array.isArray(room.chatLog) ? [...room.chatLog] : [];
-        this.waitingRoomOpen = true;
-      } catch (err) {
-        this.roomMsg = err instanceof Error ? err.message : 'Could not connect to server.';
-      } finally {
-        this.roomBusy = false;
+      void this.refreshPublicRooms();
+    });
+
+    r.querySelector('[data-act="refresh-browser"]')?.addEventListener('click', () => {
+      this.cb.onUiSound();
+      void this.refreshPublicRooms();
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="close-browser"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.serverBrowserOpen = false;
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    r.querySelector('.sb-backdrop')?.addEventListener('mousedown', (e) => {
+      if (e.target === e.currentTarget) {
+        this.serverBrowserOpen = false;
         this.render();
       }
     });
 
-    r.querySelector('[data-act="join-room"]')?.addEventListener('click', async () => {
-      this.cb.onUiSound();
-      if (!isValidRoomCode(this.roomCodeInput)) {
-        this.roomMsg = 'Enter a valid 4–8 character room code.';
-        this.render();
-        return;
-      }
-      this.roomBusy = true;
-      this.roomMsg = `Joining ${this.roomCodeInput}...`;
-      this.render();
-      try {
-        const res = await this.net.joinRoom({
-          code: this.roomCodeInput,
-          name: this.profile.data.name || 'Player_1',
-          level: this.profile.level,
-          kit: this.profile.data.kit,
-          skin: { ...this.profile.data.equipped },
-        });
-        if (res.inProgress) {
-          this.pendingSpectateRoom = res.room;
-          this.roomMsg = `Room ${res.room.code} is currently in a match.`;
-        } else {
-          this.roomChatLog = Array.isArray(res.room.chatLog) ? [...res.room.chatLog] : [];
-          this.waitingRoomOpen = true;
-        }
-      } catch (err) {
-        this.roomMsg = err instanceof Error ? err.message : 'Failed to join room.';
-      } finally {
-        this.roomBusy = false;
-        this.render();
-      }
+    r.querySelectorAll<HTMLElement>('[data-join-public]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const code = btn.dataset.joinPublic || '';
+        if (code) void this.handleJoinRoomByCode(code);
+      });
+    });
+
+    r.querySelector('[data-act="join-room"]')?.addEventListener('click', () => {
+      void this.handleJoinRoomByCode(this.roomCodeInput);
     });
 
     r.querySelectorAll<HTMLElement>('[data-act="copy-code"]').forEach((btn) => {
@@ -1119,15 +1095,6 @@ export class Menu {
       this.profile.data.map = mp;
       this.profile.save();
       this.net.updateRoomSettings({ map: mp });
-      this.cb.onUiSound();
-    });
-    const wrDurSel = r.querySelector<HTMLSelectElement>('#wrDurSel');
-    wrDurSel?.addEventListener('change', () => {
-      if (!this.net.isHost) return;
-      const d = Number(wrDurSel.value) as MatchDuration;
-      this.profile.data.duration = d;
-      this.profile.save();
-      this.net.updateRoomSettings({ duration: d });
       this.cb.onUiSound();
     });
 
@@ -1251,6 +1218,201 @@ export class Menu {
       .join('');
   }
 
+  private async refreshPublicRooms(): Promise<void> {
+    this.browserLoading = true;
+    this.browserError = '';
+    if (this.visible) this.render();
+    try {
+      this.publicRooms = await this.net.listPublicRooms();
+    } catch (err) {
+      this.browserError = err instanceof Error ? err.message : 'Unable to reach server.';
+    } finally {
+      this.browserLoading = false;
+      if (this.visible) this.render();
+    }
+  }
+
+  private async handleCreateRoom(isPublic: boolean): Promise<void> {
+    if (this.roomBusy) return;
+    this.cb.onUiSound();
+    this.roomBusy = true;
+    this.serverBrowserOpen = false;
+    this.roomMsg = 'Connecting to server...';
+    this.render();
+    try {
+      const callsign = this.profile.data.name || 'Player_1';
+      const mapChoice =
+        this.profile.data.mode === 'ctf' && this.profile.data.map === 'sandbox'
+          ? 'industrial'
+          : (this.profile.data.map ?? 'industrial');
+      const room = await this.net.createRoom({
+        name: callsign,
+        roomName: `${callsign}'s room`,
+        isPublic,
+        level: this.profile.level,
+        kit: this.profile.data.kit,
+        skin: { ...this.profile.data.equipped },
+        mode: this.profile.data.mode,
+        map: mapChoice,
+        duration: 120,
+        fillBots: true,
+      });
+      this.roomCodeInput = room.code;
+      this.roomMsg = `${isPublic ? 'Public' : 'Private'} room <strong>${room.code}</strong> ready!`;
+      this.roomChatLog = Array.isArray(room.chatLog) ? [...room.chatLog] : [];
+      this.waitingRoomOpen = true;
+    } catch (err) {
+      this.roomMsg = err instanceof Error ? err.message : 'Could not connect to server.';
+    } finally {
+      this.roomBusy = false;
+      if (this.visible) this.render();
+    }
+  }
+
+  private async handleJoinRoomByCode(rawCode: string): Promise<void> {
+    if (this.roomBusy) return;
+    this.cb.onUiSound();
+    const code = rawCode.trim().toUpperCase();
+    if (!isValidRoomCode(code)) {
+      this.roomMsg = 'Enter a valid 4–8 character room code.';
+      this.render();
+      return;
+    }
+    this.roomCodeInput = code;
+    this.roomBusy = true;
+    this.roomMsg = `Joining ${code}...`;
+    this.render();
+    try {
+      const res = await this.net.joinRoom({
+        code,
+        name: this.profile.data.name || 'Player_1',
+        level: this.profile.level,
+        kit: this.profile.data.kit,
+        skin: { ...this.profile.data.equipped },
+      });
+      this.serverBrowserOpen = false;
+      if (res.inProgress) {
+        this.pendingSpectateRoom = res.room;
+        this.roomMsg = `Room ${res.room.code} is currently in a match.`;
+      } else {
+        this.roomChatLog = Array.isArray(res.room.chatLog) ? [...res.room.chatLog] : [];
+        this.waitingRoomOpen = true;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to join room.';
+      this.roomMsg = msg;
+      if (this.serverBrowserOpen) this.browserError = msg;
+    } finally {
+      this.roomBusy = false;
+      if (this.visible) this.render();
+    }
+  }
+
+  private renderFloatingRoomBarHtml(): string {
+    const room = this.net.room;
+    if (!room || this.waitingRoomOpen) return '';
+    const maxP = room.maxPlayers || 8;
+    const statusTxt = room.inMatch ? 'IN MATCH' : 'WAITING';
+    return `
+      <div class="floating-room-bar">
+        <div class="frb-left">
+          <span class="frb-dot ${room.inMatch ? 'live' : ''}"></span>
+          <span class="frb-text">
+            IN ROOM: <b>${escapeAttr(room.code)}</b>
+            <span class="frb-sep">•</span>
+            <span class="frb-name">${escapeAttr(room.name || room.code)}</span>
+            <span class="frb-sep">•</span>
+            <span>${room.players.length}/${maxP}</span>
+            <span class="frb-sep">•</span>
+            <span class="frb-status ${room.inMatch ? 'live' : ''}">${statusTxt}</span>
+          </span>
+        </div>
+        <div class="frb-actions">
+          <button type="button" class="frb-btn primary" data-act="open-waiting-room">Back to Room</button>
+          <button type="button" class="frb-btn leave" data-act="leave-room">Leave</button>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderServerBrowserModalHtml(): string {
+    if (!this.serverBrowserOpen) return '';
+
+    const modeBadge = (m: string): string => {
+      if (m === 'ffa') return 'DM';
+      return m.toUpperCase();
+    };
+    const mapLabel = (mp: string): string => {
+      if (mp === 'random') return 'Random';
+      return MAP_LIST.find((x) => x.id === mp)?.name ?? mp;
+    };
+
+    const rowsHtml = this.browserLoading
+      ? `<tr><td colspan="6" class="sb-empty">Scanning active public rooms...</td></tr>`
+      : this.publicRooms.length === 0
+        ? `<tr><td colspan="6" class="sb-empty">No public rooms live right now — click <b>Create Public Room</b> to open one!</td></tr>`
+        : this.publicRooms
+            .map((rm) => {
+              const isMine = this.net.room?.code === rm.code;
+              const isFull = !rm.inMatch && rm.players >= rm.maxPlayers;
+              return `<tr class="${isMine ? 'sb-row-mine' : ''}">
+                <td>
+                  <div class="sb-room-name">${escapeAttr(rm.name)}</div>
+                  <div class="sb-room-sub">${rm.fillBots ? 'Bots ON' : 'PvP Only'} • Code ${escapeAttr(rm.code)}</div>
+                </td>
+                <td><span class="sb-mode-pill">${escapeAttr(modeBadge(rm.mode))}</span></td>
+                <td class="sb-map-cell">${escapeAttr(mapLabel(rm.map))}</td>
+                <td class="mono"><b>${rm.players}</b>/${rm.maxPlayers}</td>
+                <td><span class="wr-status-pill ${rm.inMatch ? 'live' : ''}">${rm.inMatch ? 'IN MATCH' : 'WAITING'}</span></td>
+                <td style="text-align:right;">
+                  ${
+                    isMine
+                      ? `<button type="button" class="mkt-btn" data-act="open-waiting-room" style="color:#fde68a;">In Room</button>`
+                      : `<button type="button" class="sb-join-btn" data-join-public="${escapeAttr(rm.code)}" ${isFull || this.roomBusy ? 'disabled' : ''}>${isFull ? 'FULL' : 'JOIN'}</button>`
+                  }
+                </td>
+              </tr>`;
+            })
+            .join('');
+
+    return `
+      <div class="sb-backdrop">
+        <div class="sb-modal" role="dialog" aria-label="Public Server Browser">
+          <div class="wr-header">
+            <div>
+              <div class="wr-kicker">ONLINE MATCHMAKING</div>
+              <div class="sb-title">PUBLIC SERVER BROWSER</div>
+            </div>
+            <div class="wr-header-actions">
+              <button type="button" class="play-btn sb-create-btn" data-act="create-public-room" ${this.roomBusy ? 'disabled' : ''}>+ Create Public Room</button>
+              <button type="button" class="btn-secondary" data-act="refresh-browser" ${this.browserLoading ? 'disabled' : ''} style="padding:7px 12px;font-size:12px;">↻ Refresh</button>
+              <button type="button" class="mkt-btn" data-act="close-browser" style="color:#f87171;">✕ Close</button>
+            </div>
+          </div>
+          ${this.browserError ? `<div class="sb-error">${escapeAttr(this.browserError)}</div>` : ''}
+          <div class="sb-body">
+            <table class="sb-table">
+              <thead>
+                <tr>
+                  <th>Room Name</th>
+                  <th>Mode</th>
+                  <th>Map</th>
+                  <th>Players</th>
+                  <th>Status</th>
+                  <th style="text-align:right;">Action</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+          <div class="sb-footer">
+            <span>Showing ${this.publicRooms.length} public room${this.publicRooms.length === 1 ? '' : 's'} • Fixed 2:00 rounds • Joining an in-match room lets you spectate</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   private renderWaitingRoomModalHtml(): string {
     const room = this.net.room;
     if (!this.waitingRoomOpen || !room) return '';
@@ -1261,6 +1423,7 @@ export class Menu {
     const nonHost = room.players.filter((m) => !m.isHost && !m.spectator);
     const readyCount = room.players.filter((m) => m.isHost || m.ready).length;
     const allReady = nonHost.every((m) => m.ready);
+    const maxP = room.maxPlayers || 8;
 
     const modeOpts = (['tdm', 'ctf', 'ffa', 'lms'] as GameMode[])
       .map((m) => `<option value="${m}" ${room.mode === m ? 'selected' : ''}>${MODE_INFO[m].name}</option>`)
@@ -1268,9 +1431,6 @@ export class Menu {
     const mapPool = room.mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
     const mapOpts = mapPool
       .map((mp) => `<option value="${mp.id}" ${room.map === mp.id ? 'selected' : ''}>${mp.name}</option>`)
-      .join('');
-    const durOpts = ([60, 90, 120] as MatchDuration[])
-      .map((d) => `<option value="${d}" ${room.duration === d ? 'selected' : ''}>${d}s</option>`)
       .join('');
 
     const playerCards = room.players
@@ -1312,7 +1472,7 @@ export class Menu {
           <div class="wr-header">
             <div class="wr-header-left">
               <div>
-                <div class="wr-kicker">PRIVATE WAITING ROOM</div>
+                <div class="wr-kicker">${room.isPublic ? 'PUBLIC ROOM' : 'PRIVATE ROOM'} • ${escapeAttr(room.name || room.code)}</div>
                 <div class="wr-code-row">
                   <span class="wr-code">${escapeAttr(room.code)}</span>
                   <button type="button" class="mkt-btn" data-act="copy-code">${this.copiedCodeFlash ? '✓ Copied!' : 'Copy Code'}</button>
@@ -1322,12 +1482,12 @@ export class Menu {
               <div class="wr-summary-pills">
                 <span>${MODE_INFO[room.mode].short}</span>
                 <span>${escapeAttr(mapName)}</span>
-                <span>${room.duration}s</span>
+                <span>2:00</span>
                 <span>${room.fillBots ? 'Bots ON' : 'PvP Only'}</span>
               </div>
             </div>
             <div class="wr-header-actions">
-              <button type="button" class="btn-secondary" data-act="min-waiting-room" style="padding:7px 12px;font-size:12px;">Customize Kit / Skins</button>
+              <button type="button" class="btn-secondary" data-act="min-waiting-room" style="padding:7px 12px;font-size:12px;">Back to Lobby</button>
               <button type="button" class="btn-secondary" data-act="leave-room" style="padding:7px 12px;font-size:12px;color:#fca5a5;border-color:rgba(248,113,113,0.4);">Leave Room</button>
             </div>
           </div>
@@ -1346,7 +1506,6 @@ export class Menu {
               ? `<div class="wr-host-bar">
                   <label>Mode <select id="wrModeSel" class="dev-select">${modeOpts}</select></label>
                   <label>Map <select id="wrMapSel" class="dev-select">${mapOpts}</select></label>
-                  <label>Length <select id="wrDurSel" class="dev-select">${durOpts}</select></label>
                   <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>
                 </div>`
               : ''
@@ -1354,12 +1513,12 @@ export class Menu {
 
           <div class="wr-body">
             <div class="wr-players-col">
-              <div class="wr-col-head"><span>Squad (${room.players.length}/6)</span><span>${readyCount}/${room.players.length} Ready</span></div>
+              <div class="wr-col-head"><span>Squad (${room.players.length}/${maxP})</span><span>${readyCount}/${room.players.length} Ready</span></div>
               <div class="wr-players-grid">${playerCards}</div>
             </div>
 
             <div class="wr-chat-col">
-              <div class="wr-col-head"><span>Room Chat</span><span style="color:#4ade80">${this.net.pingMs ? `${this.net.pingMs}ms` : 'LIVE'}</span></div>
+              <div class="wr-col-head"><span>Room Chat</span><span style="color:#4ade80">LIVE</span></div>
               <div class="wr-chat-list">${this.renderRoomChatLinesHtml()}</div>
               <form class="wr-chat-form" id="wrChatForm">
                 <input id="wrChatInput" class="text-input" maxlength="120" value="${escapeAttr(this.roomChatDraft)}" placeholder="Message room..." />

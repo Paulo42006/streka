@@ -203,7 +203,8 @@ export class AdminPanel {
           ? this.renderRoomsHtml()
           : this.renderPlayersHtml();
 
-    const myRoomTag = this.net.room ? `IN ROOM ${esc(this.net.room.code)}` : 'OFFLINE / SOLO';
+    const transportTag = this.net.inRoom ? ` • ${this.net.transportMode.toUpperCase()}` : '';
+    const myRoomTag = this.net.room ? `IN ROOM ${esc(this.net.room.code)}${transportTag}` : 'OFFLINE / SOLO';
 
     this.root.innerHTML = `
       <div class="dev-modal" role="dialog" aria-label="Developer & God Mode Admin Panel">

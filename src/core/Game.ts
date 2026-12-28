@@ -300,6 +300,9 @@ export class Game {
 
     this.net.setHandlers({
       onRoomUpdate: (room) => this.menu.onRoomUpdated(room),
+      onHostMigrated: ({ room, previousHostId, newHostId, newHostName, inMatch }) => {
+        this.handleHostMigrated(room, previousHostId, newHostId, newHostName, inMatch);
+      },
       onMatchStarted: ({ room, resolvedMap, roster }) => {
         if (!this.net.isHost) {
           this.startOnlineAsClient(room, resolvedMap, roster);
@@ -681,7 +684,7 @@ export class Game {
         : rawMapId;
     this.map = createMap(targetMapId);
     this.particles = new ParticleSystem(this.map.solids);
-    const dur = attract ? 60 : (this.profile.data.duration ?? 60);
+    const dur = 120;
     const world = new World(this.map, mode, dur);
     world.match.round = this.round;
     this.bots = [];
@@ -779,7 +782,7 @@ export class Game {
     this.net.registerHiddenSolo({
       mode: this.world.mode,
       map: this.map.id,
-      duration: this.profile.data.duration ?? 60,
+      duration: 120,
       name: this.profile.data.name || 'Player_1',
       level: this.profile.level,
       kit: this.matchKitUsed,
@@ -842,7 +845,7 @@ export class Game {
           : room.map;
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
-    const world = new World(this.map, room.mode, room.duration ?? 60);
+    const world = new World(this.map, room.mode, 120);
     world.match.round = this.round;
     this.bots = [];
     this.ragdolls = [];
@@ -941,7 +944,7 @@ export class Game {
     this.netIdleTimer = 0;
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids);
-    const world = new World(this.map, room.mode, room.duration ?? 60);
+    const world = new World(this.map, room.mode, 120);
     world.resetClientPrediction();
     this.bots = [];
     this.ragdolls = [];
@@ -1011,6 +1014,66 @@ export class Game {
     this.menu.setRoomMessage(msg);
   }
 
+  /**
+   * Automatic Host Migration (arrival order):
+   * - If the match is live and WE became the new host, seamlessly take over authoritative simulation,
+   *   bot AI, socket-to-player mappings, and background host ticking without interrupting gameplay.
+   * - Remaining non-host clients reset prediction history while NetworkClient renegotiates WebRTC to the new host.
+   */
+  private handleHostMigrated(
+    room: OnlineRoom,
+    previousHostId: string,
+    newHostId: string,
+    newHostName: string,
+    inMatch: boolean,
+  ): void {
+    const inLiveMatch = inMatch && (this.state === 'playing' || this.state === 'paused');
+    if (!inLiveMatch) return;
+
+    this.hud.announceNuke(`★ ${newHostName.toUpperCase()} IS NOW HOST`, false);
+
+    if (newHostId === this.net.socketId) {
+      this.netRole = 'host';
+      this.soloBridged = false;
+      this.remoteInterp.clear();
+      this.remoteQueues.clear();
+      this.world.resetClientPrediction();
+      this.socketToPlayerId.clear();
+
+      const connectedSockets = new Set(room.players.map((m) => m.socketId));
+      for (const r of this.activeRoster) {
+        if (!r.socketId) continue;
+        if (r.socketId === previousHostId || !connectedSockets.has(r.socketId)) {
+          const departed = this.world.get(r.id);
+          if (departed) {
+            departed.disconnected = true;
+            if (departed.alive) this.world.kill(departed, -1, 'lava', false, 0, -1, 100);
+          }
+        } else {
+          this.socketToPlayerId.set(r.socketId, r.id);
+        }
+      }
+
+      // Restore projectile team ownership metadata & bot AI controllers on the new host
+      for (const pr of this.world.projectiles) {
+        const owner = this.world.get(pr.ownerId);
+        if (owner) pr.team = owner.team;
+      }
+      this.bots = this.world.players
+        .filter((p) => p.isBot && !p.disconnected)
+        .map((p) => new BotController(p.id));
+
+      this.syncBackgroundHostTick();
+      this.net.sendWorldState(this.world.serializeNet());
+    } else {
+      // Remaining non-host client: flush stale command deltas while WebRTC reconnects to the new host
+      this.clientEdges = emptyCommand();
+      this.lastSentCmd = null;
+      this.world.resetClientPrediction();
+      this.remoteInterp.clear();
+    }
+  }
+
   /** Transitions cleanly when an admin pulls/moves this player (Waiting Room OR Live Match flow). */
   private handleAdminMoved(_room: OnlineRoom, banner: string, inMatch: boolean): void {
     this.net.closeHiddenSolo();
@@ -1026,6 +1089,7 @@ export class Game {
       this.canvas.classList.remove('playing');
       this.hud.setDeathTint(false);
       this.hud.setTabBoard(false);
+      this.hud.setNetBadgeVisible(false);
       this.tabHeld = false;
       this.hud.hideModal();
       this.menu.show();
@@ -1039,6 +1103,7 @@ export class Game {
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
+    this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
     this.hud.hideModal();
     this.round = 1;
@@ -1104,6 +1169,7 @@ export class Game {
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
+    this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
     this.hud.hideModal();
     this.round = 1;
@@ -1432,6 +1498,7 @@ export class Game {
           this.netRole === 'offline' ? 0 : this.net.activePingMs,
           this.playerLevels,
           this.netRole === 'offline' ? 'local' : this.net.transportMode,
+          this.netRole === 'host',
         );
       }
     }
@@ -1496,7 +1563,7 @@ export class Game {
     const durationSec =
       this.matchStartedAt > 0
         ? Math.max(1, Math.round((performance.now() - this.matchStartedAt) / 1000))
-        : 60;
+        : 120;
     const isOnlineMatch = this.netRole === 'host' || this.netRole === 'client';
     const isLoggedIn = !this.profile.isGuest && Boolean(this.profile.userId);
 

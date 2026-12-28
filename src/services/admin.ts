@@ -60,6 +60,8 @@ export interface LiveRoomPlayerStat {
 
 export interface LiveRoomStat {
   code: string;
+  name?: string;
+  isPublic?: boolean;
   mode: string;
   map: string;
   duration: number;

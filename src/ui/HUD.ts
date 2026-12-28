@@ -64,6 +64,9 @@ export class HUD {
   private nukeBtnVisible = false;
   private specLobbyBtnEl: HTMLButtonElement;
   private specLobbyBtnVisible = false;
+  private netBadgeEl: HTMLDivElement;
+  private netBadgeVisible = false;
+  private lastNetBadgeKey = '';
   onNukeClick: (() => void) | null = null;
   onSpectateBack: (() => void) | null = null;
 
@@ -72,6 +75,10 @@ export class HUD {
     this.deathTintEl = document.createElement('div');
     this.deathTintEl.className = 'death-tint';
     this.overlay.appendChild(this.deathTintEl);
+
+    this.netBadgeEl = document.createElement('div');
+    this.netBadgeEl.className = 'hud-net-pill';
+    this.overlay.appendChild(this.netBadgeEl);
 
     this.tabEl = document.createElement('div');
     this.tabEl.className = 'tab-board';
@@ -118,6 +125,35 @@ export class HUD {
     this.specLobbyBtnEl.classList.toggle('active', show);
   }
 
+  setNetBadgeVisible(show: boolean): void {
+    if (this.netBadgeVisible === show) return;
+    this.netBadgeVisible = show;
+    this.netBadgeEl.classList.toggle('active', show);
+  }
+
+  private updateNetBadge(mode: GameMode, pingMs: number, transport: TransportMode, isHost: boolean): void {
+    this.setNetBadgeVisible(true);
+    const isOnline = isHost || transport !== 'local';
+    const shownMs = isHost ? 0 : Math.max(0, Math.round(pingMs));
+    const key = `${mode}|${isOnline ? 1 : 0}|${isHost ? 1 : 0}|${transport}|${shownMs}`;
+    if (key === this.lastNetBadgeKey) return;
+    this.lastNetBadgeKey = key;
+
+    if (!isOnline) {
+      this.netBadgeEl.title = 'Local Match';
+      this.netBadgeEl.innerHTML = `<span class="hud-ping-mode">LOCAL • ${mode.toUpperCase()}</span>`;
+      return;
+    }
+
+    const col = pingColor(isHost, shownMs);
+    this.netBadgeEl.title = transportTooltip(transport, isHost);
+    this.netBadgeEl.innerHTML =
+      `<span class="hud-ping-dot" style="background:${col}"></span>` +
+      `<span class="hud-ping-ms" style="color:${col}">${shownMs}ms</span>` +
+      `<span class="hud-ping-sep">•</span>` +
+      `<span class="hud-ping-mode">${mode.toUpperCase()}</span>`;
+  }
+
   setDeathTint(active: boolean): void {
     this.deathTintEl.classList.toggle('active', active);
   }
@@ -160,17 +196,14 @@ export class HUD {
       })
       .join('');
 
-    const pingTag = isHost
-      ? transport === 'p2p'
-        ? ` • <span style="color:#4ade80;font-weight:700;">HOST • P2P</span>`
-        : ` • <span style="color:#38bdf8;font-weight:700;">HOST • RELAY</span>`
-      : transport === 'p2p'
-        ? ` • <span style="color:#4ade80;font-weight:700;">P2P${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
-        : transport === 'relay'
-          ? ` • <span style="color:#fbbf24;font-weight:700;">RELAY${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
-          : pingMs > 0
-            ? ` • PING ${pingMs}ms`
-            : '';
+    const isOnline = isHost || transport !== 'local';
+    let pingTag = '';
+    if (isOnline) {
+      const shownMs = isHost ? 0 : Math.max(0, Math.round(pingMs));
+      const col = pingColor(isHost, shownMs);
+      const tip = transportTooltip(transport, isHost);
+      pingTag = ` • <span class="tab-ping-badge" title="${tip}" style="color:${col};font-weight:700;">● ${shownMs}ms</span>`;
+    }
     this.tabEl.innerHTML = `<div class="tab-board-card">
       <div class="tab-board-head">
         <div class="tab-board-title">${escapeHtml(world.map.name.toUpperCase())} • ${world.mode.toUpperCase()}</div>
@@ -211,6 +244,7 @@ export class HUD {
     this.nukeBannerT = 0;
     this.setNukeButtonVisible(false);
     this.setSpectateBackVisible(false);
+    this.setNetBadgeVisible(false);
     this.hideModal();
   }
 
@@ -293,57 +327,21 @@ export class HUD {
       ctx.restore();
     }
 
+    // Minimal top-left ping dot + mode pill (HTML element with hover tooltip for P2P vs RELAY; updates only on change)
+    this.updateNetBadge(world.mode, onlinePingMs, transport, isHost);
+
     // Subtle high-contrast corner pills (readable on dark Industrial AND bright Meadow/Sandbox)
     ctx.font = '700 11.5px "Chakra Petch", Rajdhani, sans-serif';
     ctx.textBaseline = 'middle';
-    const isP2p = transport === 'p2p';
-    const isRelay = transport === 'relay';
-    const netPrefix = isHost
-      ? isP2p
-        ? 'HOST • P2P'
-        : 'HOST • RELAY'
-      : isP2p
-        ? `P2P${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
-        : isRelay
-          ? `RELAY${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
-          : 'LOCAL';
-    const modeSuffix = ` • ${world.mode.toUpperCase()}`;
-    const pW = ctx.measureText(netPrefix).width;
-    const mW = ctx.measureText(modeSuffix).width;
-    const nlW = pW + mW + 14;
-    ctx.fillStyle = 'rgba(10,12,18,0.78)';
-    ctx.fillRect(10, 24, nlW, 19);
-    ctx.strokeStyle = isHost
-      ? isP2p
-        ? 'rgba(74,222,128,0.5)'
-        : 'rgba(56,189,248,0.45)'
-      : isP2p
-        ? 'rgba(74,222,128,0.45)'
-        : isRelay
-          ? 'rgba(251,191,36,0.35)'
-          : 'rgba(255,255,255,0.12)';
-    ctx.strokeRect(10, 24, nlW, 19);
     ctx.textAlign = 'left';
-    ctx.fillStyle = isHost
-      ? isP2p
-        ? '#4ade80'
-        : '#38bdf8'
-      : isP2p
-        ? '#4ade80'
-        : isRelay
-          ? '#fbbf24'
-          : 'rgba(236,240,245,0.88)';
-    ctx.fillText(netPrefix, 17, 34);
-    ctx.fillStyle = 'rgba(236,240,245,0.88)';
-    ctx.fillText(modeSuffix, 17 + pW, 34);
 
     if (world.map.id === 'sandbox') {
       const sbTxt = '[B] SPAWN CRATE  •  [M] RESPAWN BOTS';
       const sbW = ctx.measureText(sbTxt).width + 14;
       ctx.fillStyle = 'rgba(10,12,18,0.78)';
-      ctx.fillRect(10, 46, sbW, 18);
+      ctx.fillRect(10, 48, sbW, 18);
       ctx.fillStyle = '#f5b942';
-      ctx.fillText(sbTxt, 17, 55.5);
+      ctx.fillText(sbTxt, 17, 57.5);
     }
 
     const mapTxt = world.map.name.toUpperCase();
@@ -1182,6 +1180,17 @@ export class HUD {
       this.modalEl = null;
     }
   }
+}
+
+function pingColor(isHost: boolean, pingMs: number): string {
+  if (isHost || pingMs < 50) return '#4ade80';
+  if (pingMs <= 100) return '#fbbf24';
+  return '#f87171';
+}
+
+function transportTooltip(transport: TransportMode, isHost: boolean): string {
+  const modeLabel = transport === 'p2p' ? 'P2P (WebRTC)' : 'RELAY (Socket.io)';
+  return isHost ? `Host • Transport: ${modeLabel}` : `Transport: ${modeLabel}`;
 }
 
 function escapeHtml(s: string): string {

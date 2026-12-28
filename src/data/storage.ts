@@ -96,7 +96,7 @@ export function createGuestSaveData(): SaveData {
     kit: 'assault',
     mode: 'tdm',
     map: 'industrial',
-    duration: 60,
+    duration: 120,
     muted: false,
     marketListings: [],
     playerListings: [],
@@ -174,7 +174,7 @@ export class Profile {
       if (!Array.isArray(merged.playerListings)) merged.playerListings = [];
       if (!Array.isArray(merged.marketHistory)) merged.marketHistory = [];
       if (!merged.unlockedKits.includes(merged.kit)) merged.kit = 'assault';
-      if (merged.duration !== 60 && merged.duration !== 90 && merged.duration !== 120) merged.duration = 60;
+      merged.duration = 120;
       return merged;
     } catch {
       return d;
@@ -212,7 +212,7 @@ export class Profile {
     const muted = this.data.muted;
     const mode = this.data.mode;
     const map = this.data.map;
-    const duration = this.data.duration;
+    const duration: MatchDuration = 120;
     const d = defaults();
 
     this.isGuest = false;

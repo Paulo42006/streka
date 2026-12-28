@@ -14,7 +14,7 @@ export interface MatchResult {
   mvpId: number;
 }
 
-export const ROUND_TIME: MatchDuration = 60;
+export const ROUND_TIME: MatchDuration = 120;
 const RESPAWN_TIME = 2.2;
 
 /** Round rules: timer, scoring, respawns, smart spawns, win conditions. */
