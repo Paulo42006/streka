@@ -73,7 +73,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     ...base, id: 'sniper', name: 'Bolt-Action Sniper', kind: 'sniper', damage: 80, headMult: 3, interval: 1.15,
     mag: 5, reserve: 20, reload: 2.3, draw: 0.5, spread: 0.004, moveSpread: 0.088, bloom: 0.046, maxBloom: 0.095,
     speed: 4200, range: 2350, falloffStart: 1350, falloffEnd: 2300, falloffMin: 0.78, knockback: 160, killForce: 1500,
-    grip: 10, fore: 14, muzzle: 44, moveMult: 0.8, shake: 0.35, laser: true,
+    grip: 10, fore: 14, muzzle: 44, moveMult: 0.8, shake: 0.35,
   },
   mpistol: {
     ...base, id: 'mpistol', name: 'Machine Pistol', kind: 'pistol', damage: 21, interval: 0.075, auto: true,

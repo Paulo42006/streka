@@ -183,6 +183,8 @@ export class Game {
   private localMultiKillAt = -99;
   private localKillStreak = 0;
   private playerStreaks = new Map<number, number>();
+  private lastFlagCueKey = '';
+  private lastFlagCueAt = -99;
   private hitstop = 0;
   private renderDirty = true;
 
@@ -721,6 +723,11 @@ export class Game {
     return this.state === 'playing' || this.state === 'paused';
   }
 
+  /** True strictly when the local user is an active fighter (not spectating or ghost-spectating). */
+  private get isActiveLocalPlayer(): boolean {
+    return this.localId >= 0 && !this.isSpectating && !this.isGhostSpectating;
+  }
+
   private resetMatchAnnouncerState(): void {
     this.announcer.reset();
     this.matchIntroAnnounced = false;
@@ -733,6 +740,8 @@ export class Game {
     this.localMultiKillAt = -99;
     this.localKillStreak = 0;
     this.playerStreaks.clear();
+    this.lastFlagCueKey = '';
+    this.lastFlagCueAt = -99;
   }
 
   private resize(): void {
@@ -1112,6 +1121,16 @@ export class Game {
     this.world.applyNetSnapshot(snap, this.localId, first);
     this.remoteInterp.pushSnapshot(snap.t, snap.players, this.localId);
     if (first) {
+      // Mid-match join / late snapshot safety: never retroactively fire First Blood or start banners
+      if (snap.players.some((p) => p.kills > 0)) {
+        this.matchFirstBloodDone = true;
+      }
+      if (snap.phase === 'live') {
+        this.matchIntroAnnounced = true;
+        this.fightAnnounced = true;
+        if (snap.timeLeft <= 30) this.announced30s = true;
+        if (snap.timeLeft <= 10) this.announced10s = true;
+      }
       const local = this.world.get(this.localId);
       if (local) {
         local.switchT = 0;
@@ -1584,7 +1603,7 @@ export class Game {
 
     // Match pacing voice cues (30s & 10s remaining — once per match when timer is actively running)
     const activeFightersNow = this.world.players.filter((p) => !p.disconnected).length;
-    if (this.state === 'playing' && this.world.match.phase === 'live' && activeFightersNow >= 2) {
+    if (this.state === 'playing' && !this.endedHandled && this.world.match.phase === 'live' && activeFightersNow >= 2) {
       const tl = this.world.match.timeLeft;
       if (!this.announced30s && tl <= 30 && tl > 15) {
         this.announced30s = true;
@@ -2045,17 +2064,27 @@ export class Game {
             this.spectateId = alive.length > 0 ? pick(alive).id : -1;
           }
         }
+        const isLocalLiveKiller =
+          this.canAnnounce &&
+          this.isActiveLocalPlayer &&
+          !this.endedHandled &&
+          this.world.match.phase === 'live' &&
+          e.killerId === this.localId &&
+          e.killerId !== e.victimId;
+
         if (e.killerId >= 0 && e.killerId !== e.victimId) {
           this.playerStreaks.set(e.killerId, (this.playerStreaks.get(e.killerId) ?? 0) + 1);
-          if (this.canAnnounce && !this.matchFirstBloodDone) {
+          if (!this.matchFirstBloodDone) {
+            // Always consume First Blood on the very first kill overall (even by a bot/remote player)
+            // so a later local kill never triggers it retroactively.
             this.matchFirstBloodDone = true;
-            this.announcer.play('first_blood');
-            if (e.killerId === this.localId) {
+            if (isLocalLiveKiller) {
+              this.announcer.play('first_blood');
               this.hud.pushCallout('FIRST BLOOD', 'FIRST KILL OF THE MATCH', '#ff4d4f');
             }
           }
         }
-        if (this.canAnnounce && e.killerId === this.localId && victim) {
+        if (isLocalLiveKiller && victim) {
           this.hud.hitMarker(e.headshot, true);
           this.hud.onLocalKill(victim.name, e.headshot);
           this.audio.kill();
@@ -2130,7 +2159,13 @@ export class Game {
         }
         break;
       case 'gungame': {
-        if (this.canAnnounce && e.id === this.localId) {
+        if (
+          this.canAnnounce &&
+          this.isActiveLocalPlayer &&
+          !this.endedHandled &&
+          this.world.match.phase === 'live' &&
+          e.id === this.localId
+        ) {
           const wName = WEAPONS[e.weaponId].name.toUpperCase();
           if (e.delta > 0) {
             this.audio.gunTierUp();
@@ -2257,18 +2292,23 @@ export class Game {
         break;
       }
       case 'nukecalled': {
-        if (!this.canAnnounce) break;
+        if (!this.canAnnounce || this.endedHandled) break;
         this.audio.nukeSiren();
         this.announcer.play('nuke');
         this.camera.shake(0.55);
         this.hud.announceNuke(`☢ TACTICAL NUKE INCOMING — CALLED BY ${e.callerName.toUpperCase()}!`, true);
-        if (e.callerId === this.localId) {
+        if (this.isActiveLocalPlayer && e.callerId === this.localId) {
           this.recordLocalNuke();
         }
         break;
       }
       case 'flag': {
-        if (!this.canAnnounce) break;
+        if (!this.canAnnounce || this.endedHandled || this.world.mode !== 'ctf' || this.world.match.phase !== 'live') break;
+        const flagKey = `${e.action}:${e.team}:${e.playerId}`;
+        const nowSec = performance.now() / 1000;
+        if (flagKey === this.lastFlagCueKey && nowSec - this.lastFlagCueAt < 0.4) break;
+        this.lastFlagCueKey = flagKey;
+        this.lastFlagCueAt = nowSec;
         this.audio.flagEvent(e.action);
         const flagName = e.team === 1 ? 'RED FLAG' : 'BLUE FLAG';
         const col = e.team === 1 ? '#ff6b6d' : '#60a5fa';
@@ -2340,9 +2380,6 @@ export class Game {
 
       // Ragdolls
       for (const r of this.ragdolls) r.render(ctx);
-
-      // Sniper aiming lasers
-      this.renderLasers(ctx);
 
       // Live projectiles, thrown knives, grenades & falling nuke warheads
       this.renderProjectiles(ctx);
@@ -2546,45 +2583,6 @@ export class Game {
       ctx.strokeText('S×2 DROP', cx, cy + 7);
       ctx.fillStyle = '#f8fafc';
       ctx.fillText('S×2 DROP', cx, cy + 7);
-    }
-    ctx.restore();
-  }
-
-  private renderLasers(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
-    for (const p of this.world.players) {
-      if (!p.alive || p.holstered || p.rolling || p.isHoldingGrenade || !p.weapon.def.laser) continue;
-      const m = p.muzzle();
-      const maxRange = p.weapon.def.range;
-      const ex = m.x + Math.cos(p.aim) * maxRange;
-      const ey = m.y + Math.sin(p.aim) * maxRange;
-      const hit = raycast(this.map.solids, m.x, m.y, ex, ey);
-      let tx = hit ? hit.x : ex;
-      let ty = hit ? hit.y : ey;
-      const smokeT = this.world.raycastSmoke(m.x, m.y, tx, ty);
-      if (smokeT < 1) {
-        tx = m.x + (tx - m.x) * smokeT;
-        ty = m.y + (ty - m.y) * smokeT;
-      }
-      const col = p.skin.color;
-      ctx.strokeStyle = col;
-      ctx.globalAlpha = 0.24;
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(m.x, m.y);
-      ctx.lineTo(tx, ty);
-      ctx.stroke();
-
-      ctx.globalAlpha = 0.78;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(m.x, m.y);
-      ctx.lineTo(tx, ty);
-      ctx.stroke();
-
-      ctx.globalAlpha = 0.92;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(tx - 2, ty - 2, 4, 4);
     }
     ctx.restore();
   }
