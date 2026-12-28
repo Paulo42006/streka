@@ -39,6 +39,8 @@ export interface MenuCallbacks {
   onPlay: () => void;
   onStartOnline: () => void;
   onToggleMute: () => boolean;
+  onAudioSettingsChange: () => void;
+  onAnnouncerPreview: () => void;
   onUiSound: () => void;
   onCoinSound: () => void;
   onRouletteTick: (progress: number) => void;
@@ -1196,11 +1198,43 @@ export class Menu {
 
     r.querySelectorAll<HTMLElement>('[data-act="mute"]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const muted = this.cb.onToggleMute();
-        this.profile.data.muted = muted;
-        this.profile.save();
+        this.cb.onToggleMute();
+        this.profile.saveAudioPrefs();
         this.render();
       });
+    });
+
+    const bindVolSlider = (id: string, key: 'masterVolume' | 'sfxVolume' | 'announcerVolume', previewKind: 'ui' | 'announcer') => {
+      const inp = r.querySelector<HTMLInputElement>(`#${id}`);
+      const valEl = r.querySelector<HTMLElement>(`[data-vol-val="${key}"]`);
+      if (!inp) return;
+      inp.addEventListener('input', () => {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(inp.value) || 0)));
+        this.profile.data[key] = pct / 100;
+        if (valEl) valEl.textContent = `${pct}%`;
+        this.cb.onAudioSettingsChange();
+      });
+      inp.addEventListener('change', () => {
+        this.profile.saveAudioPrefs();
+        if (!this.profile.data.muted && this.profile.data[key] > 0) {
+          if (previewKind === 'announcer') this.cb.onAnnouncerPreview();
+          else this.cb.onUiSound();
+        }
+      });
+    };
+    bindVolSlider('volMaster', 'masterVolume', 'ui');
+    bindVolSlider('volSfx', 'sfxVolume', 'ui');
+    bindVolSlider('volAnnouncer', 'announcerVolume', 'announcer');
+
+    r.querySelector('[data-act="reset-audio"]')?.addEventListener('click', () => {
+      this.profile.data.muted = false;
+      this.profile.data.masterVolume = 1;
+      this.profile.data.sfxVolume = 1;
+      this.profile.data.announcerVolume = 1;
+      this.profile.saveAudioPrefs();
+      this.cb.onAudioSettingsChange();
+      this.cb.onUiSound();
+      this.render();
     });
 
     r.querySelector('[data-act="open-dev"]')?.addEventListener('click', () => {
@@ -1596,7 +1630,11 @@ export class Menu {
 
   private renderSettingsModalHtml(): string {
     if (!this.settingsOpen) return '';
-    const muted = this.profile.data.muted;
+    const d = this.profile.data;
+    const muted = d.muted;
+    const masterPct = Math.round((d.masterVolume ?? 1) * 100);
+    const sfxPct = Math.round((d.sfxVolume ?? 1) * 100);
+    const annPct = Math.round((d.announcerVolume ?? 1) * 100);
     return `
       <div class="settings-backdrop">
         <div class="settings-card" role="dialog" aria-label="Settings & Controls">
@@ -1609,10 +1647,30 @@ export class Menu {
           </div>
 
           <div class="settings-section">
-            <div class="settings-sec-title">Audio</div>
-            <div class="settings-row">
-              <span>Combat &amp; UI Sound Effects</span>
-              <button type="button" class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
+            <div class="settings-sec-head">
+              <div class="settings-sec-title" style="margin-bottom:0;">Audio</div>
+              <button type="button" class="audio-reset-link" data-act="reset-audio">Reset Audio Defaults</button>
+            </div>
+            <div class="settings-audio-box">
+              <div class="settings-row settings-row-plain">
+                <span>All Game Audio</span>
+                <button type="button" class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
+              </div>
+              <label class="vol-row ${muted ? 'is-muted' : ''}" for="volMaster">
+                <span class="vol-label">Master Volume</span>
+                <input id="volMaster" class="vol-slider" type="range" min="0" max="100" step="1" value="${masterPct}" />
+                <span class="vol-val" data-vol-val="masterVolume">${masterPct}%</span>
+              </label>
+              <label class="vol-row ${muted ? 'is-muted' : ''}" for="volSfx">
+                <span class="vol-label">SFX Volume</span>
+                <input id="volSfx" class="vol-slider" type="range" min="0" max="100" step="1" value="${sfxPct}" />
+                <span class="vol-val" data-vol-val="sfxVolume">${sfxPct}%</span>
+              </label>
+              <label class="vol-row ${muted ? 'is-muted' : ''}" for="volAnnouncer">
+                <span class="vol-label">Announcer Volume</span>
+                <input id="volAnnouncer" class="vol-slider" type="range" min="0" max="100" step="1" value="${annPct}" />
+                <span class="vol-val" data-vol-val="announcerVolume">${annPct}%</span>
+              </label>
             </div>
           </div>
 

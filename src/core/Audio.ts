@@ -1,42 +1,83 @@
 import type { WeaponId } from './types';
 
+/** Base gain for all non-announcer game audio (~+5.4 dB / 1.86x over legacy 0.50 default). */
+export const SFX_BASE_GAIN = 0.93;
+export const DEFAULT_MASTER_VOLUME = 1;
+export const DEFAULT_SFX_VOLUME = 1;
+
 /** Tiny procedural WebAudio synth – no asset files needed. */
 export class AudioSys {
   private ctx: AudioContext | null = null;
-  private master: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
   private noise: AudioBuffer | null = null;
   private lastExplosionAt = -10;
   private lastSirenAt = -10;
   muted = false;
-  volume = 0.5;
+  masterVolume = DEFAULT_MASTER_VOLUME;
+  sfxVolume = DEFAULT_SFX_VOLUME;
+
+  private get effectiveSfxGain(): number {
+    if (this.muted) return 0;
+    return Math.max(0, Math.min(1.5, SFX_BASE_GAIN * this.masterVolume * this.sfxVolume));
+  }
+
+  private applyBusGain(): void {
+    if (!this.ctx || !this.sfxBus) return;
+    const now = this.ctx.currentTime;
+    this.sfxBus.gain.cancelScheduledValues(now);
+    this.sfxBus.gain.setTargetAtTime(this.effectiveSfxGain, now, 0.012);
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    this.applyBusGain();
+  }
+
+  setVolumes(masterVolume: number, sfxVolume: number): void {
+    this.masterVolume = Math.max(0, Math.min(1, masterVolume));
+    this.sfxVolume = Math.max(0, Math.min(1, sfxVolume));
+    this.applyBusGain();
+  }
 
   unlock(): void {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') void this.ctx.resume();
+      this.applyBusGain();
       return;
     }
     try {
       this.ctx = new AudioContext();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = this.volume;
-      this.master.connect(this.ctx.destination);
+      this.sfxBus = this.ctx.createGain();
+      this.sfxBus.gain.value = this.effectiveSfxGain;
+      // Soft peak limiter prevents clipping when boosted gunshots & explosions overlap
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -8;
+      this.limiter.knee.value = 12;
+      this.limiter.ratio.value = 10;
+      this.limiter.attack.value = 0.003;
+      this.limiter.release.value = 0.14;
+      this.sfxBus.connect(this.limiter);
+      this.limiter.connect(this.ctx.destination);
       const len = this.ctx.sampleRate;
       this.noise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const d = this.noise.getChannelData(0);
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     } catch {
       this.ctx = null;
+      this.sfxBus = null;
+      this.limiter = null;
     }
   }
 
   private out(vol: number, pan: number): GainNode | null {
-    if (!this.ctx || !this.master || this.muted || vol <= 0.01) return null;
+    if (!this.ctx || !this.sfxBus || this.muted || this.effectiveSfxGain <= 0.001 || vol <= 0.01) return null;
     const g = this.ctx.createGain();
     g.gain.value = vol;
     const p = this.ctx.createStereoPanner();
     p.pan.value = Math.max(-1, Math.min(1, pan));
     g.connect(p);
-    p.connect(this.master);
+    p.connect(this.sfxBus);
     return g;
   }
 

@@ -228,9 +228,7 @@ export class Game {
     this.ctx = canvas.getContext('2d', { alpha: false })!;
     this.map = createMap(this.profile.data.map ?? 'industrial');
     this.particles = new ParticleSystem(this.map.solids);
-    this.audio.muted = this.profile.data.muted;
-    this.announcer.setMuted(this.profile.data.muted);
-    this.announcer.masterVolume = this.audio.volume;
+    this.syncAudioSettings();
     this.announcer.preload();
 
     this.input = new Input(canvas);
@@ -274,9 +272,18 @@ export class Game {
       onStartOnline: () => this.startOnlineAsHost(true),
       onToggleMute: () => {
         this.audio.unlock();
-        this.audio.muted = !this.audio.muted;
-        this.announcer.setMuted(this.audio.muted);
-        return this.audio.muted;
+        this.profile.data.muted = !this.profile.data.muted;
+        this.syncAudioSettings();
+        return this.profile.data.muted;
+      },
+      onAudioSettingsChange: () => {
+        this.audio.unlock();
+        this.syncAudioSettings();
+      },
+      onAnnouncerPreview: () => {
+        this.audio.unlock();
+        this.syncAudioSettings();
+        this.announcer.preview();
       },
       onUiSound: () => {
         this.audio.unlock();
@@ -698,6 +705,14 @@ export class Game {
     this.fpsEl.remove();
     this.chEl.remove();
     this.chat.destroy();
+  }
+
+  private syncAudioSettings(): void {
+    const d = this.profile.data;
+    this.audio.setVolumes(d.masterVolume, d.sfxVolume);
+    this.audio.setMuted(d.muted);
+    this.announcer.setVolumes(d.masterVolume, d.announcerVolume);
+    this.announcer.setMuted(d.muted);
   }
 
   private resetMatchAnnouncerState(): void {
@@ -1266,8 +1281,7 @@ export class Game {
     this.state = 'menu';
     this.input.enabled = false;
     this.setMatchProtection(false);
-    this.audio.muted = this.profile.data.muted;
-    this.announcer.setMuted(this.profile.data.muted);
+    this.syncAudioSettings();
     this.canvas.classList.remove('playing');
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);

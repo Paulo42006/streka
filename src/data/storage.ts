@@ -52,11 +52,20 @@ export interface SaveData {
   map: MapId;
   duration: MatchDuration;
   muted: boolean;
+  masterVolume: number;
+  sfxVolume: number;
+  announcerVolume: number;
   marketListings: MarketListing[];
   playerListings: MarketListing[];
   marketHistory: MarketHistoryEntry[];
   stats: PlayerStatsData;
 }
+
+const clampUnit = (v: unknown, fallback = 1): number => {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(1, n));
+};
 
 export function xpForLevel(level: number): number {
   return Math.round(120 + (level - 1) * 55);
@@ -98,6 +107,9 @@ export function createGuestSaveData(): SaveData {
     map: 'industrial',
     duration: 120,
     muted: false,
+    masterVolume: 1,
+    sfxVolume: 1,
+    announcerVolume: 1,
     marketListings: [],
     playerListings: [],
     marketHistory: [],
@@ -175,6 +187,10 @@ export class Profile {
       if (!Array.isArray(merged.marketHistory)) merged.marketHistory = [];
       if (!merged.unlockedKits.includes(merged.kit)) merged.kit = 'assault';
       merged.duration = 120;
+      merged.muted = Boolean(parsed.muted);
+      merged.masterVolume = clampUnit(parsed.masterVolume, 1);
+      merged.sfxVolume = clampUnit(parsed.sfxVolume, 1);
+      merged.announcerVolume = clampUnit(parsed.announcerVolume, 1);
       return merged;
     } catch {
       return d;
@@ -184,11 +200,17 @@ export class Profile {
   /** Switch into ephemeral Guest mode ("Play as Guest" skips saving progress). */
   enterGuestMode(): void {
     const muted = this.data.muted;
+    const masterVolume = this.data.masterVolume;
+    const sfxVolume = this.data.sfxVolume;
+    const announcerVolume = this.data.announcerVolume;
     this.isGuest = true;
     this.userId = null;
     this.cloudInventoryHydrated = true;
     this.data = createGuestSaveData();
     this.data.muted = muted;
+    this.data.masterVolume = masterVolume;
+    this.data.sfxVolume = sfxVolume;
+    this.data.announcerVolume = announcerVolume;
   }
 
   /** Hydrate profile from an authenticated Supabase account. */
@@ -210,6 +232,9 @@ export class Profile {
     stats?: Partial<PlayerStatsData>;
   }): void {
     const muted = this.data.muted;
+    const masterVolume = this.data.masterVolume;
+    const sfxVolume = this.data.sfxVolume;
+    const announcerVolume = this.data.announcerVolume;
     const mode = this.data.mode;
     const map = this.data.map;
     const duration: MatchDuration = 120;
@@ -272,6 +297,9 @@ export class Profile {
       map,
       duration,
       muted,
+      masterVolume,
+      sfxVolume,
+      announcerVolume,
       unlockedKits,
       unlockedSkins,
       skinCounts,
@@ -307,6 +335,28 @@ export class Profile {
     this.writeLocalCache();
     if (this.userId) {
       this.onSaveCloud?.();
+    }
+  }
+
+  /** Persists device audio preferences in localStorage without overwriting cached account progress in guest mode. */
+  saveAudioPrefs(): void {
+    if (!this.isGuest) {
+      this.save();
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(KEY);
+      const parsed = raw ? (JSON.parse(raw) as Partial<SaveData>) : {};
+      const next = {
+        ...parsed,
+        muted: this.data.muted,
+        masterVolume: this.data.masterVolume,
+        sfxVolume: this.data.sfxVolume,
+        announcerVolume: this.data.announcerVolume,
+      };
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
     }
   }
 

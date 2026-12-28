@@ -100,8 +100,11 @@ const MODE_TO_CLIP: Record<GameMode, AnnouncerClip> = {
   gungame: 'gungame',
 };
 
-/** Separate announcer gain multiplier (combined with master audio volume). */
+/** Base announcer gain constant (kept unchanged relative to the previous 0.50 reference master). */
 export const ANNOUNCER_VOLUME = 0.85;
+/** Legacy master reference so default announcer loudness stays identical after boosting SFX. */
+const ANNOUNCER_REF_MASTER = 0.5;
+export const DEFAULT_ANNOUNCER_LEVEL = 1;
 /** Brief breathing gap (ms) between consecutive queued voice callouts. */
 const QUEUE_GAP_MS = 160;
 const MAX_QUEUE_LEN = 4;
@@ -126,11 +129,32 @@ export class Announcer {
   private preloaded = false;
 
   muted = false;
-  masterVolume = 0.5;
-  announcerVolume = ANNOUNCER_VOLUME;
+  masterVolume = 1;
+  announcerVolume = DEFAULT_ANNOUNCER_LEVEL;
 
   private get effectiveVolume(): number {
-    return Math.max(0, Math.min(1, this.masterVolume * this.announcerVolume * 1.45));
+    if (this.muted) return 0;
+    return Math.max(0, Math.min(1, this.masterVolume * this.announcerVolume * ANNOUNCER_VOLUME * ANNOUNCER_REF_MASTER * 1.45));
+  }
+
+  setVolumes(masterVolume: number, announcerVolume: number): void {
+    this.masterVolume = Math.max(0, Math.min(1, masterVolume));
+    this.announcerVolume = Math.max(0, Math.min(1, announcerVolume));
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.volume = this.effectiveVolume;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  preview(): void {
+    if (this.muted || this.effectiveVolume <= 0.005) return;
+    if (!this.preloaded) this.preload();
+    this.queue.length = 0;
+    this.stopActive();
+    this.startClip('fight', 3);
   }
 
   /** Preloads all 24 announcer `.mp3` files for zero-latency playback during matches. */

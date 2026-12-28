@@ -3549,6 +3549,37 @@ button:disabled {
   color: var(--muted);
   margin-bottom: 8px;
 }
+.settings-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.audio-reset-link {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  padding: 2px 4px;
+  transition: color 0.14s ease;
+}
+.audio-reset-link:hover {
+  color: var(--gold);
+}
+.settings-audio-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #141923;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+}
 .settings-row {
   display: flex;
   align-items: center;
@@ -3558,6 +3589,70 @@ button:disabled {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 6px;
   font-size: 13.5px;
+}
+.settings-row-plain {
+  padding: 0 0 8px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 0;
+}
+.vol-row {
+  display: grid;
+  grid-template-columns: 128px 1fr 42px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #cbd5e1;
+  transition: opacity 0.14s ease;
+}
+.vol-row.is-muted {
+  opacity: 0.45;
+}
+.vol-label {
+  white-space: nowrap;
+}
+.vol-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gold);
+  text-align: right;
+}
+.vol-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+.vol-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--gold);
+  border: 2px solid #0b0e14;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  transition: transform 0.1s ease;
+}
+.vol-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+}
+.vol-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--gold);
+  border: 2px solid #0b0e14;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
 }
 .controls-grid-modal {
   display: grid;
