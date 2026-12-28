@@ -511,7 +511,9 @@ export class Menu {
           <span class="kit-name" style="color:${active ? '#ffd166' : '#eef1f5'}">${k.name}</span>
           <span class="kit-role">${k.role}</span>
         </div>
-        <canvas class="kit-weapon-canvas" data-weapon="${k.primary}" width="220" height="44"></canvas>
+        <div class="kit-weapon-stage">
+          <canvas class="kit-weapon-canvas" data-weapon="${k.primary}" width="220" height="48"></canvas>
+        </div>
         <div class="kit-desc">${k.desc}</div>
         ${k.perkTag ? `<div class="kit-perk">${k.perkTag}</div>` : ''}
         <div class="kit-foot">
@@ -1872,7 +1874,7 @@ export class Menu {
       const id = c.dataset.weapon as Parameters<typeof drawWeaponIcon>[1];
       if (!ctx || !id) return;
       ctx.clearRect(0, 0, c.width, c.height);
-      drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 20, c.height - 8, 'rich');
+      drawWeaponIcon(ctx, id, c.width / 2, c.height / 2, c.width - 26, c.height - 10, 'rich');
     });
   }
 
