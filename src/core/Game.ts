@@ -499,8 +499,9 @@ export class Game {
             this.world,
             this.localId,
             this.profile.level,
-            this.netRole === 'offline' ? 0 : this.net.pingMs,
+            this.netRole === 'offline' ? 0 : this.net.activePingMs,
             this.playerLevels,
+            this.netRole === 'offline' ? 'local' : this.net.transportMode,
           );
         }
         return;
@@ -1244,7 +1245,7 @@ export class Game {
           const out: PlayerCommand = {
             ...cmd,
             seq: cmd.seq,
-            rttMs: this.net.pingMs,
+            rttMs: this.net.activePingMs,
             viewTime: this.remoteInterp.getViewTime(),
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
@@ -1415,7 +1416,7 @@ export class Game {
       this.telemetryTimer -= dt;
       if (this.telemetryTimer <= 0) {
         this.telemetryTimer = 2.5;
-        this.net.sendTelemetry(this.net.pingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null, this.profile.level);
+        this.net.sendTelemetry(this.net.activePingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null, this.profile.level);
       }
     }
     if (this.tabHeld && this.state === 'playing') {
@@ -1427,8 +1428,9 @@ export class Game {
           this.world,
           this.localId,
           this.profile.level,
-          this.netRole === 'offline' ? 0 : this.net.pingMs,
+          this.netRole === 'offline' ? 0 : this.net.activePingMs,
           this.playerLevels,
+          this.netRole === 'offline' ? 'local' : this.net.transportMode,
         );
       }
     }
@@ -1937,7 +1939,8 @@ export class Game {
           false,
           false,
           specTarget?.alive ? specTarget.name : '',
-          this.netRole === 'offline' ? 0 : this.net.pingMs,
+          this.netRole === 'offline' ? 0 : this.net.activePingMs,
+          this.netRole === 'offline' ? 'local' : this.net.transportMode,
         );
         // Draw subtle reload arc directly in canvas only while reloading
         if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {

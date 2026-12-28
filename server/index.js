@@ -9,6 +9,13 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '')
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
 /** Supabase auth UUID of the single admin account (Paulo42006). Admin features fail closed when unset. */
 const ADMIN_USER_ID = (process.env.ADMIN_USER_ID || '').trim().toLowerCase();
+/** Optional TURN server config (e.g. Cloudflare Realtime TURN); never hardcode credentials. */
+const TURN_URLS = (process.env.TURN_URLS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const TURN_USERNAME = (process.env.TURN_USERNAME || '').trim();
+const TURN_CREDENTIAL = (process.env.TURN_CREDENTIAL || '').trim();
 const MAX_ROOM_PLAYERS = 6;
 /** Server-side cap on relayed world_state broadcasts (~30 Hz = 33 ms min interval) to prevent Render congestion. */
 const MIN_SNAPSHOT_RELAY_MS = 33;
@@ -192,6 +199,21 @@ app.get('/admin/stats', async (req, res) => {
   }
   res.set('Cache-Control', 'no-store');
   res.json(buildAdminStats());
+});
+
+app.get('/net/ice-servers', (_req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  if (TURN_URLS.length > 0) {
+    const turnEntry = { urls: TURN_URLS.length === 1 ? TURN_URLS[0] : TURN_URLS };
+    if (TURN_USERNAME) turnEntry.username = TURN_USERNAME;
+    if (TURN_CREDENTIAL) turnEntry.credential = TURN_CREDENTIAL;
+    iceServers.push(turnEntry);
+  }
+  res.set('Cache-Control', 'private, max-age=300');
+  res.json({ iceServers });
 });
 
 const httpServer = createServer(app);
@@ -896,16 +918,35 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Host -> Clients: volatile authoritative world snapshots capped at <= 30 Hz (never drops match-end phase)
-  socket.on('world_state', (snap) => {
+  // Host -> Clients: volatile authoritative world snapshots capped at <= 30 Hz (never drops match-end phase).
+  // Supports optional `{ d, skip }` envelope so peers already served over WebRTC P2P don't get duplicate Socket.io packets,
+  // while fallback clients and Ghost Spectators still receive every update seamlessly.
+  socket.on('world_state', (raw) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id !== room.hostId) return;
+    const isWrapped = Boolean(raw && typeof raw === 'object' && 'd' in raw && Array.isArray(raw.skip));
+    const snap = isWrapped ? raw.d : raw;
+    const skipList = isWrapped ? raw.skip : null;
+
     const now = Date.now();
     const isEnded = snap && (snap.ph === 2 || snap.phase === 'ended');
     if (!isEnded && room.lastSnapRelayAt && now - room.lastSnapRelayAt < MIN_SNAPSHOT_RELAY_MS) {
       return;
     }
     room.lastSnapRelayAt = now;
+
+    if (skipList && skipList.length > 0) {
+      const skipSet = new Set(skipList);
+      for (const m of room.members) {
+        if (m.socketId === socket.id || skipSet.has(m.socketId)) continue;
+        const dst = io.sockets.sockets.get(m.socketId);
+        if (!dst) continue;
+        if (isEnded) dst.emit('world_state', snap);
+        else dst.volatile.emit('world_state', snap);
+      }
+      return;
+    }
+
     if (isEnded) {
       socket.to(room.code).emit('world_state', snap);
     } else {
@@ -914,11 +955,49 @@ io.on('connection', (socket) => {
   });
 
   // Host -> Clients: reliable combat / FX events (shots, hits, kills, pickups, explosions)
-  socket.on('world_events', (events) => {
+  socket.on('world_events', (raw) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id !== room.hostId) return;
+    const isWrapped = Boolean(raw && typeof raw === 'object' && 'd' in raw && Array.isArray(raw.skip));
+    const events = isWrapped ? raw.d : raw;
+    const skipList = isWrapped ? raw.skip : null;
+
+    if (skipList && skipList.length > 0) {
+      const skipSet = new Set(skipList);
+      for (const m of room.members) {
+        if (m.socketId === socket.id || skipSet.has(m.socketId)) continue;
+        io.to(m.socketId).emit('world_events', events);
+      }
+      return;
+    }
     socket.to(room.code).emit('world_events', events);
   });
+
+  // Room-scoped WebRTC P2P signaling (strictly validates same active room and blocks Ghost Spectators)
+  const relayWebRtcSignal = (eventName, payload) => {
+    const code = socket.data.roomCode;
+    if (!code) return;
+    const room = rooms.get(code);
+    if (!room || room.isHiddenSolo) return;
+    const targetId = String(payload?.to || '');
+    if (!targetId || targetId === socket.id) return;
+    const target = io.sockets.sockets.get(targetId);
+    if (!target || target.data.roomCode !== code) return;
+    const senderMem = room.members.find((m) => m.socketId === socket.id);
+    const targetMem = room.members.find((m) => m.socketId === targetId);
+    if (!senderMem || !targetMem || senderMem.ghost || targetMem.ghost) return;
+
+    if (eventName === 'webrtc_ice') {
+      if (!payload?.candidate) return;
+      target.emit('webrtc_ice', { from: socket.id, candidate: payload.candidate });
+    } else {
+      if (!payload?.sdp) return;
+      target.emit(eventName, { from: socket.id, sdp: payload.sdp });
+    }
+  };
+  socket.on('webrtc_offer', (p) => relayWebRtcSignal('webrtc_offer', p));
+  socket.on('webrtc_answer', (p) => relayWebRtcSignal('webrtc_answer', p));
+  socket.on('webrtc_ice', (p) => relayWebRtcSignal('webrtc_ice', p));
 
   // Room-wide live chat (lobby & in-game) with verified level & admin tag
   socket.on('chat_message', (msg) => {

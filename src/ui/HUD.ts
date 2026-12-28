@@ -3,6 +3,7 @@ import { TEAM_COLORS, clamp, type GameMode, type KillCause, type TeamId } from '
 import type { World } from '../core/World';
 import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
 import { drawWeaponIcon } from '../entities/Weapon';
+import type { TransportMode } from '../network/NetworkClient';
 import { renderStyledNameHtml } from '../services/admin';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 
@@ -128,6 +129,7 @@ export class HUD {
     localLevel = 1,
     pingMs = 0,
     levelMap?: Map<number, number>,
+    transport: TransportMode = 'local',
   ): void {
     this.tabEl.classList.toggle('active', show && !!world);
     if (!show || !world) return;
@@ -157,7 +159,14 @@ export class HUD {
       })
       .join('');
 
-    const pingTag = pingMs > 0 ? ` • PING ${pingMs}ms` : '';
+    const pingTag =
+      transport === 'p2p'
+        ? ` • <span style="color:#4ade80;font-weight:700;">P2P${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
+        : transport === 'relay'
+          ? ` • <span style="color:#fbbf24;font-weight:700;">RELAY${pingMs > 0 ? ` ${pingMs}ms` : ''}</span>`
+          : pingMs > 0
+            ? ` • PING ${pingMs}ms`
+            : '';
     this.tabEl.innerHTML = `<div class="tab-board-card">
       <div class="tab-board-head">
         <div class="tab-board-title">${escapeHtml(world.map.name.toUpperCase())} • ${world.mode.toUpperCase()}</div>
@@ -256,6 +265,7 @@ export class HUD {
     infiniteAmmo = false,
     spectateName = '',
     onlinePingMs = 0,
+    transport: TransportMode = 'local',
   ): void {
     ctx.save();
 
@@ -281,15 +291,26 @@ export class HUD {
     // Subtle high-contrast corner pills (readable on dark Industrial AND bright Meadow/Sandbox)
     ctx.font = '700 11.5px "Chakra Petch", Rajdhani, sans-serif';
     ctx.textBaseline = 'middle';
-    const netLabel = (onlinePingMs > 0 ? `ONLINE (${onlinePingMs}ms) • ` : 'LOCAL • ') + world.mode.toUpperCase();
-    const nlW = ctx.measureText(netLabel).width + 14;
-    ctx.fillStyle = 'rgba(10,12,18,0.74)';
+    const isP2p = transport === 'p2p';
+    const isRelay = transport === 'relay';
+    const netPrefix = isP2p
+      ? `P2P${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
+      : isRelay
+        ? `RELAY${onlinePingMs > 0 ? ` ${onlinePingMs}ms` : ''}`
+        : 'LOCAL';
+    const modeSuffix = ` • ${world.mode.toUpperCase()}`;
+    const pW = ctx.measureText(netPrefix).width;
+    const mW = ctx.measureText(modeSuffix).width;
+    const nlW = pW + mW + 14;
+    ctx.fillStyle = 'rgba(10,12,18,0.78)';
     ctx.fillRect(10, 24, nlW, 19);
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = isP2p ? 'rgba(74,222,128,0.45)' : isRelay ? 'rgba(251,191,36,0.35)' : 'rgba(255,255,255,0.12)';
     ctx.strokeRect(10, 24, nlW, 19);
-    ctx.fillStyle = 'rgba(236,240,245,0.88)';
     ctx.textAlign = 'left';
-    ctx.fillText(netLabel, 17, 34);
+    ctx.fillStyle = isP2p ? '#4ade80' : isRelay ? '#fbbf24' : 'rgba(236,240,245,0.88)';
+    ctx.fillText(netPrefix, 17, 34);
+    ctx.fillStyle = 'rgba(236,240,245,0.88)';
+    ctx.fillText(modeSuffix, 17 + pW, 34);
 
     if (world.map.id === 'sandbox') {
       const sbTxt = '[B] SPAWN CRATE  •  [M] RESPAWN BOTS';

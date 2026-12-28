@@ -26,6 +26,9 @@ The server listens on `http://localhost:3001` by default and exposes `GET /healt
    - `SUPABASE_URL`: your Supabase project URL (`https://<ref>.supabase.co`), used to validate user & admin JWTs.
    - `SUPABASE_ANON_KEY`: your Supabase anon/public key (or `SUPABASE_SERVICE_ROLE_KEY`).
    - `ADMIN_USER_ID`: your `Paulo42006` Supabase Auth user UUID (`<MY_PAULO42006_UUID>`), required to unlock `/admin/stats` and `admin:*` God-Mode socket commands.
+   - `TURN_URLS` *(optional)*: comma-separated TURN server URLs (e.g. Cloudflare Realtime TURN `turn:turn.cloudflare.com:3478?transport=udp`) returned by `GET /net/ice-servers`.
+   - `TURN_USERNAME` *(optional)*: TURN username (only when `TURN_URLS` is set).
+   - `TURN_CREDENTIAL` *(optional)*: TURN credential (only when `TURN_URLS` is set).
    - (`PORT` is injected automatically by Render.)
 5. Verify `https://<your-render-service>.onrender.com/health` returns `{"ok":true,...}`.
 

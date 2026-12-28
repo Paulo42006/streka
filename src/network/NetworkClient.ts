@@ -26,6 +26,9 @@ import {
   type WireCommand,
   type WireWorldSnapshot,
 } from './NetCodec';
+import { WebRTCTransport } from './WebRTCTransport';
+
+export type TransportMode = 'local' | 'p2p' | 'relay';
 
 export const SERVER_URL = (import.meta.env.VITE_SERVER_URL as string | undefined) || 'http://localhost:3001';
 
@@ -202,11 +205,43 @@ export class NetworkClient {
   private kickedSuppressUntil = 0;
   private pingTimer = 0;
   private reconnectTimer = 0;
+  private isGhostSpectating = false;
+  private rtc: WebRTCTransport;
 
   room: OnlineRoom | null = null;
   hiddenSoloCode: string | null = null;
   pingMs = 0;
+  p2pPingMs = 0;
   connected = false;
+
+  constructor() {
+    this.rtc = new WebRTCTransport(SERVER_URL, {
+      sendOffer: (to, sdp) => {
+        if (this.socket?.connected) this.socket.emit('webrtc_offer', { to, sdp });
+      },
+      sendAnswer: (to, sdp) => {
+        if (this.socket?.connected) this.socket.emit('webrtc_answer', { to, sdp });
+      },
+      sendIce: (to, candidate) => {
+        if (this.socket?.connected) this.socket.emit('webrtc_ice', { to, candidate });
+      },
+      onWorldState: (snap) => {
+        this.handlers.onWorldState?.(unpackWorldSnapshot(snap));
+      },
+      onWorldEvents: (events) => {
+        this.handlers.onWorldEvents?.(events);
+      },
+      onRemoteInput: (peerId, cmd) => {
+        this.handlers.onRemoteInput?.(peerId, unpackCommand(cmd));
+      },
+      onP2pPing: (rttMs) => {
+        this.p2pPingMs = rttMs;
+      },
+      onStateChanged: () => {
+        if (!this.rtc.isHostChannelOpen()) this.p2pPingMs = 0;
+      },
+    });
+  }
 
   get socketId(): string {
     return this.socket?.id ?? '';
@@ -218,6 +253,42 @@ export class NetworkClient {
 
   get isHost(): boolean {
     return !!this.room && this.room.hostId === this.socketId;
+  }
+
+  /** Active data-plane transport mode for HUD/TAB diagnostic badge (`P2P` vs `RELAY` vs `LOCAL`). */
+  get transportMode(): TransportMode {
+    if (!this.inRoom || !this.room) return 'local';
+    if (this.isGhostSpectating || this.room.isHiddenSolo) return 'relay';
+    if (this.isHost) return this.rtc.openPeerCount > 0 ? 'p2p' : 'relay';
+    return this.rtc.isHostChannelOpen() ? 'p2p' : 'relay';
+  }
+
+  /** Real active RTT: direct P2P DataChannel RTT when P2P is active on client, else Socket.io relay RTT. */
+  get activePingMs(): number {
+    if (!this.isHost && this.transportMode === 'p2p' && this.p2pPingMs > 0) {
+      return this.p2pPingMs;
+    }
+    return this.pingMs;
+  }
+
+  /** Ensures WebRTC host-star connections match current room membership (never used for Ghost Spectate). */
+  private syncWebRtcForRoom(): void {
+    if (!this.inRoom || !this.room || this.room.isHiddenSolo || this.isGhostSpectating) {
+      this.rtc.closeAll();
+      this.p2pPingMs = 0;
+      return;
+    }
+    if (this.isHost) {
+      // Host passively accepts offers from non-host room peers; close any peer that left the room
+      const memberIds = new Set(this.room.players.map((m) => m.socketId));
+      // `player_left` already cleans up individual peers, and closing stale self/non-members keeps host clean
+      if (!memberIds.has(this.socketId)) this.rtc.closeAll();
+      return;
+    }
+    // Non-host connects directly to the room host
+    if (this.room.hostId && this.room.hostId !== this.socketId) {
+      void this.rtc.connectToHost(this.room.hostId);
+    }
   }
 
   setHandlers(h: NetworkHandlers): void {
@@ -269,11 +340,31 @@ export class NetworkClient {
   private bindSocketEvents(s: Socket): void {
     s.on('room_update', (room: OnlineRoom) => {
       this.room = room;
+      this.syncWebRtcForRoom();
       this.handlers.onRoomUpdate?.(room);
     });
     s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => {
       this.room = data.room;
+      if (data.ghost) {
+        this.isGhostSpectating = true;
+        this.rtc.closeAll();
+        this.p2pPingMs = 0;
+      } else {
+        this.syncWebRtcForRoom();
+      }
       this.handlers.onMatchStarted?.(data);
+    });
+    s.on('webrtc_offer', (data: { from?: string; sdp?: RTCSessionDescriptionInit }) => {
+      if (this.isGhostSpectating || !this.isHost || !data?.from || !data?.sdp) return;
+      void this.rtc.handleOffer(data.from, data.sdp);
+    });
+    s.on('webrtc_answer', (data: { from?: string; sdp?: RTCSessionDescriptionInit }) => {
+      if (this.isGhostSpectating || !data?.from || !data?.sdp) return;
+      void this.rtc.handleAnswer(data.from, data.sdp);
+    });
+    s.on('webrtc_ice', (data: { from?: string; candidate?: RTCIceCandidateInit }) => {
+      if (this.isGhostSpectating || !data?.from || !data?.candidate) return;
+      void this.rtc.handleIce(data.from, data.candidate);
     });
     s.on('world_state', (snap: WireWorldSnapshot | NetWorldSnapshot) => {
       this.handlers.onWorldState?.(unpackWorldSnapshot(snap));
@@ -295,12 +386,18 @@ export class NetworkClient {
       this.room = room;
       this.handlers.onReturnToRoom?.(room);
     });
-    s.on('player_left', (data: { socketId: string }) => this.handlers.onPlayerLeft?.(data.socketId));
+    s.on('player_left', (data: { socketId: string }) => {
+      this.rtc.closePeer(data.socketId);
+      this.handlers.onPlayerLeft?.(data.socketId);
+    });
     s.on('admin_announce', (data: { message?: string }) => {
       if (data?.message) this.handlers.onAdminAnnounce?.(data.message);
     });
     s.on('admin_kicked', (data: { reason?: string; disconnect?: boolean }) => {
       this.room = null;
+      this.isGhostSpectating = false;
+      this.rtc.closeAll();
+      this.p2pPingMs = 0;
       if (data?.disconnect) {
         this.kickedSuppressUntil = Date.now() + 60_000;
       }
@@ -309,7 +406,11 @@ export class NetworkClient {
     s.on('admin_moved', (data: { room?: OnlineRoom; reason?: string; banner?: string; inMatch?: boolean; spectating?: boolean }) => {
       if (data?.room) {
         this.hiddenSoloCode = null;
+        this.isGhostSpectating = false;
+        this.rtc.closeAll();
+        this.p2pPingMs = 0;
         this.room = data.room;
+        this.syncWebRtcForRoom();
         this.handlers.onAdminMoved?.({
           room: data.room,
           reason: data.reason || 'Moved to another room by an admin.',
@@ -362,6 +463,9 @@ export class NetworkClient {
     s.on('disconnect', (reason: string) => {
       this.connected = false;
       this.stopPingLoop();
+      this.isGhostSpectating = false;
+      this.rtc.closeAll();
+      this.p2pPingMs = 0;
       const wasInRoom = this.room !== null;
       this.room = null;
       if (wasInRoom) this.handlers.onDisconnect?.(reason);
@@ -491,6 +595,9 @@ export class NetworkClient {
     return new Promise((resolve, reject) => {
       s.emit('create_room', payload, (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
         if (res?.ok && res.room) {
+          this.isGhostSpectating = false;
+          this.rtc.closeAll();
+          this.p2pPingMs = 0;
           this.room = res.room;
           resolve(res.room);
         } else {
@@ -516,7 +623,11 @@ export class NetworkClient {
         payload,
         (res: { ok: boolean; room?: OnlineRoom; inProgress?: boolean; error?: string }) => {
           if (res?.ok && res.room) {
-            if (!res.inProgress) this.room = res.room;
+            if (!res.inProgress) {
+              this.isGhostSpectating = false;
+              this.room = res.room;
+              this.syncWebRtcForRoom();
+            }
             resolve({ room: res.room, inProgress: Boolean(res.inProgress) });
           } else {
             reject(new Error(res?.error || 'Failed to join room.'));
@@ -581,6 +692,9 @@ export class NetworkClient {
     if (this.socket && this.socket.connected) {
       this.socket.emit('leave_room');
     }
+    this.isGhostSpectating = false;
+    this.rtc.closeAll();
+    this.p2pPingMs = 0;
     this.room = null;
     this.handlers.onRoomUpdate?.(null);
   }
@@ -608,8 +722,13 @@ export class NetworkClient {
   sendInput(cmd: PlayerCommand): void {
     if (this.inRoom && !this.isHost && this.socket) {
       const wire = packCommand(cmd);
-      // Transient movement/aim ticks go volatile (never stall TCP); edge inputs (shot/jump/roll/switch) stay reliable
-      if (isEdgeCommand(wire)) {
+      const edge = isEdgeCommand(wire);
+      // Primary: direct WebRTC P2P DataChannel (`events` for edge inputs, `state` UDP for continuous move/aim)
+      if (!this.isGhostSpectating && this.rtc.sendInputToHost(wire, edge)) {
+        return;
+      }
+      // Automatic Socket.io fallback
+      if (edge) {
         this.socket.emit('player_input', wire);
       } else {
         this.socket.volatile.emit('player_input', wire);
@@ -620,17 +739,23 @@ export class NetworkClient {
   sendWorldState(snap: NetWorldSnapshot): void {
     if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && this.socket) {
       const wire = packWorldSnapshot(snap);
-      if (snap.phase === 'ended') {
-        this.socket.emit('world_state', wire);
+      const isEnded = snap.phase === 'ended';
+      // Primary: push directly over WebRTC P2P to every open peer; relay via Socket.io only to non-P2P / Ghost peers
+      const skip = this.rtc.broadcastWorldState(wire, isEnded);
+      const payload = skip.length > 0 ? { d: wire, skip } : wire;
+      if (isEnded) {
+        this.socket.emit('world_state', payload);
       } else {
-        this.socket.volatile.emit('world_state', wire);
+        this.socket.volatile.emit('world_state', payload);
       }
     }
   }
 
   sendWorldEvents(events: GameEvent[]): void {
-    if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && events.length > 0) {
-      this.socket?.emit('world_events', events);
+    if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && events.length > 0 && this.socket) {
+      const skip = this.rtc.broadcastWorldEvents(events);
+      const payload = skip.length > 0 ? { d: events, skip } : events;
+      this.socket.emit('world_events', payload);
     }
   }
 
@@ -682,8 +807,14 @@ export class NetworkClient {
       ...payload,
     });
     if (!res.room) throw new Error('Failed to join room.');
+    this.rtc.closeAll();
+    this.p2pPingMs = 0;
+    this.isGhostSpectating = Boolean(payload.ghost);
     this.room = res.room;
-    if (!payload.ghost) this.handlers.onRoomUpdate?.(res.room);
+    if (!this.isGhostSpectating) {
+      this.syncWebRtcForRoom();
+      this.handlers.onRoomUpdate?.(res.room);
+    }
     return res.room;
   }
 
@@ -736,6 +867,9 @@ export class NetworkClient {
 
   destroy(): void {
     this.stopPingLoop();
+    this.isGhostSpectating = false;
+    this.rtc.closeAll();
+    this.p2pPingMs = 0;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = 0;
