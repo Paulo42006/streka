@@ -1,5 +1,5 @@
 import type { GameMode, KitId, MapId, MatchDuration } from '../core/types';
-import { KITS } from './kits';
+import { KITS, normalizeKitId } from './kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadout } from './skins';
 
 const KEY = 'streka.save.v1';
@@ -38,6 +38,7 @@ export interface PlayerStatsData {
 
 export interface SaveData {
   version: 1;
+  ownerUserId?: string | null;
   name: string;
   createdAt: string;
   coins: number;
@@ -56,6 +57,9 @@ export interface SaveData {
   sfxVolume: number;
   announcerVolume: number;
   marketListings: MarketListing[];
+  marketRefreshedAt: number;
+  marketFullResetAt: number;
+  lastBuyerCheckAt: number;
   playerListings: MarketListing[];
   marketHistory: MarketHistoryEntry[];
   stats: PlayerStatsData;
@@ -72,7 +76,20 @@ export function xpForLevel(level: number): number {
 }
 
 export function defaultKitUsage(): Record<KitId, number> {
-  return { assault: 0, flanker: 0, sniper: 0, breacher: 0, vanguard: 0, recon: 0, demo: 0, marksman: 0, heavy: 0 };
+  return { assault: 0, flanker: 0, sniper: 0, breacher: 0, vanguard: 0, recon: 0, marksman: 0, heavy: 0 };
+}
+
+/** Migrates raw/legacy kit usage maps (folding retired `'demo'` Sapper counts into `'breacher'`). */
+export function migrateKitUsage(raw: Record<string, unknown> | null | undefined): Record<KitId, number> {
+  const out = defaultKitUsage();
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const n = typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
+    if (n <= 0) continue;
+    const target = normalizeKitId(k);
+    out[target] = (out[target] ?? 0) + n;
+  }
+  return out;
 }
 
 export function computeFavoriteKit(usage: Partial<Record<KitId, number>>, fallback: KitId = 'assault'): KitId {
@@ -111,6 +128,9 @@ export function createGuestSaveData(): SaveData {
     sfxVolume: 1,
     announcerVolume: 1,
     marketListings: [],
+    marketRefreshedAt: 0,
+    marketFullResetAt: 0,
+    lastBuyerCheckAt: 0,
     playerListings: [],
     marketHistory: [],
     stats: {
@@ -144,6 +164,8 @@ export class Profile {
   userId: string | null = null;
   /** False only if `player_inventory` failed to load on login, preventing partial-read fallback from overwriting DB unlocks. */
   cloudInventoryHydrated = true;
+  /** True if local same-account career stats were ahead of cloud during monotonic hydration and should be pushed up. */
+  needsCloudStatsReconcile = false;
   onSaveCloud?: () => void;
 
   constructor() {
@@ -156,27 +178,38 @@ export class Profile {
       const raw = localStorage.getItem(KEY);
       if (!raw) return d;
       const parsed = JSON.parse(raw) as Partial<SaveData>;
-      const kitUsage: Record<KitId, number> = {
-        ...defaultKitUsage(),
-        ...(parsed.stats?.kitUsage ?? {}),
-      };
+      const kitUsage = migrateKitUsage(parsed.stats?.kitUsage as Record<string, unknown> | undefined);
+      const safeKit = normalizeKitId(parsed.kit);
       const merged: SaveData = {
         ...d,
         ...parsed,
+        ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : null,
         createdAt: parsed.createdAt || d.createdAt,
+        kit: safeKit,
+        marketRefreshedAt: typeof parsed.marketRefreshedAt === 'number' && Number.isFinite(parsed.marketRefreshedAt) ? parsed.marketRefreshedAt : 0,
+        marketFullResetAt: typeof parsed.marketFullResetAt === 'number' && Number.isFinite(parsed.marketFullResetAt) ? parsed.marketFullResetAt : 0,
+        lastBuyerCheckAt: typeof parsed.lastBuyerCheckAt === 'number' && Number.isFinite(parsed.lastBuyerCheckAt) ? parsed.lastBuyerCheckAt : 0,
         stats: {
           ...d.stats,
           ...(parsed.stats ?? {}),
-          nukes: parsed.stats?.nukes ?? 0,
-          timePlayedSec: parsed.stats?.timePlayedSec ?? 0,
+          nukes: Math.max(0, Number(parsed.stats?.nukes ?? 0) || 0),
+          timePlayedSec: Math.max(0, Number(parsed.stats?.timePlayedSec ?? 0) || 0),
           kitUsage,
-          favoriteKit: parsed.stats?.favoriteKit || computeFavoriteKit(kitUsage, parsed.kit ?? 'assault'),
+          favoriteKit: normalizeKitId(parsed.stats?.favoriteKit || computeFavoriteKit(kitUsage, safeKit)),
         },
       };
       merged.equipped = { ...d.equipped, ...(parsed.equipped ?? {}) };
-      merged.unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...(merged.unlockedSkins ?? [])]));
-      merged.unlockedKits = Array.from(new Set([...d.unlockedKits, ...(merged.unlockedKits ?? [])]));
       merged.skinCounts = { ...(parsed.skinCounts ?? {}) };
+      const countPositiveSkins = Object.entries(merged.skinCounts)
+        .filter(([, c]) => typeof c === 'number' && c > 0)
+        .map(([id]) => id);
+      merged.unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...(merged.unlockedSkins ?? []), ...countPositiveSkins]));
+      merged.unlockedKits = Array.from(
+        new Set([
+          ...d.unlockedKits,
+          ...(merged.unlockedKits ?? []).map((k) => normalizeKitId(k)),
+        ]),
+      );
       for (const id of merged.unlockedSkins) {
         if (!merged.skinCounts[id] || merged.skinCounts[id] < 1) merged.skinCounts[id] = 1;
       }
@@ -203,6 +236,7 @@ export class Profile {
     const masterVolume = this.data.masterVolume;
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
+    const cached = Profile.load();
     this.isGuest = true;
     this.userId = null;
     this.cloudInventoryHydrated = true;
@@ -211,6 +245,11 @@ export class Profile {
     this.data.masterVolume = masterVolume;
     this.data.sfxVolume = sfxVolume;
     this.data.announcerVolume = announcerVolume;
+    // Keep timed market state intact so switching to Guest cannot bypass shop cooldowns
+    this.data.marketListings = cached.marketListings;
+    this.data.marketRefreshedAt = cached.marketRefreshedAt;
+    this.data.marketFullResetAt = cached.marketFullResetAt;
+    this.data.lastBuyerCheckAt = cached.lastBuyerCheckAt;
   }
 
   /** Hydrate profile from an authenticated Supabase account. */
@@ -222,6 +261,7 @@ export class Profile {
     xp: number;
     coins: number;
     inventoryHydrated?: boolean;
+    forceCloudOverride?: boolean;
     equipped?: Partial<SkinLoadout>;
     selectedKit?: string;
     unlockedKits?: string[];
@@ -240,35 +280,88 @@ export class Profile {
     const duration: MatchDuration = 120;
     const d = defaults();
 
+    // Load persisted local cache (for market cooldown preservation and same-account monotonic stat/unlock merge)
+    const cached = Profile.load();
+    const sameUserCache = !payload.forceCloudOverride && cached.ownerUserId === payload.userId;
+
     this.isGuest = false;
     this.userId = payload.userId;
     this.cloudInventoryHydrated = payload.inventoryHydrated ?? true;
+    this.needsCloudStatsReconcile = false;
 
     const freeKitIds = KITS.filter((k) => k.price === 0).map((k) => k.id);
-    const unlockedKits =
+    const cloudKits =
       payload.unlockedKits !== undefined
-        ? Array.from(
-            new Set([
-              ...freeKitIds,
-              ...payload.unlockedKits.filter((k): k is KitId => KITS.some((x) => x.id === k)),
-            ]),
-          )
+        ? payload.unlockedKits.map((k) => normalizeKitId(k))
         : [...d.unlockedKits];
+    const unlockedKits = Array.from(
+      new Set([
+        ...freeKitIds,
+        ...cloudKits,
+        ...(sameUserCache && !this.cloudInventoryHydrated ? cached.unlockedKits : []),
+      ]),
+    );
     if (unlockedKits.length === 0) unlockedKits.push('assault');
 
-    const unlockedSkins =
-      payload.unlockedSkins !== undefined
-        ? Array.from(new Set(payload.unlockedSkins))
-        : [...FREE_SKIN_IDS];
-    const skinCounts: Record<string, number> = { ...(payload.skinCounts ?? {}) };
+    const rawSkinCounts: Record<string, number> = { ...(payload.skinCounts ?? {}) };
+    if (sameUserCache && !this.cloudInventoryHydrated) {
+      for (const [sid, cnt] of Object.entries(cached.skinCounts)) {
+        rawSkinCounts[sid] = Math.max(rawSkinCounts[sid] ?? 0, cnt);
+      }
+    }
+    const countPositiveSkins = Object.entries(rawSkinCounts)
+      .filter(([, c]) => typeof c === 'number' && c > 0)
+      .map(([id]) => id);
+    const unlockedSkins = Array.from(
+      new Set([
+        ...FREE_SKIN_IDS,
+        ...(payload.unlockedSkins ?? []),
+        ...countPositiveSkins,
+        ...(sameUserCache && !this.cloudInventoryHydrated ? cached.unlockedSkins : []),
+      ]),
+    );
+    const skinCounts: Record<string, number> = { ...rawSkinCounts };
     for (const id of unlockedSkins) {
       if (!skinCounts[id] || skinCounts[id] < 1) skinCounts[id] = 1;
     }
-    const reqKit = (payload.selectedKit as KitId | undefined) ?? 'assault';
+
+    const reqKit = normalizeKitId(payload.selectedKit);
     const validKit: KitId = unlockedKits.includes(reqKit) ? reqKit : unlockedKits[0] ?? 'assault';
-    const kitUsage: Record<KitId, number> = {
-      ...defaultKitUsage(),
-      ...(payload.stats?.kitUsage ?? {}),
+
+    // Cloud stats + defensive monotonic merge with same-account local cache so progress is never lost
+    const cloudUsage = migrateKitUsage(payload.stats?.kitUsage as Record<string, unknown> | undefined);
+    const kitUsage: Record<KitId, number> = { ...cloudUsage };
+    if (sameUserCache) {
+      for (const k of KITS) {
+        const localVal = cached.stats.kitUsage[k.id] ?? 0;
+        if (localVal > (kitUsage[k.id] ?? 0)) {
+          kitUsage[k.id] = localVal;
+          this.needsCloudStatsReconcile = true;
+        }
+      }
+    }
+
+    const mergeStat = (cloudVal: number | undefined, localVal: number): number => {
+      const c = Math.max(0, Math.round(Number(cloudVal ?? 0) || 0));
+      if (!sameUserCache) return c;
+      const l = Math.max(0, Math.round(Number(localVal) || 0));
+      if (l > c) {
+        this.needsCloudStatsReconcile = true;
+        return l;
+      }
+      return c;
+    };
+
+    const stats: PlayerStatsData = {
+      kills: mergeStat(payload.stats?.kills, cached.stats.kills),
+      deaths: mergeStat(payload.stats?.deaths, cached.stats.deaths),
+      headshots: mergeStat(payload.stats?.headshots, cached.stats.headshots),
+      wins: mergeStat(payload.stats?.wins, cached.stats.wins),
+      matches: mergeStat(payload.stats?.matches, cached.stats.matches),
+      nukes: mergeStat(payload.stats?.nukes, cached.stats.nukes),
+      timePlayedSec: mergeStat(payload.stats?.timePlayedSec, cached.stats.timePlayedSec),
+      kitUsage,
+      favoriteKit: computeFavoriteKit(kitUsage, normalizeKitId(payload.stats?.favoriteKit || validKit)),
     };
 
     // If an equipped cosmetic was revoked by admin, fall back that slot cleanly to DEFAULT_SKIN
@@ -284,8 +377,15 @@ export class Profile {
       weapon: hasEquippedVal('weapon', rawEq.weapon) ? rawEq.weapon : DEFAULT_SKIN.weapon,
     };
 
+    // Preserve active timed market rotation across logins/reloads so reloading never resets cooldowns
+    const keepMarketListings = this.data.marketListings.length > 0 ? this.data.marketListings : cached.marketListings;
+    const keepMarketRefreshedAt = Math.max(this.data.marketRefreshedAt || 0, cached.marketRefreshedAt || 0);
+    const keepMarketFullResetAt = Math.max(this.data.marketFullResetAt || 0, cached.marketFullResetAt || 0);
+    const keepLastBuyerCheckAt = Math.max(this.data.lastBuyerCheckAt || 0, cached.lastBuyerCheckAt || 0);
+
     this.data = {
       ...d,
+      ownerUserId: payload.userId,
       name: payload.username,
       createdAt: payload.createdAt || d.createdAt,
       level: Math.max(1, payload.level || 1),
@@ -303,20 +403,13 @@ export class Profile {
       unlockedKits,
       unlockedSkins,
       skinCounts,
-      marketListings: this.data.marketListings,
+      marketListings: keepMarketListings,
+      marketRefreshedAt: keepMarketRefreshedAt,
+      marketFullResetAt: keepMarketFullResetAt,
+      lastBuyerCheckAt: keepLastBuyerCheckAt,
       playerListings: Array.isArray(payload.playerListings) ? payload.playerListings : [],
       marketHistory: Array.isArray(payload.marketHistory) ? payload.marketHistory : [],
-      stats: {
-        kills: payload.stats?.kills ?? 0,
-        deaths: payload.stats?.deaths ?? 0,
-        headshots: payload.stats?.headshots ?? 0,
-        wins: payload.stats?.wins ?? 0,
-        matches: payload.stats?.matches ?? 0,
-        nukes: payload.stats?.nukes ?? 0,
-        timePlayedSec: payload.stats?.timePlayedSec ?? 0,
-        kitUsage,
-        favoriteKit: payload.stats?.favoriteKit || computeFavoriteKit(kitUsage, validKit),
-      },
+      stats,
     };
     this.writeLocalCache();
   }
@@ -360,12 +453,65 @@ export class Profile {
     }
   }
 
-  recordKitPlay(kit: KitId, durationSec: number, nukes = 0): void {
-    this.data.stats.timePlayedSec = Math.max(0, Math.round(this.data.stats.timePlayedSec + durationSec));
-    this.data.stats.nukes = Math.max(0, Math.round(this.data.stats.nukes + nukes));
-    this.data.stats.kitUsage[kit] = (this.data.stats.kitUsage[kit] ?? 0) + 1;
-    this.data.stats.favoriteKit = computeFavoriteKit(this.data.stats.kitUsage, kit);
+  /** Persists market shop timers/listings locally even in guest mode so reloading cannot bypass refresh cooldowns. */
+  saveMarketState(): void {
+    if (!this.isGuest) {
+      this.save();
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(KEY);
+      const parsed = raw ? (JSON.parse(raw) as Partial<SaveData>) : {};
+      const next = {
+        ...parsed,
+        marketListings: this.data.marketListings,
+        marketRefreshedAt: this.data.marketRefreshedAt,
+        marketFullResetAt: this.data.marketFullResetAt,
+        lastBuyerCheckAt: this.data.lastBuyerCheckAt,
+      };
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  recordStatsDelta(delta: {
+    kills: number;
+    deaths: number;
+    headshots: number;
+    nukes: number;
+    timePlayedSec: number;
+    matches?: number;
+    wins?: number;
+    kit?: KitId;
+    recordKitDeployment?: boolean;
+  }): void {
+    const s = this.data.stats;
+    s.kills = Math.max(0, s.kills + Math.max(0, Math.round(delta.kills)));
+    s.deaths = Math.max(0, s.deaths + Math.max(0, Math.round(delta.deaths)));
+    s.headshots = Math.max(0, s.headshots + Math.max(0, Math.round(delta.headshots)));
+    s.nukes = Math.max(0, s.nukes + Math.max(0, Math.round(delta.nukes)));
+    s.timePlayedSec = Math.max(0, s.timePlayedSec + Math.max(0, Math.round(delta.timePlayedSec)));
+    if (delta.matches && delta.matches > 0) s.matches += Math.round(delta.matches);
+    if (delta.wins && delta.wins > 0) s.wins += Math.round(delta.wins);
+    if (delta.recordKitDeployment && delta.kit) {
+      const cleanKit = normalizeKitId(delta.kit);
+      s.kitUsage[cleanKit] = (s.kitUsage[cleanKit] ?? 0) + 1;
+      s.favoriteKit = computeFavoriteKit(s.kitUsage, cleanKit);
+    }
     this.save();
+  }
+
+  recordKitPlay(kit: KitId, durationSec: number, nukes = 0): void {
+    this.recordStatsDelta({
+      kills: 0,
+      deaths: 0,
+      headshots: 0,
+      nukes,
+      timePlayedSec: durationSec,
+      kit,
+      recordKitDeployment: true,
+    });
   }
 
   get coins(): number {

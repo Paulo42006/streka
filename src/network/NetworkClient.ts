@@ -144,6 +144,7 @@ export interface NetPlayerSnap {
   kills: number;
   deaths: number;
   headshots: number;
+  nukesCalled?: number;
   respawnT: number;
   spawnProtect: number;
   flash: number;
@@ -240,6 +241,7 @@ export class NetworkClient {
   pingMs = 0;
   p2pPingMs = 0;
   connected = false;
+  onlinePlayersCount = 0;
 
   constructor() {
     this.rtc = new WebRTCTransport(SERVER_URL, {
@@ -423,7 +425,10 @@ export class NetworkClient {
     s.on('remote_input', (data: { socketId: string; cmd: WireCommand | PlayerCommand }) => {
       this.handlers.onRemoteInput?.(data.socketId, unpackCommand(data.cmd));
     });
-    s.on('ping_res', (data: { t0?: number }) => {
+    s.on('ping_res', (data: { t0?: number; online?: number }) => {
+      if (typeof data?.online === 'number' && data.online >= 0) {
+        this.onlinePlayersCount = data.online;
+      }
       if (typeof data?.t0 !== 'number') return;
       const sample = Math.max(1, Math.round(performance.now() - data.t0));
       // Ignore absurd background-tab stalls (> 4s); blend smoothly for stable HUD/lag-comp RTT

@@ -149,6 +149,7 @@ interface WirePlayer {
   k?: number; // kills
   d?: number; // deaths
   hs?: number; // headshots
+  nk?: number; // nukesCalled
   gr?: number; // grenades
   sg?: number; // smokeGrenades
   ks?: number; // killStreak
@@ -236,6 +237,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     if (p.kills) wp.k = p.kills;
     if (p.deaths) wp.d = p.deaths;
     if (p.headshots) wp.hs = p.headshots;
+    if (p.nukesCalled) wp.nk = p.nukesCalled;
     if (p.grenades) wp.gr = p.grenades;
     if (p.smokeGrenades) wp.sg = p.smokeGrenades;
     if (p.killStreak) wp.ks = p.killStreak;
@@ -379,6 +381,7 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
       kills: p.k ?? 0,
       deaths: p.d ?? 0,
       headshots: p.hs ?? 0,
+      nukesCalled: p.nk ?? 0,
       respawnT: p.rsp ?? 0,
       spawnProtect: p.sp ?? 0,
       flash: p.fl ?? 0,

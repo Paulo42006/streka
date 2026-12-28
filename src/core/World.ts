@@ -937,6 +937,7 @@ export class World {
   private triggerNuke(caller: Stickman): void {
     caller.hasNuke = false;
     caller.killStreak = 0;
+    caller.nukesCalled++;
     this.spawnNukeStrike(caller.id, caller.name);
   }
 
@@ -1754,6 +1755,7 @@ export class World {
         kills: p.kills,
         deaths: p.deaths,
         headshots: p.headshots,
+        nukesCalled: p.nukesCalled,
         respawnT: Math.round(p.respawnT * 10) / 10,
         spawnProtect: Math.round(p.spawnProtect * 10) / 10,
         flash: Math.round(p.flash * 100) / 100,
@@ -1876,6 +1878,7 @@ export class World {
         p.kills = ps.kills;
         p.deaths = ps.deaths;
         p.headshots = ps.headshots;
+        if ((ps.nukesCalled ?? 0) > p.nukesCalled) p.nukesCalled = ps.nukesCalled!;
         p.killStreak = ps.killStreak;
         const prevGunTier = p.gunTier;
         p.gunTier = ps.gunTier;
@@ -1979,6 +1982,7 @@ export class World {
       p.kills = ps.kills;
       p.deaths = ps.deaths;
       p.headshots = ps.headshots;
+      if ((ps.nukesCalled ?? 0) > p.nukesCalled) p.nukesCalled = ps.nukesCalled!;
       p.respawnT = ps.respawnT;
       p.spawnProtect = ps.spawnProtect;
       p.flash = ps.flash;

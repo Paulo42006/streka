@@ -25,7 +25,7 @@ export type WeaponId =
   | 'dmr'
   | 'lmg'
   | 'knife';
-export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher' | 'vanguard' | 'recon' | 'demo' | 'marksman' | 'heavy';
+export type KitId = 'assault' | 'flanker' | 'sniper' | 'breacher' | 'vanguard' | 'recon' | 'marksman' | 'heavy';
 export type GrenadeKind = 'frag' | 'smoke';
 
 /**

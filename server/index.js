@@ -213,7 +213,7 @@ app.get('/admin/stats', async (req, res) => {
 
 app.get('/rooms/public', (_req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json({ rooms: serializePublicRooms() });
+  res.json({ rooms: serializePublicRooms(), onlinePlayers: io.sockets.sockets.size });
 });
 
 app.get('/net/ice-servers', (_req, res) => {
@@ -578,8 +578,8 @@ io.on('connection', (socket) => {
       const member = room?.members.find((x) => x.socketId === socket.id);
       if (member) member.ping = p;
     }
-    // Emit dedicated `ping_res` timestamp reply for accurate client RTT measurement (+ keep legacy ack support)
-    socket.emit('ping_res', { t0: ts, serverNow: Date.now() });
+    // Emit dedicated `ping_res` timestamp reply for accurate client RTT measurement (+ live online count)
+    socket.emit('ping_res', { t0: ts, serverNow: Date.now(), online: io.sockets.sockets.size });
     if (typeof ack === 'function') ack(ts);
   });
 
@@ -703,7 +703,9 @@ io.on('connection', (socket) => {
   // Public & Private Rooms + Server Browser + Host-Authoritative Match Flow
   // --------------------------------------------------------------------------
   socket.on('list_public_rooms', (ack) => {
-    if (typeof ack === 'function') ack({ ok: true, rooms: serializePublicRooms() });
+    if (typeof ack === 'function') {
+      ack({ ok: true, rooms: serializePublicRooms(), onlinePlayers: io.sockets.sockets.size });
+    }
   });
 
   socket.on('create_room', (payload, ack) => {

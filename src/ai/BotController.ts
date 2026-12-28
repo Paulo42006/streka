@@ -359,7 +359,6 @@ export class BotController {
       case 'heavy':
         return [210, 480];
       case 'breacher':
-      case 'demo':
         return [90, 260];
       case 'flanker':
       case 'recon':

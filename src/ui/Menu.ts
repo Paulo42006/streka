@@ -3,12 +3,14 @@ import {
   buyMarketListing,
   cancelPlayerListing,
   ensureMarketListings,
+  getMarketRefreshStatus,
   getQuicksellQuote,
   listPlayerSkin,
   openContrabandCrate,
   recordQuicksell,
   rollRouletteDecoyDrop,
   simulateMarketSales,
+  syncMarketListings,
   type CrateDrop,
 } from '../data/contraband';
 import { KITS, getKit } from '../data/kits';
@@ -91,6 +93,7 @@ export class Menu {
 
   // CS-style horizontal crate roulette & reveal state
   private openingCrate = false;
+  private crateSyncWarning = '';
   private lastDrop: CrateDrop | null = null;
   private rouletteItems: CrateDrop[] = [];
   private rouletteJitter = 0;
@@ -99,7 +102,8 @@ export class Menu {
   // Black Market state
   private marketSubTab: MarketSubTab = 'market';
   private marketMsg = '';
-  private marketSeed = 1;
+  private marketSaleToast = '';
+  private marketTimer = 0;
   private sellPriceDraft: Record<string, string> = {};
   private social: SocialPanel;
 
@@ -196,21 +200,18 @@ export class Menu {
 
   show(): void {
     this.hide();
-    // Simulate occasional trader purchases when returning to lobby
-    const sale = simulateMarketSales(this.profile);
-    if (sale) {
-      this.marketMsg = `SOLD ${sale.soldSkin.name} on Black Market for +${sale.price} Strekas!`;
-      this.cb.onCoinSound();
-    }
-    this.marketSeed++;
+    // Enforce real time-based market rotation & check low-population simulated buyers (with cooldown)
     ensureMarketListings(this.profile);
+    this.checkSimulatedMarketBuyer(false);
     this.syncLobbyPresence();
     this.render();
+    this.startMarketTimer();
   }
 
   hide(): void {
     cancelAnimationFrame(this.previewRaf);
     this.previewRaf = 0;
+    this.stopMarketTimer();
     if (this.rouletteRaf) {
       cancelAnimationFrame(this.rouletteRaf);
       this.rouletteRaf = 0;
@@ -222,7 +223,62 @@ export class Menu {
     }
   }
 
-  private render(): void {
+  private checkSimulatedMarketBuyer(rerenderOnSale = true): boolean {
+    if (!this.social.sessionReady) return false;
+    const online = this.net.connected ? this.net.onlinePlayersCount : 0;
+    const sale = simulateMarketSales(this.profile, online);
+    if (!sale) return false;
+    // Immediately flush balance + listing removal to Supabase so page reloads can never double-credit
+    void flushCloudProfileSync(this.profile);
+    const notice = `SOLD ${sale.soldSkin.name} to ${sale.buyerName} for +${sale.price} Strekas!`;
+    this.marketMsg = notice;
+    this.marketSaleToast = notice;
+    this.cb.onCoinSound();
+    if (rerenderOnSale && this.visible && !this.openingCrate) {
+      this.render();
+    }
+    return true;
+  }
+
+  private startMarketTimer(): void {
+    this.stopMarketTimer();
+    this.marketTimer = window.setInterval(() => {
+      if (!this.visible) return;
+      // Gently patch Market countdown text in-place (zero full DOM rebuilds)
+      if (this.tab === 'market' && this.root && !this.openingCrate) {
+        const status = getMarketRefreshStatus(this.profile);
+        const cdEl = this.root.querySelector<HTMLElement>('#mktCooldownText');
+        const btnEl = this.root.querySelector<HTMLButtonElement>('[data-act="refresh-market"]');
+        if (cdEl) {
+          cdEl.textContent = formatMarketCooldownLabel(status);
+        }
+        if (btnEl) {
+          btnEl.disabled = !status.canRefresh;
+          btnEl.textContent =
+            status.mode === 'full'
+              ? 'Full Refresh (8)'
+              : status.mode === 'partial'
+                ? 'Rotate 2 Slots'
+                : `Locked (${formatMmSs(status.partialRemainingMs)})`;
+        }
+      }
+      // Periodic low-population buyer check (internally throttled by persisted 90s cooldown)
+      if (!this.openingCrate && this.profile.data.playerListings.length > 0) {
+        this.checkSimulatedMarketBuyer(true);
+      }
+    }, 1000);
+  }
+
+  private stopMarketTimer(): void {
+    if (this.marketTimer) {
+      window.clearInterval(this.marketTimer);
+      this.marketTimer = 0;
+    }
+  }
+
+  private render(allowDuringSpin = false): void {
+    // NEVER tear down the active roulette DOM mid-spin on background presence/room updates!
+    if (this.openingCrate && !allowDuringSpin) return;
     // Save scroll positions across re-renders so equipping skins never jumps to the top
     const prevLeftScroll = this.root?.querySelector<HTMLElement>('.panel')?.scrollTop ?? 0;
     const prevSkinScroll = this.root?.querySelector<HTMLElement>('.skin-lists')?.scrollTop ?? 0;
@@ -341,6 +397,14 @@ export class Menu {
       </div>
 
       ${this.renderFloatingRoomBarHtml()}
+      ${
+        this.marketSaleToast
+          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:4px 0 6px;padding:7px 14px;border-radius:7px;background:rgba(16,185,129,0.16);border:1px solid rgba(74,222,128,0.55);color:#bbf7d0;font-size:12.5px;font-weight:700;">
+              <span>💰 BLACK MARKET: ${escapeAttr(this.marketSaleToast)}</span>
+              <button type="button" class="mkt-btn" data-act="dismiss-sale-toast" style="padding:2px 8px;">✕</button>
+            </div>`
+          : ''
+      }
 
       <div class="menu-grid">
         <div class="panel panel-left">
@@ -536,13 +600,23 @@ export class Menu {
           <div>
             <div style="font-size:10.5px;font-weight:700;letter-spacing:0.15em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${meta.label} Unboxed</div>
             <div style="font-size:18px;font-weight:700;margin-top:1px;" class="${nameClass}">${escapeAttr(this.lastDrop.label)}</div>
-            ${this.lastDrop.kind === 'skin' && !this.lastDrop.isNew ? '<div style="font-size:11px;color:#cbd5e1;">Duplicate stored — list or quicksell on Black Market!</div>' : ''}
+            ${
+              this.lastDrop.kind === 'skin' && !this.lastDrop.isNew
+                ? `<div style="font-size:11px;color:#cbd5e1;">Duplicate stored (×${this.profile.skinCount(this.lastDrop.item.id)} owned) — list or quicksell on Black Market!</div>`
+                : ''
+            }
+            ${
+              this.crateSyncWarning
+                ? `<div style="font-size:11px;color:#fca5a5;margin-top:2px;">⚠ ${escapeAttr(this.crateSyncWarning)}</div>`
+                : ''
+            }
           </div>
           ${equipBtn}
         </div>
       </div>`;
     }
 
+    const spinBlocked = !canAfford || this.openingCrate || !this.social.sessionReady;
     return `<div class="crate-panel roulette-mode">
       <div class="crate-head-row">
         <div>
@@ -571,14 +645,16 @@ export class Menu {
       </div>
 
       <div class="crate-action-row">
-        <button class="play-btn crate-spin-btn" data-act="open-crate" ${!canAfford || this.openingCrate ? 'disabled' : ''}>
+        <button class="play-btn crate-spin-btn" data-act="open-crate" ${spinBlocked ? 'disabled' : ''}>
           ${
-            this.openingCrate
-              ? 'ROLLING CONTRABAND...'
-              : `OPEN CRATE • ${strekasIconSvg(16)} ${CONTRABAND_CRATE_PRICE} STREKAS`
+            !this.social.sessionReady
+              ? 'SYNCING ACCOUNT...'
+              : this.openingCrate
+                ? 'ROLLING CONTRABAND...'
+                : `OPEN CRATE • ${strekasIconSvg(16)} ${CONTRABAND_CRATE_PRICE} STREKAS`
           }
         </button>
-        ${!canAfford && !this.openingCrate ? `<div style="font-size:11.5px;color:#f87171;font-weight:600;">Need ${CONTRABAND_CRATE_PRICE - this.profile.coins} more Strekas</div>` : ''}
+        ${this.social.sessionReady && !canAfford && !this.openingCrate ? `<div style="font-size:11.5px;color:#f87171;font-weight:600;">Need ${CONTRABAND_CRATE_PRICE - this.profile.coins} more Strekas</div>` : ''}
       </div>
       ${revealHtml}
     </div>`;
@@ -670,18 +746,19 @@ export class Menu {
         .join('');
       body = buyRows || '<div class="mode-desc">No trader listings right now. Click Refresh.</div>';
     } else if (this.marketSubTab === 'owned') {
+      const now = Date.now();
       const sellRows = sellable
         .map((item) => {
           const meta = RARITY_META[item.rarity];
-          const q = getQuicksellQuote(item, this.marketSeed);
+          const q = getQuicksellQuote(item, now);
           const draft = this.sellPriceDraft[item.id] ?? String(item.price);
           return `<div class="market-row" style="border-left-color:${meta.color}">
             <div class="market-row-info">
               <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name} <small style="color:#94a3b8">×${p.skinCount(item.id)}</small></span>
-              <span class="market-row-sub">Quicksell: ${q.price} <span class="trend-${q.trend}">${q.arrow}</span> • Base ${item.price}</span>
+              <span class="market-row-sub">Quicksell: ${q.price} <span class="trend-${q.trend}">${q.arrow}</span> • Fair Value ${item.price}</span>
             </div>
             <div class="market-actions">
-              <input type="number" min="10" max="99999" class="text-input" data-price-for="${item.id}" value="${escapeAttr(draft)}" style="width:68px;padding:3px 6px;font-size:12px;font-family:var(--font-mono)" />
+              <input type="number" min="10" max="99999" class="text-input" data-price-for="${item.id}" value="${escapeAttr(draft)}" style="width:74px;padding:3px 6px;font-size:12px;font-family:var(--font-mono)" />
               <button class="mkt-btn" data-mkt-list="${item.id}">List</button>
               <button class="mkt-btn buy" data-mkt-qs="${item.id}">Quick ${q.price}</button>
             </div>
@@ -729,10 +806,21 @@ export class Menu {
       body = histRows || '<div class="mode-desc">No Black Market transactions yet.</div>';
     }
 
+    const status = getMarketRefreshStatus(p);
+    const refreshBtnLabel =
+      status.mode === 'full'
+        ? 'Full Refresh (8)'
+        : status.mode === 'partial'
+          ? 'Rotate 2 Slots'
+          : `Locked (${formatMmSs(status.partialRemainingMs)})`;
+
     return `<div class="market-wrap">
       <div class="market-banner">
-        <span>BLACK MARKET</span>
-        <button class="mkt-btn" data-act="refresh-market">Refresh</button>
+        <div>
+          <span>BLACK MARKET</span>
+          <div id="mktCooldownText" style="font-size:10.5px;color:#94a3b8;font-weight:600;letter-spacing:0.04em;margin-top:2px;">${formatMarketCooldownLabel(status)}</div>
+        </div>
+        <button class="mkt-btn" data-act="refresh-market" ${status.canRefresh ? '' : 'disabled'}>${refreshBtnLabel}</button>
       </div>
       <div class="mkt-subtabs">
         <button class="mkt-subtab ${this.marketSubTab === 'owned' ? 'active' : ''}" data-mkt-sub="owned">Owned (${sellable.length})</button>
@@ -784,8 +872,12 @@ export class Menu {
 
     r.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) => {
       el.addEventListener('click', () => {
+        if (this.openingCrate) return;
         this.tab = el.dataset.tab as MenuTab;
-        if (this.tab === 'market') ensureMarketListings(this.profile);
+        if (this.tab === 'market') {
+          ensureMarketListings(this.profile);
+          this.checkSimulatedMarketBuyer(false);
+        }
         if (this.tab === 'friends') void this.social.refreshFriends();
         this.cb.onUiSound();
         this.render();
@@ -825,12 +917,25 @@ export class Menu {
 
     // CS-style Contraband Crate horizontal roulette spin (~4.05s easing deceleration)
     r.querySelector('[data-act="open-crate"]')?.addEventListener('click', () => {
-      if (this.openingCrate || this.profile.coins < CONTRABAND_CRATE_PRICE) return;
+      if (!this.social.sessionReady || this.openingCrate || this.profile.coins < CONTRABAND_CRATE_PRICE) return;
       const drop = openContrabandCrate(this.profile);
       if (!drop) return;
 
-      // Flush Strekas deduction + unlocked drop immediately (don't wait for debounce timer)
-      void flushCloudProfileSync(this.profile);
+      // Defensive verification: guarantee the exact rolled skin is present in local inventory before animating
+      if (drop.kind === 'skin' && !this.profile.hasSkin(drop.item.id)) {
+        this.profile.grantSkin(drop.item.id);
+      }
+
+      this.crateSyncWarning = '';
+      // Flush Strekas deduction + unlocked drop immediately (serialized queue with retry in supabase.ts)
+      if (!this.profile.isGuest && this.profile.userId) {
+        void flushCloudProfileSync(this.profile).then((ok) => {
+          if (!ok) {
+            this.crateSyncWarning = 'Cloud sync delayed — item saved locally; retrying on next action.';
+            if (this.visible && !this.openingCrate) this.render();
+          }
+        });
+      }
 
       this.openingCrate = true;
       this.lastDrop = drop;
@@ -838,11 +943,11 @@ export class Menu {
       for (let i = 0; i < ROULETTE_TOTAL_CARDS; i++) {
         this.rouletteItems.push(i === ROULETTE_WIN_INDEX ? drop : rollRouletteDecoyDrop(this.profile));
       }
-      // Sub-card landing offset (±34px within 114px card) for authentic CS near-edge suspense
-      this.rouletteJitter = (Math.random() * 2 - 1) * 34;
+      // Sub-card landing offset (±16px within 114px card) — suspenseful yet unmistakably centered inside the winning card
+      this.rouletteJitter = (Math.random() * 2 - 1) * 16;
 
       this.cb.onUiSound();
-      this.render();
+      this.render(true);
       this.runRouletteAnimation(drop);
     });
 
@@ -884,10 +989,21 @@ export class Menu {
       });
     });
 
+    r.querySelector('[data-act="dismiss-sale-toast"]')?.addEventListener('click', () => {
+      this.marketSaleToast = '';
+      this.render();
+    });
+
     r.querySelector('[data-act="refresh-market"]')?.addEventListener('click', () => {
-      this.marketSeed++;
-      ensureMarketListings(this.profile, true);
-      this.marketMsg = 'Market refreshed.';
+      const res = syncMarketListings(this.profile);
+      if (res.rotated === 'full') {
+        this.marketMsg = `Full Black Market rotation — ${res.rotatedCount} fresh offers!`;
+      } else if (res.rotated === 'partial') {
+        this.marketMsg = `Rotated ${res.rotatedCount} market slots with new offers.`;
+      } else {
+        const status = getMarketRefreshStatus(this.profile);
+        this.marketMsg = `Market rotation locked — next refresh in ${formatMmSs(status.partialRemainingMs)}.`;
+      }
       this.cb.onUiSound();
       this.render();
     });
@@ -895,6 +1011,7 @@ export class Menu {
     r.querySelectorAll<HTMLElement>('[data-mkt-buy]').forEach((el) => {
       el.addEventListener('click', () => {
         const ok = buyMarketListing(this.profile, el.dataset.mktBuy!);
+        if (ok) void flushCloudProfileSync(this.profile);
         this.marketMsg = ok ? 'Item purchased and added to Collection!' : 'Not enough Strekas.';
         ok ? this.cb.onCoinSound() : this.cb.onUiSound();
         this.render();
@@ -904,6 +1021,7 @@ export class Menu {
     r.querySelectorAll<HTMLElement>('[data-mkt-cancel]').forEach((el) => {
       el.addEventListener('click', () => {
         cancelPlayerListing(this.profile, el.dataset.mktCancel!);
+        void flushCloudProfileSync(this.profile);
         this.marketMsg = 'Listing cancelled — item returned.';
         this.cb.onUiSound();
         this.render();
@@ -923,6 +1041,7 @@ export class Menu {
         const item = getSkinById(id);
         const price = Number.isFinite(val) && val >= 10 ? val : item?.price ?? 100;
         if (listPlayerSkin(this.profile, id, price)) {
+          void flushCloudProfileSync(this.profile);
           this.marketMsg = `Listed ${item?.name ?? id} for ${price} Strekas.`;
           this.cb.onUiSound();
         }
@@ -935,10 +1054,11 @@ export class Menu {
         const id = el.dataset.mktQs!;
         const item = getSkinById(id);
         if (!item) return;
-        const quote = getQuicksellQuote(item, this.marketSeed);
+        const quote = getQuicksellQuote(item, Date.now());
         if (this.profile.removeSkinCopy(id)) {
           this.profile.addCoins(quote.price);
           recordQuicksell(this.profile, id, quote.price);
+          void flushCloudProfileSync(this.profile);
           this.marketMsg = `Quicksold ${item.name} for +${quote.price} Strekas.`;
           this.cb.onCoinSound();
         }
@@ -1892,12 +2012,16 @@ export class Menu {
       ctx.restore();
     });
 
-    // Position strip when idle or settled on a completed winner
+    // Position strip when idle or settled on a completed winner using exact DOM card offset
     if (!this.openingCrate && viewport && strip) {
       const vw = viewport.clientWidth || 560;
       const idx = this.lastDrop ? ROULETTE_WIN_INDEX : 3;
       const jitter = this.lastDrop ? this.rouletteJitter : 0;
-      const tx = vw / 2 - (idx * ROULETTE_PITCH + ROULETTE_CARD_W / 2 + jitter);
+      const cardEl = strip.querySelector<HTMLElement>(`[data-ridx="${idx}"]`);
+      const cardCenter = cardEl
+        ? cardEl.offsetLeft + cardEl.offsetWidth / 2
+        : idx * ROULETTE_PITCH + ROULETTE_CARD_W / 2;
+      const tx = vw / 2 - (cardCenter + jitter);
       strip.style.transform = `translate3d(${tx.toFixed(2)}px, 0, 0)`;
     }
   }
@@ -1917,14 +2041,22 @@ export class Menu {
     }
 
     const vw = viewport.clientWidth || 560;
-    const startX = vw / 2 - (1 * ROULETTE_PITCH + ROULETTE_CARD_W / 2);
-    const targetX = vw / 2 - (ROULETTE_WIN_INDEX * ROULETTE_PITCH + ROULETTE_CARD_W / 2 + this.rouletteJitter);
+    const startCard = strip.querySelector<HTMLElement>('[data-ridx="1"]');
+    const winCard = strip.querySelector<HTMLElement>(`[data-ridx="${ROULETTE_WIN_INDEX}"]`);
+    const startCenter = startCard
+      ? startCard.offsetLeft + startCard.offsetWidth / 2
+      : 1 * ROULETTE_PITCH + ROULETTE_CARD_W / 2;
+    const winCenter = winCard
+      ? winCard.offsetLeft + winCard.offsetWidth / 2
+      : ROULETTE_WIN_INDEX * ROULETTE_PITCH + ROULETTE_CARD_W / 2;
+    const startX = vw / 2 - startCenter;
+    const targetX = vw / 2 - (winCenter + this.rouletteJitter);
     const t0 = performance.now();
     let lastCardIdx = 1;
     let needleDeflect = 0;
 
     const step = (now: number) => {
-      if (!this.root || this.tab !== 'crates') {
+      if (!this.root || this.tab !== 'crates' || !strip.isConnected) {
         this.openingCrate = false;
         this.rouletteRaf = 0;
         return;
@@ -2032,6 +2164,19 @@ export class Menu {
     };
     this.previewRaf = requestAnimationFrame(tick);
   }
+}
+
+function formatMmSs(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatMarketCooldownLabel(status: ReturnType<typeof getMarketRefreshStatus>): string {
+  if (status.mode === 'full') return 'Full 8-slot lineup rotation ready';
+  if (status.mode === 'partial') return `2-slot rotation ready • Full reset in ${formatMmSs(status.fullRemainingMs)}`;
+  return `Next 2-slot rotation: ${formatMmSs(status.partialRemainingMs)} • Full reset: ${formatMmSs(status.fullRemainingMs)}`;
 }
 
 function escapeAttr(s: string): string {

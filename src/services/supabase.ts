@@ -1,11 +1,11 @@
 import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
 import type { KitId } from '../core/types';
-import { KITS } from '../data/kits';
+import { KITS, normalizeKitId } from '../data/kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, type SkinLoadout } from '../data/skins';
 import {
   STARTING_STREKAS,
   computeFavoriteKit,
-  defaultKitUsage,
+  migrateKitUsage,
   type MarketHistoryEntry,
   type MarketListing,
   type Profile,
@@ -126,6 +126,7 @@ async function loadAndHydrateAccount(
   fallbackUsername: string,
   accessToken: string,
   profile: Profile,
+  forceCloudOverride = false,
 ): Promise<AccountSummary> {
   // Fetch profile, stats, inventory, and optional ban status in parallel
   const [profRes, statsRes, invRes, banRes] = await Promise.all([
@@ -230,11 +231,10 @@ async function loadAndHydrateAccount(
 
   const username = String(prof.username || fallbackUsername || 'Operator');
   const createdAt = String(prof.created_at || new Date().toISOString());
-  const rawKitUsage = (statsRow.kit_usage as Partial<Record<KitId, number>> | null) ?? {};
-  const kitUsage: Record<KitId, number> = { ...defaultKitUsage(), ...rawKitUsage };
+  const kitUsage = migrateKitUsage(statsRow.kit_usage as Record<string, unknown> | null);
   const favRaw = String(statsRow.favorite_kit || '');
-  const favoriteKit: KitId = KITS.some((k) => k.id === favRaw)
-    ? (favRaw as KitId)
+  const favoriteKit: KitId = favRaw
+    ? normalizeKitId(favRaw)
     : computeFavoriteKit(kitUsage, 'assault');
 
   const invStrekas = parseBalance(invRow.strekas);
@@ -258,6 +258,7 @@ async function loadAndHydrateAccount(
     xp: Number(prof.xp ?? 0),
     coins: Number(coinsVal),
     inventoryHydrated,
+    forceCloudOverride,
     equipped: (prof.equipped as Partial<SkinLoadout> | null) ?? DEFAULT_SKIN,
     selectedKit: String(prof.selected_kit || 'assault'),
     unlockedKits: Array.isArray(invRow.unlocked_kits) ? (invRow.unlocked_kits as string[]) : undefined,
@@ -277,6 +278,11 @@ async function loadAndHydrateAccount(
       favoriteKit,
     },
   });
+
+  if (profile.needsCloudStatsReconcile) {
+    profile.needsCloudStatsReconcile = false;
+    void syncCareerStatsToCloud(profile);
+  }
 
   return { userId, username, accessToken, createdAt };
 }
@@ -359,7 +365,10 @@ export async function loginWithUsername(
   return loadAndHydrateAccount(sb, data.user.id, metaName, data.session.access_token, profile);
 }
 
-export async function restoreAccountSession(profile: Profile): Promise<AccountSummary | null> {
+export async function restoreAccountSession(
+  profile: Profile,
+  forceCloudOverride = false,
+): Promise<AccountSummary | null> {
   const sb = getSupabase();
   if (!sb) return null;
   try {
@@ -367,7 +376,7 @@ export async function restoreAccountSession(profile: Profile): Promise<AccountSu
     const session = data.session;
     if (!session?.user) return null;
     const metaName = (session.user.user_metadata?.username as string | undefined) || 'Operator';
-    return await loadAndHydrateAccount(sb, session.user.id, metaName, session.access_token, profile);
+    return await loadAndHydrateAccount(sb, session.user.id, metaName, session.access_token, profile, forceCloudOverride);
   } catch (err) {
     console.warn('[Streka Supabase] Session restore failed:', err);
     return null;
@@ -385,6 +394,7 @@ export async function logoutAccount(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 let syncTimer = 0;
+let syncChain: Promise<boolean> = Promise.resolve(true);
 
 export function scheduleCloudProfileSync(profile: Profile): void {
   if (profile.isGuest || !profile.userId || !isSupabaseConfigured()) return;
@@ -392,17 +402,40 @@ export function scheduleCloudProfileSync(profile: Profile): void {
   syncTimer = window.setTimeout(() => {
     syncTimer = 0;
     void flushCloudProfileSync(profile);
-  }, 420);
+  }, 380);
 }
 
-export async function flushCloudProfileSync(profile: Profile): Promise<boolean> {
-  if (syncTimer) {
-    window.clearTimeout(syncTimer);
-    syncTimer = 0;
-  }
+async function performCloudProfileSync(profile: Profile): Promise<boolean> {
   const sb = getSupabase();
   const uid = profile.userId;
   if (!sb || !uid || profile.isGuest) return false;
+
+  // If initial inventory read failed transiently on login, recover & union-merge before writing
+  // so newly unboxed skins (e.g. Trollface) are NEVER silently dropped!
+  if (!profile.cloudInventoryHydrated) {
+    const recovery = await sb.from('player_inventory').select('*').eq('user_id', uid).maybeSingle();
+    if (!recovery.error && recovery.data) {
+      const row = recovery.data as Record<string, unknown>;
+      const cloudSkins = Array.isArray(row.unlocked_skins) ? (row.unlocked_skins as string[]) : [];
+      const cloudCounts = (row.skin_counts as Record<string, number> | null) ?? {};
+      const cloudKits = Array.isArray(row.unlocked_kits) ? (row.unlocked_kits as string[]) : [];
+      profile.data.unlockedSkins = Array.from(new Set([...FREE_SKIN_IDS, ...cloudSkins, ...profile.data.unlockedSkins]));
+      for (const [sid, cnt] of Object.entries(cloudCounts)) {
+        profile.data.skinCounts[sid] = Math.max(profile.data.skinCounts[sid] ?? 0, Number(cnt) || 0);
+      }
+      for (const sid of profile.data.unlockedSkins) {
+        if (!profile.data.skinCounts[sid] || profile.data.skinCounts[sid] < 1) profile.data.skinCounts[sid] = 1;
+      }
+      profile.data.unlockedKits = Array.from(
+        new Set([
+          ...KITS.filter((k) => k.price === 0).map((k) => k.id),
+          ...cloudKits.map((k) => normalizeKitId(k)),
+          ...profile.data.unlockedKits,
+        ]),
+      );
+      profile.cloudInventoryHydrated = true;
+    }
+  }
 
   const d = profile.data;
   const invOp = profile.cloudInventoryHydrated
@@ -418,7 +451,18 @@ export async function flushCloudProfileSync(profile: Profile): Promise<boolean> 
         },
         { onConflict: 'user_id' },
       )
-    : sb.from('player_inventory').update({ strekas: d.coins }).eq('user_id', uid);
+    : sb.from('player_inventory').upsert(
+        {
+          user_id: uid,
+          strekas: d.coins,
+          unlocked_kits: d.unlockedKits,
+          unlocked_skins: d.unlockedSkins,
+          skin_counts: d.skinCounts,
+          player_listings: d.playerListings,
+          market_history: d.marketHistory.slice(0, 40),
+        },
+        { onConflict: 'user_id' },
+      );
 
   const [profRes, invRes] = await Promise.all([
     sb
@@ -446,50 +490,101 @@ export async function flushCloudProfileSync(profile: Profile): Promise<boolean> 
   return ok;
 }
 
+export function flushCloudProfileSync(profile: Profile): Promise<boolean> {
+  if (syncTimer) {
+    window.clearTimeout(syncTimer);
+    syncTimer = 0;
+  }
+  const run = async (): Promise<boolean> => {
+    const ok = await performCloudProfileSync(profile);
+    if (!ok && !profile.isGuest && profile.userId) {
+      await new Promise((res) => window.setTimeout(res, 1100));
+      return performCloudProfileSync(profile);
+    }
+    return ok;
+  };
+  syncChain = syncChain.then(run, run);
+  return syncChain;
+}
+
 /**
- * Persists end-of-match stats (kills, deaths, headshots, nukes, time played, kit usage)
- * to Supabase at the end of online matches for logged-in users.
+ * Persists the player's authoritative monotonic career stats (kills, deaths, headshots,
+ * nukes, time played, matches, wins, kit usage) to Supabase for BOTH online and solo/bot matches,
+ * including partial/early-leave flushes so progress is never dropped.
  */
+export function syncCareerStatsToCloud(profile: Profile): Promise<boolean> {
+  const run = async (): Promise<boolean> => {
+    const sb = getSupabase();
+    const uid = profile.userId;
+    if (!sb || !uid || profile.isGuest) return false;
+
+    const s = profile.data.stats;
+    // Fetch current cloud stats first so we never regress monotonic counters across devices
+    const curRes = await sb.from('player_stats').select('*').eq('user_id', uid).maybeSingle();
+    const cur = (curRes.data as Record<string, unknown> | null) ?? {};
+
+    const cloudUsage = migrateKitUsage(cur.kit_usage as Record<string, unknown> | null);
+    const mergedUsage = migrateKitUsage(s.kitUsage as Record<string, unknown>);
+    for (const k of KITS) {
+      mergedUsage[k.id] = Math.max(mergedUsage[k.id] ?? 0, cloudUsage[k.id] ?? 0);
+    }
+
+    const mergedMatches = Math.max(s.matches, Number(cur.matches_played ?? 0) || 0);
+    const mergedWins = Math.max(s.wins, Number(cur.wins ?? 0) || 0);
+    const mergedKills = Math.max(s.kills, Number(cur.kills ?? 0) || 0);
+    const mergedDeaths = Math.max(s.deaths, Number(cur.deaths ?? 0) || 0);
+    const mergedHeadshots = Math.max(s.headshots, Number(cur.headshots ?? 0) || 0);
+    const mergedNukes = Math.max(s.nukes, Number(cur.nukes_called ?? 0) || 0);
+    const mergedTime = Math.max(s.timePlayedSec, Number(cur.time_played_seconds ?? 0) || 0);
+    const favKit = computeFavoriteKit(mergedUsage, normalizeKitId(s.favoriteKit || profile.data.kit));
+
+    // Keep local in sync if another tab/device had higher counters
+    s.matches = mergedMatches;
+    s.wins = mergedWins;
+    s.kills = mergedKills;
+    s.deaths = mergedDeaths;
+    s.headshots = mergedHeadshots;
+    s.nukes = mergedNukes;
+    s.timePlayedSec = mergedTime;
+    s.kitUsage = mergedUsage;
+    s.favoriteKit = favKit;
+
+    const [statsRes, profOk] = await Promise.all([
+      sb.from('player_stats').upsert(
+        {
+          user_id: uid,
+          matches_played: mergedMatches,
+          wins: mergedWins,
+          kills: mergedKills,
+          deaths: mergedDeaths,
+          headshots: mergedHeadshots,
+          nukes_called: mergedNukes,
+          time_played_seconds: mergedTime,
+          kit_usage: mergedUsage,
+          favorite_kit: favKit,
+        },
+        { onConflict: 'user_id' },
+      ),
+      performCloudProfileSync(profile),
+    ]);
+
+    if (statsRes.error) {
+      console.error('[Streka Supabase] Failed to sync player_stats:', statsRes.error);
+      return false;
+    }
+    return profOk;
+  };
+
+  syncChain = syncChain.then(run, run);
+  return syncChain;
+}
+
+/** Backwards-compatible wrapper that persists career stats cleanly via `syncCareerStatsToCloud`. */
 export async function persistOnlineMatchStats(
   profile: Profile,
-  payload: OnlineMatchStatsPayload,
+  _payload: OnlineMatchStatsPayload,
 ): Promise<void> {
-  const sb = getSupabase();
-  const uid = profile.userId;
-  if (!sb || !uid || profile.isGuest) return;
-
-  const rpcRes = await sb.rpc('record_online_match_stats', {
-    p_kills: Math.max(0, Math.round(payload.kills)),
-    p_deaths: Math.max(0, Math.round(payload.deaths)),
-    p_headshots: Math.max(0, Math.round(payload.headshots)),
-    p_nukes: Math.max(0, Math.round(payload.nukes)),
-    p_time_seconds: Math.max(1, Math.round(payload.timePlayedSec)),
-    p_kit: payload.kit,
-    p_won: payload.won,
-    p_level: profile.level,
-    p_xp: profile.xp,
-    p_coins: profile.coins,
-  });
-
-  if (rpcRes.error) {
-    // Fallback direct upsert if RPC wasn't created yet
-    const s = profile.data.stats;
-    await Promise.all([
-      sb.from('player_stats').upsert({
-        user_id: uid,
-        matches_played: s.matches,
-        wins: s.wins,
-        kills: s.kills,
-        deaths: s.deaths,
-        headshots: s.headshots,
-        nukes_called: s.nukes,
-        time_played_seconds: s.timePlayedSec,
-        kit_usage: s.kitUsage,
-        favorite_kit: s.favoriteKit,
-      }),
-      flushCloudProfileSync(profile),
-    ]);
-  }
+  await syncCareerStatsToCloud(profile);
 }
 
 // ---------------------------------------------------------------------------

@@ -146,6 +146,7 @@ export class Stickman implements Body {
   kills = 0;
   deaths = 0;
   headshots = 0;
+  nukesCalled = 0;
   damageDealt = 0;
   lastAttacker = -1;
   lastAttackerTime = -99;

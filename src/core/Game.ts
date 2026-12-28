@@ -29,7 +29,7 @@ import {
   type OnlineRoom,
 } from '../network/NetworkClient';
 import { SessionTracker } from '../services/analytics';
-import { persistOnlineMatchStats, flushCloudProfileSync } from '../services/supabase';
+import { flushCloudProfileSync, syncCareerStatsToCloud } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
 import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
@@ -158,9 +158,15 @@ export class Game {
   private pendingMovedBanner = '';
   private chat: Chat;
   private pickupXp = 0;
-  private matchStartedAt = 0;
   private activePlaySec = 0;
   private matchNukes = 0;
+  private flushedKills = 0;
+  private flushedDeaths = 0;
+  private flushedHeadshots = 0;
+  private flushedNukes = 0;
+  private flushedTimeSec = 0;
+  private flushedKitPlay = false;
+  private statCheckpointTimer = 0;
   private matchKitUsed: KitId = 'assault';
   private dropHintT = 7;
   private isSpectating = false;
@@ -608,11 +614,20 @@ export class Game {
     this.raf = requestAnimationFrame(this.loop);
 
     // Keep host authoritative simulation ticking at 60 Hz even when the host tab is in the background,
+    // flush partial career stats on tab hide/close so early leaves never lose timePlayed/nukes,
     // and immediately sync wall-clock post-match countdown on tab refocus
     document.addEventListener('visibilitychange', () => {
       this.syncBackgroundHostTick();
+      if (document.hidden && (this.state === 'playing' || this.state === 'paused')) {
+        this.flushMatchStats({ finalize: false });
+      }
       if (!document.hidden && this.endedHandled && this.nextMatchAt > 0) {
         this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (this.state === 'playing' || this.state === 'paused') {
+        this.flushMatchStats({ finalize: false });
       }
     });
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
@@ -835,11 +850,10 @@ export class Game {
     this.menu.hide();
     this.hud.hideModal();
     this.pickupXp = 0;
-    this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
     this.resetMatchAnnouncerState();
-    this.matchNukes = 0;
+    this.resetMatchStatFlushes();
     this.dropHintT = 7;
     this.isSpectating = false;
     this.isGhostSpectating = false;
@@ -1016,11 +1030,10 @@ export class Game {
     this.world = world;
     this.spectateId = -1;
     this.pickupXp = 0;
-    this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
     this.resetMatchAnnouncerState();
-    this.matchNukes = 0;
+    this.resetMatchStatFlushes();
     this.dropHintT = 7;
     this.isSpectating = this.localId < 0;
     this.isGhostSpectating = false;
@@ -1085,11 +1098,10 @@ export class Game {
     this.world = world;
     this.spectateId = -1;
     this.pickupXp = 0;
-    this.matchStartedAt = performance.now();
     this.activePlaySec = 0;
     this.nextMatchAt = 0;
     this.resetMatchAnnouncerState();
-    this.matchNukes = 0;
+    this.resetMatchStatFlushes();
     this.dropHintT = 7;
     const myClientEntry = roster.find((r) => r.socketId === this.net.socketId);
     this.matchKitUsed = myClientEntry?.kit ?? this.profile.data.kit;
@@ -1208,6 +1220,9 @@ export class Game {
 
   /** Transitions cleanly when an admin pulls/moves this player (Waiting Room OR Live Match flow). */
   private handleAdminMoved(_room: OnlineRoom, banner: string, inMatch: boolean): void {
+    if (this.state === 'playing' || this.state === 'paused') {
+      this.flushMatchStats({ finalize: false });
+    }
     this.net.closeHiddenSolo();
     this.soloBridged = false;
     this.netRole = 'offline';
@@ -1258,6 +1273,7 @@ export class Game {
       {
         onResume: () => this.resume(),
         onRestart: () => {
+          this.flushMatchStats({ finalize: false });
           if (this.netRole === 'host') this.startOnlineAsHost(false);
           else this.startMatch(false);
         },
@@ -1288,6 +1304,9 @@ export class Game {
   }
 
   private toLobby(): void {
+    if ((this.state === 'playing' || this.state === 'paused') && !this.endedHandled) {
+      this.flushMatchStats({ finalize: false });
+    }
     if (this.netRole === 'host' && this.net.inRoom) {
       this.net.endMatchToLobby();
     } else if (this.netRole === 'client' && this.net.inRoom) {
@@ -1615,15 +1634,23 @@ export class Game {
       }
     }
 
-    // Track real active combat playtime (excludes countdown, pause, spectating, and <2-fighter waiting freeze)
+    // Track real active combat playtime (excludes menu, countdown, pause, spectating, and <2-fighter frozen online waiting)
+    const waitingOnlineFreeze = this.netRole !== 'offline' && this.world.match.waitingForPlayers;
     if (
       this.state === 'playing' &&
       this.world.match.phase === 'live' &&
       local &&
       !this.isSpectating &&
-      this.world.players.filter((p) => !p.disconnected).length >= 2
+      !this.isGhostSpectating &&
+      !waitingOnlineFreeze
     ) {
       this.activePlaySec += dt;
+      this.statCheckpointTimer += dt;
+      // Periodic 30s safety checkpoint so sudden browser closures never lose career playtime or nukes
+      if (this.statCheckpointTimer >= 30) {
+        this.statCheckpointTimer = 0;
+        this.flushMatchStats({ finalize: false });
+      }
     }
 
     // Update FX & ragdolls
@@ -1796,8 +1823,84 @@ export class Game {
     }
   }
 
+  private resetMatchStatFlushes(): void {
+    this.matchNukes = 0;
+    this.flushedKills = 0;
+    this.flushedDeaths = 0;
+    this.flushedHeadshots = 0;
+    this.flushedNukes = 0;
+    this.flushedTimeSec = 0;
+    this.flushedKitPlay = false;
+    this.statCheckpointTimer = 0;
+  }
+
+  /**
+   * Flushes any unflushed kills/deaths/headshots/nukes/timePlayedSec deltas from the active match
+   * into Profile + Supabase (for BOTH online and solo/bot matches), preventing double-counting and
+   * ensuring early leaves, restarts, or tab closes never discard career stats.
+   */
+  private flushMatchStats(opts: {
+    finalize: boolean;
+    won?: boolean;
+    isValidMatch?: boolean;
+    tooFewFighters?: boolean;
+  }): void {
+    const local = this.localId >= 0 ? this.world.get(this.localId) : undefined;
+    if (!local || this.isSpectating || this.isGhostSpectating) return;
+
+    const totalKills = Math.max(0, local.kills);
+    const totalDeaths = Math.max(0, local.deaths);
+    const totalHeadshots = Math.max(0, local.headshots);
+    const totalNukes = Math.max(this.matchNukes, local.nukesCalled);
+    const totalTimeSec = Math.max(
+      this.flushedTimeSec,
+      Math.floor(this.activePlaySec),
+      opts.finalize && this.activePlaySec >= 1 ? Math.round(this.activePlaySec) : 0,
+    );
+
+    const dKills = Math.max(0, totalKills - this.flushedKills);
+    const dDeaths = Math.max(0, totalDeaths - this.flushedDeaths);
+    const dHeadshots = Math.max(0, totalHeadshots - this.flushedHeadshots);
+    const dNukes = Math.max(0, totalNukes - this.flushedNukes);
+    const dTimeSec = Math.max(0, totalTimeSec - this.flushedTimeSec);
+
+    const blockInvalidEnd = Boolean(opts.tooFewFighters);
+    const addMatch = opts.finalize && !blockInvalidEnd && Boolean(opts.isValidMatch) ? 1 : 0;
+    const addWin = opts.finalize && !blockInvalidEnd && Boolean(opts.won) ? 1 : 0;
+    const recordKit = opts.finalize && !blockInvalidEnd && !this.flushedKitPlay && (totalTimeSec >= 5 || totalKills > 0 || totalDeaths > 0);
+
+    if (dKills === 0 && dDeaths === 0 && dHeadshots === 0 && dNukes === 0 && dTimeSec === 0 && addMatch === 0 && addWin === 0 && !recordKit) {
+      return;
+    }
+
+    this.flushedKills = totalKills;
+    this.flushedDeaths = totalDeaths;
+    this.flushedHeadshots = totalHeadshots;
+    this.flushedNukes = totalNukes;
+    this.flushedTimeSec = totalTimeSec;
+    if (recordKit) this.flushedKitPlay = true;
+
+    this.profile.recordStatsDelta({
+      kills: dKills,
+      deaths: dDeaths,
+      headshots: dHeadshots,
+      nukes: dNukes,
+      timePlayedSec: dTimeSec,
+      matches: addMatch,
+      wins: addWin,
+      kit: this.matchKitUsed,
+      recordKitDeployment: recordKit,
+    });
+
+    if (!this.profile.isGuest && this.profile.userId) {
+      void syncCareerStatsToCloud(this.profile);
+    }
+  }
+
   recordLocalNuke(): void {
     this.matchNukes++;
+    // Flush nuke immediately so even if the nuke ends the match or player leaves right away, it's never lost
+    this.flushMatchStats({ finalize: false });
   }
 
   private isBotOnlyMatch(): boolean {
@@ -1892,33 +1995,13 @@ export class Game {
       this.profile.addCoins(total);
     }
 
-    const durationSec = Math.max(1, activeSec > 0 ? activeSec : Math.round((performance.now() - this.matchStartedAt) / 1000));
-    const isOnlineMatch = this.netRole === 'host' || this.netRole === 'client';
-    const isLoggedIn = !this.profile.isGuest && Boolean(this.profile.userId);
-
-    // Never record empty/solo (<2 fighter) matches or invalid wins into profile or Supabase
-    if (!tooFewFighters) {
-      if (isOnlineMatch || !isLoggedIn) {
-        if (isValidMatch) this.profile.data.stats.matches++;
-        this.profile.data.stats.kills += kills;
-        this.profile.data.stats.deaths += deaths;
-        this.profile.data.stats.headshots += headshots;
-        if (won) this.profile.data.stats.wins++;
-        this.profile.recordKitPlay(this.matchKitUsed, durationSec, this.matchNukes);
-      }
-
-      if (isOnlineMatch && isLoggedIn && (isValidMatch || kills > 0 || deaths > 0)) {
-        void persistOnlineMatchStats(this.profile, {
-          kills,
-          deaths,
-          headshots,
-          nukes: this.matchNukes,
-          timePlayedSec: durationSec,
-          kit: this.matchKitUsed,
-          won,
-        });
-      }
-    }
+    // Persist all remaining career stats (online AND solo/bot matches) using monotonic delta tracking
+    this.flushMatchStats({
+      finalize: true,
+      won,
+      isValidMatch,
+      tooFewFighters,
+    });
 
     // Occasional bot GG message in chat at round end
     const bot = this.world.players.find((p) => p.isBot);
@@ -2304,14 +2387,15 @@ export class Game {
         break;
       }
       case 'nukecalled': {
+        // Always record local player's nuke BEFORE audio/banner guards (even if paused or match ends on same tick)
+        if (this.isActiveLocalPlayer && e.callerId === this.localId) {
+          this.recordLocalNuke();
+        }
         if (!this.canAnnounce || this.endedHandled) break;
         this.audio.nukeSiren();
         this.announcer.play('nuke');
         this.camera.shake(0.55);
         this.hud.announceNuke(`☢ TACTICAL NUKE INCOMING — CALLED BY ${e.callerName.toUpperCase()}!`, true);
-        if (this.isActiveLocalPlayer && e.callerId === this.localId) {
-          this.recordLocalNuke();
-        }
         break;
       }
       case 'flag': {

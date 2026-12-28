@@ -70,10 +70,10 @@ declare
 begin
   perform public.streka_assert_admin();
 
-  select coalesce(array_agg(distinct trim(x)), array[]::text[])
+  select coalesce(array_agg(distinct case when trim(x) = 'demo' then 'breacher' else trim(x) end), array[]::text[])
     into v_clean
     from unnest(coalesce(kit_ids, array[]::text[])) as x
-   where trim(x) in ('assault', 'flanker', 'vanguard', 'recon', 'demo', 'sniper', 'breacher');
+   where trim(x) in ('assault', 'flanker', 'marksman', 'heavy', 'vanguard', 'recon', 'sniper', 'breacher', 'demo');
 
   insert into public.player_inventory (user_id)
   values (target_user_id)

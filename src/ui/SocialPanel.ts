@@ -199,7 +199,7 @@ export class SocialPanel {
   /** Re-hydrates profile from Supabase after a live admin grant or ban update. */
   async rehydrateFromCloud(): Promise<void> {
     if (this.profile.isGuest || !this.account) return;
-    const restored = await restoreAccountSession(this.profile);
+    const restored = await restoreAccountSession(this.profile, true);
     if (restored) {
       this.account = restored;
       this.cb.onAccountChanged();
@@ -506,7 +506,7 @@ export class SocialPanel {
             <span class="pstat-val">${esc(played)}</span>
           </div>
           <div class="pstat-card">
-            <span class="pstat-label">Online Wins / Matches</span>
+            <span class="pstat-label">Wins / Matches</span>
             <span class="pstat-val">${s.wins} / ${s.matches}</span>
           </div>
         </div>

@@ -34,13 +34,16 @@ export const KITS: KitDef[] = [
   {
     id: 'flanker',
     name: 'Flanker',
-    role: 'Mobility',
-    desc: 'Blistering SMG and lightweight Silenced Pistol. Move faster, hit first.',
+    role: 'Rush',
+    desc: 'Aggressive SMG + Machine Pistol rusher with extra sprint speed and double Frags.',
     primary: 'smg',
-    secondary: 'lpistol',
+    secondary: 'mpistol',
     price: 0,
     color: '#4ade80',
-    perkTag: 'Fast SMG • Silenced Sidearm',
+    startFrags: 2,
+    startSmokes: 0,
+    speedBonus: 1.06,
+    perkTag: 'SMG + Auto Pistol • 2 Frags • +6% Speed',
   },
   {
     id: 'marksman',
@@ -83,29 +86,30 @@ export const KITS: KitDef[] = [
     id: 'recon',
     name: 'Recon',
     role: 'Stealth',
-    desc: 'Flag-running specialist with Silenced Pistol, 2 Smokes, and bonus sprint speed.',
+    desc: 'Flag-running specialist with Silenced Pistol, 2 Smokes, and rapid crouch-stealth.',
     primary: 'smg',
     secondary: 'lpistol',
     price: 250,
     color: '#a855f7',
     startSmokes: 2,
-    speedBonus: 1.07,
-    crouchSpeedBonus: 1.32,
-    perkTag: '2 Smokes • +Agile Stealth',
+    speedBonus: 1.08,
+    crouchSpeedBonus: 1.35,
+    perkTag: 'Silenced Pistol • 2 Smokes • +Stealth',
   },
   {
-    id: 'demo',
-    name: 'Sapper',
-    role: 'Demolitions',
-    desc: 'Tactical Shotgun, Machine Pistol, and double Frag & Smoke grenades.',
+    id: 'breacher',
+    name: 'Breacher',
+    role: 'CQB / Demo',
+    desc: 'Armored door-kicker: Tactical Shotgun, Heavy Revolver, +20 Shield, and double grenades.',
     primary: 'shotgun',
-    secondary: 'mpistol',
-    price: 400,
-    color: '#fb923c',
-    startShield: 15,
+    secondary: 'revolver',
+    price: 350,
+    color: '#ff5d5d',
+    startShield: 20,
     startFrags: 2,
     startSmokes: 2,
-    perkTag: '2 Frags • 2 Smokes • +15 SHD',
+    reloadMult: 0.9,
+    perkTag: '2 Frags • 2 Smokes • +20 SHD • -10% Reload',
   },
   {
     id: 'sniper',
@@ -118,19 +122,19 @@ export const KITS: KitDef[] = [
     color: '#22d3ee',
     perkTag: 'Bolt-Action • 1-Tap HS',
   },
-  {
-    id: 'breacher',
-    name: 'Breacher',
-    role: 'Close quarters',
-    desc: 'Devastating pump Tactical Shotgun paired with a Heavy Revolver.',
-    primary: 'shotgun',
-    secondary: 'revolver',
-    price: 350,
-    color: '#ff5d5d',
-    perkTag: 'Shotgun + Revolver • Heavy CQB',
-  },
 ];
 
-export function getKit(id: KitId): KitDef {
-  return KITS.find((k) => k.id === id) ?? KITS[0];
+/**
+ * Normalizes any persisted/network kit ID to a valid current KitId.
+ * Legacy `'demo'` (merged Sapper kit) migrates seamlessly to `'breacher'`.
+ */
+export function normalizeKitId(id: string | null | undefined): KitId {
+  if (id === 'demo') return 'breacher';
+  if (id && KITS.some((k) => k.id === id)) return id as KitId;
+  return 'assault';
+}
+
+export function getKit(id: KitId | string): KitDef {
+  const clean = normalizeKitId(id);
+  return KITS.find((k) => k.id === clean) ?? KITS[0];
 }
