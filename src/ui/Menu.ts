@@ -39,7 +39,7 @@ import { CTF_MAPS, MAP_LIST, PLAYABLE_MAPS } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient, OnlineRoom, PublicRoomSummary } from '../network/NetworkClient';
 import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
-import { flushCloudProfileSync, type AccountSummary } from '../services/supabase';
+import { flushCloudProfileSync, type AccountSummary, type FriendshipsBundle } from '../services/supabase';
 import type { ChatMessage } from './Chat';
 import { SocialPanel } from './SocialPanel';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
@@ -56,6 +56,7 @@ export interface MenuCallbacks {
   onCrateReveal: (rarity: Rarity) => void;
   onOpenAdmin?: () => void;
   onIdentityChanged?: () => void;
+  onOpenPlayerProfile?: (target: { userId?: string; name: string; level?: number; statusLabel?: string }) => void;
 }
 
 const ROULETTE_TOTAL_CARDS = 46;
@@ -135,6 +136,9 @@ export class Menu {
         this.syncLobbyPresence();
         this.cb.onIdentityChanged?.();
       },
+      onOpenPlayerProfile: (target) => {
+        this.cb.onOpenPlayerProfile?.(target);
+      },
     });
     void this.social.init().then(() => {
       this.syncLobbyPresence();
@@ -153,6 +157,18 @@ export class Menu {
 
   getAccount(): AccountSummary | null {
     return this.social.account;
+  }
+
+  getFriendships(): FriendshipsBundle {
+    return this.social.friends;
+  }
+
+  isUserOnline(userId: string): boolean {
+    return this.social.onlineUserIds.has(userId);
+  }
+
+  refreshFriends(): Promise<void> {
+    return this.social.refreshFriends();
   }
 
   isAdmin(): boolean {

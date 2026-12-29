@@ -797,6 +797,105 @@ export async function removeFriendship(friendshipId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// PUBLIC PLAYER PROFILE LOOKUP (CACHED FOR CLICKABLE PROFILES)
+// ---------------------------------------------------------------------------
+
+export interface PublicPlayerProfile {
+  userId: string;
+  username: string;
+  level: number;
+  xp: number;
+  equipped: SkinLoadout;
+  selectedKit: KitId;
+  createdAt: string;
+  stats: {
+    matches: number;
+    wins: number;
+    kills: number;
+    deaths: number;
+    headshots: number;
+    nukes: number;
+    timePlayedSec: number;
+    favoriteKit: KitId;
+  } | null;
+}
+
+const PUBLIC_PROFILE_TTL_MS = 45_000;
+const publicProfileCache = new Map<string, { at: number; data: PublicPlayerProfile | null }>();
+
+export async function fetchPublicPlayerProfile(opts: {
+  userId?: string;
+  username?: string;
+}): Promise<PublicPlayerProfile | null> {
+  const sb = getSupabase();
+  if (!sb) return null;
+
+  const uid = opts.userId?.trim() || '';
+  const uname = opts.username?.trim() || '';
+  if (!uid && !uname) return null;
+
+  const cacheKey = uid ? `id:${uid}` : `name:${uname.toLowerCase()}`;
+  const now = Date.now();
+  const cached = publicProfileCache.get(cacheKey);
+  if (cached && now - cached.at < PUBLIC_PROFILE_TTL_MS) {
+    return cached.data;
+  }
+
+  let profQuery = sb
+    .from('profiles')
+    .select('id, username, level, xp, equipped, selected_kit, created_at');
+  profQuery = uid ? profQuery.eq('id', uid) : profQuery.eq('username_lower', uname.toLowerCase());
+
+  const { data: profRow, error: profErr } = await profQuery.maybeSingle();
+  if (profErr || !profRow) {
+    publicProfileCache.set(cacheKey, { at: now, data: null });
+    return null;
+  }
+
+  const resolvedId = String(profRow.id);
+  const { data: statsRow } = await sb
+    .from('player_stats')
+    .select('matches_played, wins, kills, deaths, headshots, nukes_called, time_played_seconds, favorite_kit')
+    .eq('user_id', resolvedId)
+    .maybeSingle();
+
+  const eqRaw = (profRow.equipped ?? {}) as Partial<SkinLoadout>;
+  const equipped: SkinLoadout = {
+    color: typeof eqRaw.color === 'string' ? eqRaw.color : DEFAULT_SKIN.color,
+    head: (eqRaw.head as SkinLoadout['head']) ?? DEFAULT_SKIN.head,
+    visor: (eqRaw.visor as SkinLoadout['visor']) ?? DEFAULT_SKIN.visor,
+    weapon: typeof eqRaw.weapon === 'string' ? eqRaw.weapon : DEFAULT_SKIN.weapon,
+  };
+  const selectedKit = normalizeKitId(profRow.selected_kit);
+
+  const result: PublicPlayerProfile = {
+    userId: resolvedId,
+    username: String(profRow.username || uname || 'Operator'),
+    level: Math.max(1, Number(profRow.level ?? 1) || 1),
+    xp: Math.max(0, Number(profRow.xp ?? 0) || 0),
+    equipped,
+    selectedKit,
+    createdAt: String(profRow.created_at || ''),
+    stats: statsRow
+      ? {
+          matches: Math.max(0, Number(statsRow.matches_played ?? 0) || 0),
+          wins: Math.max(0, Number(statsRow.wins ?? 0) || 0),
+          kills: Math.max(0, Number(statsRow.kills ?? 0) || 0),
+          deaths: Math.max(0, Number(statsRow.deaths ?? 0) || 0),
+          headshots: Math.max(0, Number(statsRow.headshots ?? 0) || 0),
+          nukes: Math.max(0, Number(statsRow.nukes_called ?? 0) || 0),
+          timePlayedSec: Math.max(0, Number(statsRow.time_played_seconds ?? 0) || 0),
+          favoriteKit: normalizeKitId(statsRow.favorite_kit || selectedKit),
+        }
+      : null,
+  };
+
+  publicProfileCache.set(`id:${resolvedId}`, { at: now, data: result });
+  publicProfileCache.set(`name:${result.username.toLowerCase()}`, { at: now, data: result });
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // 1-ON-1 PRIVATE MESSAGES (DM)
 // ---------------------------------------------------------------------------
 

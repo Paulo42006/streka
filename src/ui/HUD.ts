@@ -33,9 +33,11 @@ export interface MapVoteInit {
 }
 
 export interface KillFeedEntry {
+  killerId?: number;
   killer: string;
   killerTeam: TeamId;
   killerIsBot?: boolean;
+  victimId?: number;
   victim: string;
   victimTeam: TeamId;
   victimIsBot?: boolean;
@@ -43,6 +45,22 @@ export interface KillFeedEntry {
   headshot: boolean;
   life: number;
   maxLife: number;
+}
+
+export interface HudPlayerClickInfo {
+  playerId?: number;
+  name: string;
+  isBot?: boolean;
+}
+
+interface KillFeedHitRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  playerId?: number;
+  name: string;
+  isBot?: boolean;
 }
 
 export interface CoinBreakdown {
@@ -124,8 +142,12 @@ export class HUD {
   private mapVoteCanVote = false;
   private mapVoteCb: ((mapId: MapId) => void) | null = null;
   private mapVoteKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private kfHitLayerEl: HTMLDivElement;
+  private kfInteractive = false;
+  private lastKfHitKey = '';
   onNukeClick: (() => void) | null = null;
   onSpectateBack: (() => void) | null = null;
+  onPlayerClick: ((info: HudPlayerClickInfo) => void) | null = null;
 
   constructor(overlay: HTMLElement) {
     this.overlay = overlay;
@@ -147,7 +169,23 @@ export class HUD {
 
     this.tabEl = document.createElement('div');
     this.tabEl.className = 'tab-board';
+    this.tabEl.addEventListener('mousedown', (e) => {
+      const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-prof-name]');
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = target.dataset.profPid !== undefined ? Number(target.dataset.profPid) : undefined;
+      this.onPlayerClick?.({
+        playerId: Number.isFinite(pid) ? pid : undefined,
+        name: target.dataset.profName || '',
+        isBot: target.dataset.profBot === '1',
+      });
+    });
     this.overlay.appendChild(this.tabEl);
+
+    this.kfHitLayerEl = document.createElement('div');
+    this.kfHitLayerEl.className = 'kf-hit-layer';
+    this.overlay.appendChild(this.kfHitLayerEl);
 
     this.nukeBtnEl = document.createElement('button');
     this.nukeBtnEl.type = 'button';
@@ -293,6 +331,17 @@ export class HUD {
     this.deathTintEl.classList.toggle('active', active);
   }
 
+  /** Enables clickable Kill Feed name overlays strictly when cursor is unlocked (Chat / TAB open). */
+  setKillFeedInteractive(active: boolean): void {
+    if (this.kfInteractive === active) return;
+    this.kfInteractive = active;
+    this.kfHitLayerEl.classList.toggle('active', active);
+    if (!active) {
+      this.kfHitLayerEl.innerHTML = '';
+      this.lastKfHitKey = '';
+    }
+  }
+
   setTabBoard(
     show: boolean,
     world?: World,
@@ -328,7 +377,7 @@ export class HUD {
           : '';
         const botPill = p.isBot ? ' <span class="bot-tag">BOT</span>' : '';
         return `<tr class="${p.id === localId ? 'me' : ''}">
-          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${renderStyledNameHtml(p.name, p.isAdmin)}${botPill}</td>
+          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> <span class="clickable-name" data-prof-pid="${p.id}" data-prof-name="${escapeHtml(p.name)}" data-prof-bot="${p.isBot ? '1' : '0'}" title="View Profile">${renderStyledNameHtml(p.name, p.isAdmin)}</span>${botPill}</td>
           <td>${status}</td>
           ${tierCell}
           <td class="num">${p.kills}</td>
@@ -383,6 +432,7 @@ export class HUD {
 
   reset(): void {
     this.feed = [];
+    this.setKillFeedInteractive(false);
     this.hitMarkerT = 0;
     this.damageFlash = 0;
     this.killBannerT = 0;
@@ -808,6 +858,7 @@ export class HUD {
   private drawKillFeed(ctx: CanvasRenderingContext2D, cssW: number): void {
     let y = 40;
     const xRight = cssW - 18;
+    const hitRects: KillFeedHitRect[] | null = this.kfInteractive ? [] : null;
     ctx.save();
     for (const e of this.feed) {
       const alpha = Math.min(1, e.life / 1.0);
@@ -850,6 +901,17 @@ export class HUD {
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
       let cx = x + pad;
+      if (hitRects && killerTxt !== 'LAVA') {
+        hitRects.push({
+          x: Math.round(cx - 2),
+          y: Math.round(y),
+          w: Math.round(kw + kBotExtra + 4),
+          h,
+          playerId: e.killerId,
+          name: killerTxt,
+          isBot: e.killerIsBot,
+        });
+      }
       ctx.fillStyle = e.killer === 'LAVA' ? '#ff8a24' : e.killerTeam ? TEAM_COLORS[e.killerTeam] : '#f5b942';
       ctx.fillText(killerTxt, cx, y + h / 2 + 0.5);
       cx += kw;
@@ -871,6 +933,17 @@ export class HUD {
       }
       cx += iconW + 8;
 
+      if (hitRects && victimTxt) {
+        hitRects.push({
+          x: Math.round(cx - 2),
+          y: Math.round(y),
+          w: Math.round(vw + vBotExtra + 4),
+          h,
+          playerId: e.victimId,
+          name: victimTxt,
+          isBot: e.victimIsBot,
+        });
+      }
       ctx.fillStyle = e.victimTeam ? TEAM_COLORS[e.victimTeam] : '#e8eaee';
       ctx.fillText(victimTxt, cx, y + h / 2 + 0.5);
       cx += vw;
@@ -886,6 +959,33 @@ export class HUD {
       y += h + 5;
     }
     ctx.restore();
+
+    if (hitRects) {
+      this.syncKillFeedHitOverlay(hitRects);
+    }
+  }
+
+  private syncKillFeedHitOverlay(rects: KillFeedHitRect[]): void {
+    const key = rects.map((r) => `${r.x},${r.y},${r.w},${r.name}`).join('|');
+    if (key === this.lastKfHitKey) return;
+    this.lastKfHitKey = key;
+    this.kfHitLayerEl.innerHTML = '';
+    for (const r of rects) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'kf-hit-btn';
+      btn.title = `View ${r.name}'s Profile`;
+      btn.style.left = `${r.x}px`;
+      btn.style.top = `${r.y}px`;
+      btn.style.width = `${r.w}px`;
+      btn.style.height = `${r.h}px`;
+      btn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.onPlayerClick?.({ playerId: r.playerId, name: r.name, isBot: r.isBot });
+      });
+      this.kfHitLayerEl.appendChild(btn);
+    }
   }
 
   private drawBottomLeft(
@@ -1422,7 +1522,7 @@ export class HUD {
         const isMvp = mvp && p.id === mvp.id;
         const botPill = p.isBot ? ' <span class="bot-tag">BOT</span>' : '';
         return `<tr class="${isMe ? 'me' : ''}">
-          <td>${dot}${renderStyledNameHtml(p.name, p.isAdmin)}${botPill}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
+          <td>${dot}<span class="clickable-name" data-prof-pid="${p.id}" data-prof-name="${escapeHtml(p.name)}" data-prof-bot="${p.isBot ? '1' : '0'}" title="View Profile">${renderStyledNameHtml(p.name, p.isAdmin)}</span>${botPill}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
           ${isGunGame ? `<td class="num" style="color:#a3e635;font-weight:700;">${Math.min(totalTiers, p.gunTier + 1)}/${totalTiers}</td>` : ''}
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>
@@ -1517,7 +1617,7 @@ export class HUD {
         ${
           mvp
             ? `<div class="mvp-strip">
-                <div><span class="mvp-badge">MVP</span>${escapeHtml(mvp.name)}</div>
+                <div><span class="mvp-badge">MVP</span><span class="clickable-name" data-prof-pid="${mvp.id}" data-prof-name="${escapeHtml(mvp.name)}" data-prof-bot="${mvp.isBot ? '1' : '0'}" title="View Profile">${escapeHtml(mvp.name)}</span></div>
                 <div>${mvp.kills} K / ${mvp.deaths} D / ${mvp.headshots} HS</div>
               </div>`
             : ''
@@ -1559,6 +1659,18 @@ export class HUD {
         </div>
       </div>
     `;
+
+    wrap.querySelectorAll<HTMLElement>('[data-prof-name]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pid = el.dataset.profPid !== undefined ? Number(el.dataset.profPid) : undefined;
+        this.onPlayerClick?.({
+          playerId: Number.isFinite(pid) ? pid : undefined,
+          name: el.dataset.profName || '',
+          isBot: el.dataset.profBot === '1',
+        });
+      });
+    });
 
     const kitSel = wrap.querySelector<HTMLSelectElement>('#endKitSel');
     kitSel?.addEventListener('change', () => {

@@ -31,6 +31,7 @@ export interface SocialCallbacks {
   onRender: () => void;
   onUiSound: () => void;
   onAccountChanged: () => void;
+  onOpenPlayerProfile?: (target: { userId?: string; name: string; level?: number; statusLabel?: string }) => void;
 }
 
 export function formatTimePlayed(totalSec: number): string {
@@ -540,7 +541,7 @@ export class SocialPanel {
                 (req) => `<div class="friend-row">
                   <div class="friend-info">
                     <span class="chat-lv">[Lv.${req.level}]</span>
-                    <span class="friend-name">${esc(req.username)}</span>
+                    <span class="friend-name clickable-name" data-prof-uid="${esc(req.userId)}" data-prof-name="${esc(req.username)}" data-prof-lv="${req.level}" title="View Profile">${esc(req.username)}</span>
                   </div>
                   <div class="friend-actions">
                     <button class="mkt-btn buy" data-req-accept="${req.friendshipId}" data-req-uid="${req.userId}">Accept</button>
@@ -561,7 +562,7 @@ export class SocialPanel {
                 (req) => `<div class="friend-row">
                   <div class="friend-info">
                     <span class="chat-lv">[Lv.${req.level}]</span>
-                    <span class="friend-name">${esc(req.username)}</span>
+                    <span class="friend-name clickable-name" data-prof-uid="${esc(req.userId)}" data-prof-name="${esc(req.username)}" data-prof-lv="${req.level}" title="View Profile">${esc(req.username)}</span>
                   </div>
                   <button class="mkt-btn" data-req-decline="${req.friendshipId}">Cancel</button>
                 </div>`,
@@ -585,7 +586,7 @@ export class SocialPanel {
                 return `<div class="friend-row">
                   <div class="friend-info">
                     <span class="chat-lv">[Lv.${u.level}]</span>
-                    <span class="friend-name">${esc(u.username)}</span>
+                    <span class="friend-name clickable-name" data-prof-uid="${esc(u.userId)}" data-prof-name="${esc(u.username)}" data-prof-lv="${u.level}" title="View Profile">${esc(u.username)}</span>
                   </div>
                   ${btn}
                 </div>`;
@@ -607,7 +608,7 @@ export class SocialPanel {
                 <div class="friend-info">
                   <span class="presence-dot ${online ? 'online' : ''}" data-presence-uid="${f.userId}" title="${online ? 'Online' : 'Offline'}"></span>
                   <span class="chat-lv">[Lv.${f.level}]</span>
-                  <span class="friend-name">${esc(f.username)}</span>
+                  <span class="friend-name clickable-name" data-prof-uid="${esc(f.userId)}" data-prof-name="${esc(f.username)}" data-prof-lv="${f.level}" data-prof-status="${online ? 'ONLINE' : 'OFFLINE'}" title="View Profile">${esc(f.username)}</span>
                 </div>
                 <div class="friend-actions">
                   ${unread > 0 ? `<span class="unread-pill">${unread}</span>` : ''}
@@ -626,7 +627,7 @@ export class SocialPanel {
         <div class="dm-head">
           <div class="friend-info">
             <span class="presence-dot ${activeOnline ? 'online' : ''}" data-presence-uid="${activeFriend.userId}"></span>
-            <span style="font-weight:700;font-size:14px;">${esc(activeFriend.username)}</span>
+            <span class="clickable-name" data-prof-uid="${esc(activeFriend.userId)}" data-prof-name="${esc(activeFriend.username)}" data-prof-lv="${activeFriend.level}" data-prof-status="${activeOnline ? 'ONLINE' : 'OFFLINE'}" style="font-weight:700;font-size:14px;" title="View Profile">${esc(activeFriend.username)}</span>
             <span class="chat-lv">[Lv.${activeFriend.level}]</span>
           </div>
           <span class="mode-tag" style="color:${activeOnline ? '#4ade80' : '#94a3b8'}">${activeOnline ? 'ONLINE' : 'OFFLINE'}</span>
@@ -699,6 +700,20 @@ export class SocialPanel {
 
   bindEvents(root: HTMLElement, switchTab: (tab: 'profile' | 'friends') => void): void {
     this.activeRoot = root;
+
+    root.querySelectorAll<HTMLElement>('[data-prof-name]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const name = el.dataset.profName || '';
+        if (!name) return;
+        this.cb.onOpenPlayerProfile?.({
+          userId: el.dataset.profUid || undefined,
+          name,
+          level: el.dataset.profLv ? Number(el.dataset.profLv) : undefined,
+          statusLabel: el.dataset.profStatus || undefined,
+        });
+      });
+    });
 
     root.querySelectorAll<HTMLElement>('[data-social-act="open-auth"]').forEach((el) => {
       el.addEventListener('click', () => {

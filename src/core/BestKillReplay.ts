@@ -259,6 +259,7 @@ export class BestKillReplay {
   private skipHintEl: HTMLSpanElement;
   private badgeEl: HTMLDivElement;
   private onComplete: (() => void) | null = null;
+  onKillerClick: ((meta: PotgKillMeta) => void) | null = null;
 
   constructor(overlay: HTMLElement) {
     this.rootEl = document.createElement('div');
@@ -688,12 +689,24 @@ export class BestKillReplay {
     this.badgeEl.innerHTML = `
       <div class="potg-eyebrow">PLAY OF THE GAME</div>
       <div class="potg-killer-row">
-        <span class="potg-killer-name">${nameHtml}${botHtml}</span>
+        <span class="potg-killer-name clickable-name" data-potg-killer title="View Profile">${nameHtml}${botHtml}</span>
         <span class="potg-sep">•</span>
         <span class="potg-weapon">${escapeHtml(m.weaponLabel)}</span>
       </div>
       ${tagsHtml ? `<div class="potg-pills">${tagsHtml}</div>` : ''}
     `;
+    const killerEl = this.badgeEl.querySelector<HTMLElement>('[data-potg-killer]');
+    if (killerEl) {
+      killerEl.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onKillerClick?.(m);
+      });
+      killerEl.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+    }
     this.skipHintEl.textContent = isGamepad ? 'A / START TO SKIP' : 'SPACE / CLICK TO SKIP';
     this.progressFillEl.style.width = '0%';
     this.rootEl.classList.add('active');

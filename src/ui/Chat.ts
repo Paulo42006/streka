@@ -19,11 +19,12 @@ export interface ChatCallbacks {
   getPlayerLevel: () => number;
   isPlayerAdmin?: () => boolean;
   onTypingChange: (typing: boolean) => void;
+  onAuthorClick?: (msg: ChatMessage) => void;
   /** Phase 2 Socket.io seam: return true if server will broadcast the echo back. */
   onSend?: (msg: ChatMessage) => boolean | void;
 }
 
-const MAX_MESSAGES = 7;
+const MAX_MESSAGES = 96;
 
 export const BOT_KILL_REACTIONS = ['ns', 'nice shot', 'ow', 'wp', 'sheesh', 'clean', 'lucky lol'];
 export const BOT_GG_REACTIONS = ['gg', 'gg wp', 'good round', 'rematch!', 'ggs'];
@@ -35,6 +36,7 @@ export class Chat {
   private cb: ChatCallbacks;
   private messages: ChatMessage[] = [];
   private idleTimer = 0;
+  private userScrolledUp = false;
   typing = false;
   visible = false;
 
@@ -44,17 +46,51 @@ export class Chat {
     this.root.className = 'chat-box idle';
     this.root.innerHTML = `
       <div class="chat-list"></div>
-      <input class="chat-input" type="text" maxlength="90" placeholder="Press Enter or Y to chat..." />
+      <input class="chat-input" type="text" maxlength="90" placeholder="Press Enter to send • Wheel to scroll history" />
     `;
     this.listEl = this.root.querySelector('.chat-list') as HTMLDivElement;
     this.inputEl = this.root.querySelector('.chat-input') as HTMLInputElement;
     overlay.appendChild(this.root);
+
+    // Mouse-wheel scrolling through full chat history while chat is open without triggering canvas weapon switch
+    this.root.addEventListener(
+      'wheel',
+      (e) => {
+        if (!this.typing) return;
+        e.stopPropagation();
+        e.preventDefault();
+        this.listEl.scrollTop += e.deltaY;
+        this.updateScrollStickiness();
+      },
+      { passive: false },
+    );
+
+    this.listEl.addEventListener('scroll', () => {
+      if (this.typing) this.updateScrollStickiness();
+    });
+
+    // Keep chat input focused when clicking scrollbar/messages, and open profile when clicking a sender name
+    this.listEl.addEventListener('mousedown', (e) => {
+      if (!this.typing) return;
+      const target = e.target as HTMLElement | null;
+      const authorEl = target?.closest<HTMLElement>('[data-chat-author-idx]');
+      e.preventDefault();
+      e.stopPropagation();
+      if (authorEl) {
+        const idx = Number(authorEl.dataset.chatAuthorIdx);
+        const msg = Number.isInteger(idx) ? this.messages[idx] : undefined;
+        if (msg && !msg.system) {
+          this.cb.onAuthorClick?.(msg);
+        }
+      }
+    });
 
     this.inputEl.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.code === 'Enter') {
         const text = this.inputEl.value.trim();
         this.inputEl.value = '';
+        this.userScrolledUp = false;
         this.setTyping(false);
         if (text) {
           const isAdmin = Boolean(this.cb.isPlayerAdmin?.());
@@ -81,6 +117,11 @@ export class Chat {
     this.setVisible(false);
   }
 
+  private updateScrollStickiness(): void {
+    const distFromBottom = this.listEl.scrollHeight - this.listEl.scrollTop - this.listEl.clientHeight;
+    this.userScrolledUp = distFromBottom > 18;
+  }
+
   setVisible(show: boolean): void {
     this.visible = show;
     this.root.style.display = show ? 'flex' : 'none';
@@ -89,8 +130,12 @@ export class Chat {
 
   openInput(): void {
     if (!this.visible) return;
+    this.userScrolledUp = false;
     this.setTyping(true);
     this.inputEl.focus();
+    requestAnimationFrame(() => {
+      this.listEl.scrollTop = this.listEl.scrollHeight;
+    });
   }
 
   private setTyping(active: boolean): void {
@@ -101,17 +146,26 @@ export class Chat {
       this.idleTimer = 0;
       this.root.classList.remove('idle');
     } else {
+      this.userScrolledUp = false;
       this.inputEl.blur();
+      this.listEl.scrollTop = this.listEl.scrollHeight;
     }
     this.cb.onTypingChange(active);
   }
 
   push(msg: ChatMessage): void {
+    const preserveScroll = this.typing && this.userScrolledUp;
+    const prevScrollTop = this.listEl.scrollTop;
+    const prevScrollHeight = this.listEl.scrollHeight;
+    let shifted = false;
     this.messages.push(msg);
-    if (this.messages.length > MAX_MESSAGES) this.messages.shift();
+    if (this.messages.length > MAX_MESSAGES) {
+      this.messages.shift();
+      shifted = true;
+    }
     this.idleTimer = 0;
     this.root.classList.remove('idle');
-    this.render();
+    this.render(preserveScroll, prevScrollTop, prevScrollHeight, shifted);
   }
 
   update(dt: number): void {
@@ -122,24 +176,35 @@ export class Chat {
 
   clear(): void {
     this.messages.length = 0;
-    this.render();
+    this.userScrolledUp = false;
+    this.render(false, 0, 0, false);
   }
 
-  private render(): void {
+  private render(preserveScroll = false, prevScrollTop = 0, prevScrollHeight = 0, shifted = false): void {
     this.listEl.innerHTML = this.messages
-      .map((m) => {
+      .map((m, idx) => {
         if (m.system) {
           return `<div class="chat-line sys">${escapeHtml(m.text)}</div>`;
         }
         const col = m.color ?? '#cbd5e1';
         const botPill = m.isBot ? `<span class="bot-tag">BOT</span>` : '';
-        const authorHtml = m.isAdmin
-          ? `${renderStyledNameHtml(m.author, true)}:`
-          : `<span class="chat-author" style="color:${col}">${escapeHtml(m.author)}</span>${botPill}<span class="chat-author" style="color:${col}">:</span>`;
+        const nameInner = m.isAdmin
+          ? renderStyledNameHtml(m.author, true)
+          : `<span class="chat-author" style="color:${col}">${escapeHtml(m.author)}</span>`;
+        const authorHtml = `<span class="chat-author-click clickable-name" data-chat-author-idx="${idx}" title="View Profile">${nameInner}</span>${botPill}<span class="chat-author" style="color:${col}">:</span>`;
         return `<div class="chat-line"><span class="chat-lv">[Lv. ${m.level}]</span> ${authorHtml} <span class="chat-text">${escapeHtml(m.text)}</span></div>`;
       })
       .join('');
-    this.listEl.scrollTop = this.listEl.scrollHeight;
+    if (preserveScroll) {
+      if (shifted) {
+        const delta = this.listEl.scrollHeight - prevScrollHeight;
+        this.listEl.scrollTop = Math.max(0, prevScrollTop + delta);
+      } else {
+        this.listEl.scrollTop = prevScrollTop;
+      }
+    } else {
+      this.listEl.scrollTop = this.listEl.scrollHeight;
+    }
   }
 
   destroy(): void {

@@ -35,8 +35,9 @@ import { SessionTracker } from '../services/analytics';
 import { flushCloudProfileSync, syncCareerStatsToCloud } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
 import { Chat } from '../ui/Chat';
-import { HUD, type CoinBreakdown } from '../ui/HUD';
+import { HUD, type CoinBreakdown, type HudPlayerClickInfo } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
+import { ProfileModal } from '../ui/ProfileModal';
 import { AudioSys } from './Audio';
 import { BestKillReplay } from './BestKillReplay';
 import { Camera } from './Camera';
@@ -163,6 +164,7 @@ export class Game {
   private potg: BestKillReplay;
   private lastRawDt = FIXED_DT;
   private menu: Menu;
+  private profileModal: ProfileModal;
   private adminPanel: AdminPanel;
   private tracker: SessionTracker;
   private telemetryTimer = 0;
@@ -270,6 +272,10 @@ export class Game {
       this.gamepad.notifyKbmActivity();
     };
     this.input.onEscape = () => {
+      if (this.profileModal?.isOpen) {
+        this.profileModal.close();
+        return;
+      }
       if (this.adminPanel?.isOpen) {
         this.adminPanel.close();
         return;
@@ -316,14 +322,31 @@ export class Game {
       this.audio.unlock();
       this.toLobby();
     };
+    this.hud.onPlayerClick = (info) => {
+      this.openMatchPlayerProfile(info);
+    };
+    this.potg.onKillerClick = (meta) => {
+      this.openMatchPlayerProfile({
+        playerId: meta.killerId,
+        name: meta.killerName,
+        isBot: meta.killerIsBot,
+        isAdmin: meta.killerIsAdmin,
+      });
+    };
     this.chat = new Chat(overlay, {
       getPlayerName: () => this.profile.data.name || 'Player_1',
       getPlayerLevel: () => this.profile.level,
       isPlayerAdmin: () => this.menu.isAdmin(),
-      onTypingChange: (typing) => {
-        if (this.state === 'playing') {
-          this.input.enabled = !typing && !this.adminPanel?.isOpen;
-        }
+      onTypingChange: () => {
+        this.syncInteractiveUiState();
+      },
+      onAuthorClick: (msg) => {
+        this.openMatchPlayerProfile({
+          name: msg.author,
+          isBot: msg.isBot,
+          level: msg.level,
+          isAdmin: msg.isAdmin,
+        });
       },
       onSend: (msg) => {
         if (this.net.inRoom) {
@@ -375,6 +398,24 @@ export class Game {
         if (!this.menu.isAdmin() && this.adminPanel.isOpen) {
           this.adminPanel.close();
         }
+      },
+      onOpenPlayerProfile: (target) => {
+        this.profileModal.open(target);
+      },
+    });
+
+    this.profileModal = new ProfileModal(overlay, {
+      profile: this.profile,
+      net: this.net,
+      getFriendships: () => this.menu.getFriendships(),
+      isUserOnline: (uid) => this.menu.isUserOnline(uid),
+      refreshFriends: () => this.menu.refreshFriends(),
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onOpenChange: () => {
+        this.syncInteractiveUiState();
       },
     });
 
@@ -619,12 +660,14 @@ export class Game {
       if (e.code === 'Tab') {
         this.tabHeld = false;
         this.hud.setTabBoard(false);
+        this.syncInteractiveUiState();
       }
     });
     window.addEventListener('blur', () => {
       if (this.tabHeld) {
         this.tabHeld = false;
         this.hud.setTabBoard(false);
+        this.syncInteractiveUiState();
       }
     });
     window.addEventListener('keydown', (e) => {
@@ -635,7 +678,7 @@ export class Game {
         this.adminPanel.toggle();
         return;
       }
-      if (isEditableTarget(e.target) || this.chat.typing || this.adminPanel.isOpen) return;
+      if (isEditableTarget(e.target) || this.chat.typing || this.adminPanel.isOpen || this.profileModal.isOpen) return;
       if (e.code === 'Tab' && this.state === 'playing') {
         e.preventDefault();
         if (!this.tabHeld) {
@@ -650,6 +693,7 @@ export class Game {
             this.netRole === 'offline' ? 'local' : this.net.transportMode,
             this.netRole === 'host',
           );
+          this.syncInteractiveUiState();
         }
         return;
       }
@@ -821,6 +865,7 @@ export class Game {
     this.bgWorker?.terminate();
     this.bgWorker = null;
     this.adminPanel.close();
+    this.profileModal.close();
     this.resetMatchAnnouncerState();
     this.tracker.destroy();
     this.net.destroy();
@@ -870,6 +915,65 @@ export class Game {
   /** True strictly when the local user is an active fighter (not spectating or ghost-spectating). */
   private get isActiveLocalPlayer(): boolean {
     return this.localId >= 0 && !this.isSpectating && !this.isGhostSpectating;
+  }
+
+  private syncInteractiveUiState(): void {
+    const uiOpen = Boolean(this.chat?.typing || this.adminPanel?.isOpen || this.profileModal?.isOpen);
+    const cursorUnlocked = uiOpen || this.tabHeld || this.gpTabHeld || this.world?.match.phase === 'ended';
+    if (this.state === 'playing' && this.world?.match.phase !== 'ended') {
+      this.input.enabled = !uiOpen && !this.isSpectating;
+      this.canvas.classList.toggle('playing', !cursorUnlocked && !this.isSpectating);
+    }
+    this.hud?.setKillFeedInteractive(this.state === 'playing' && cursorUnlocked);
+  }
+
+  private openMatchPlayerProfile(info: HudPlayerClickInfo & { level?: number; isAdmin?: boolean }): void {
+    const cleanName = info.name.trim();
+    if (!cleanName || cleanName === 'LAVA' || cleanName === 'SYSTEM') return;
+
+    // If opened from TAB scoreboard, release TAB cleanly so player can read the profile comfortably
+    if (this.tabHeld) {
+      this.tabHeld = false;
+      this.hud.setTabBoard(false);
+    }
+
+    const pl =
+      info.playerId !== undefined && info.playerId >= 0
+        ? this.world.get(info.playerId)
+        : this.world.players.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+
+    const isSelf = Boolean(pl && pl.id === this.localId && !this.isSpectating && !this.isGhostSpectating);
+    const isBot = pl ? pl.isBot : Boolean(info.isBot);
+    const botCtrl = pl && pl.isBot ? this.bots.find((b) => b.id === pl.id) : undefined;
+    const lv = pl
+      ? pl.id === this.localId
+        ? this.profile.level
+        : this.playerLevels.get(pl.id) ?? info.level ?? 1
+      : info.level;
+
+    this.profileModal.open({
+      name: pl?.name ?? cleanName,
+      level: lv,
+      isBot,
+      isAdmin: pl ? pl.isAdmin : Boolean(info.isAdmin),
+      isSelf,
+      skin: pl ? { ...pl.skin } : undefined,
+      statusLabel:
+        this.state === 'playing' && !isBot
+          ? `IN MATCH • ${this.world.mode.toUpperCase()}`
+          : undefined,
+      botPersonality: botCtrl?.personality,
+      matchStats: pl
+        ? {
+            kills: pl.kills,
+            deaths: pl.deaths,
+            headshots: pl.headshots,
+            streak: Math.max(pl.killStreak, this.playerStreaks.get(pl.id) ?? 0),
+            weaponName: pl.weapons[0]?.def.name ?? WEAPONS[pl.kit.primary]?.name ?? pl.kit.name,
+            kitName: pl.kit.name,
+          }
+        : undefined,
+    });
   }
 
   private getBotLevel(botId: number): number {
@@ -1426,8 +1530,10 @@ export class Game {
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
+    this.hud.setKillFeedInteractive(false);
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
+    this.profileModal.close();
     this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
@@ -1501,8 +1607,10 @@ export class Game {
     this.chat.setVisible(false);
     this.hud.setDeathTint(false);
     this.hud.setTabBoard(false);
+    this.hud.setKillFeedInteractive(false);
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
+    this.profileModal.close();
     this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
@@ -2693,9 +2801,11 @@ export class Game {
             }
           }
           this.hud.pushKill({
+            killerId: killer ? killer.id : -1,
             killer: killer ? killer.name : 'LAVA',
             killerTeam: killer ? killer.team : 0,
             killerIsBot: Boolean(killer?.isBot),
+            victimId: victim.id,
             victim: victim.name,
             victimTeam: victim.team,
             victimIsBot: Boolean(victim.isBot),
