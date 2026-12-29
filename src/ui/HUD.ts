@@ -1,6 +1,6 @@
 import type { GamepadGlyphs, InputMode } from '../core/GamepadInput';
 import type { MatchResult } from '../core/Match';
-import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type MapId, type PlayableMapId, type TeamId } from '../core/types';
+import { TEAM_COLORS, clamp, type BotDifficulty, type GameMode, type KillCause, type KitId, type MapId, type PlayableMapId, type TeamId } from '../core/types';
 import type { World } from '../core/World';
 import { KITS } from '../data/kits';
 import { ROLL_CD, computeWeaponSpread, type Stickman } from '../entities/Stickman';
@@ -67,6 +67,8 @@ export interface CoinBreakdown {
   spectated?: boolean;
   invalidReason?: string;
   isBotOnly?: boolean;
+  botDifficulty?: BotDifficulty;
+  rewardMult?: number;
   activeSec: number;
   timeCoins: number;
   kills: number;
@@ -695,7 +697,7 @@ export class HUD {
       if (spectateName) {
         ctx.font = '600 12px "JetBrains Mono", monospace';
         ctx.fillStyle = '#e5e7eb';
-        ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : 'A / D or ← →'})`, cssW / 2, cssH - 42);
+        ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : '← / →'})`, cssW / 2, cssH - 42);
       }
       ctx.restore();
     } else if (!local && spectateName) {
@@ -708,7 +710,7 @@ export class HUD {
       ctx.strokeRect(cssW / 2 - 190, cssH - 96, 380, 32);
       ctx.font = '700 12.5px "JetBrains Mono", monospace';
       ctx.fillStyle = '#fde68a';
-      ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : 'A / D or ← →'})`, cssW / 2, cssH - 80);
+      ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : '← / →'})`, cssW / 2, cssH - 80);
       ctx.restore();
     }
 
@@ -1563,12 +1565,18 @@ export class HUD {
             ? 'DEATHMATCH'
             : 'LAST MAN STANDING';
 
+    const diffBadgeHtml =
+      coins.botDifficulty && coins.rewardMult !== undefined
+        ? `<span class="end-diff-badge diff-${coins.botDifficulty}" title="Match XP &amp; Strekas scaled by Bot Difficulty">${coins.botDifficulty.toUpperCase()} ${coins.rewardMult}×</span>`
+        : '';
+
     const breakdownHtml = coins.spectated
       ? `<div class="coin-breakdown">
           <span style="color:#94a3b8;">SPECTATED — 0 match rewards (you will auto-join as a player next match)</span>
           <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} +0 STREKAS</span>
         </div>`
       : `<div class="coin-breakdown">
+          ${diffBadgeHtml}
           <span>Time Played (${coins.activeSec}s) <b>+${coins.timeCoins}</b></span>
           <span>Kills (${coins.kills}) <b>+${coins.killCoins}</b></span>
           <span>Headshots (${coins.headshots}) <b>+${coins.headshotCoins}</b></span>
@@ -1584,7 +1592,7 @@ export class HUD {
           coins.invalidReason
             ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11.5px;color:#fbbf24;text-align:center;">${escapeHtml(coins.invalidReason)}</div>`
             : coins.isBotOnly
-              ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% Strekas • Full XP &amp; Daily Mission progress • Play PvP for full Strekas &amp; Win Bonus)</div>`
+              ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (${coins.botDifficulty ? `${coins.botDifficulty.toUpperCase()} ${coins.rewardMult}× XP &amp; Strekas` : '50% Strekas'} • Daily Mission progress intact • Play PvP for full Strekas &amp; Win Bonus)</div>`
               : ''
         }`;
 

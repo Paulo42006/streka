@@ -331,9 +331,9 @@ export class Stickman implements Body {
     return { x: s.x + Math.cos(this.aim) * len, y: s.y + Math.sin(this.aim) * len };
   }
 
-  /** Weapon is holstered while climbing a wall/ladder unless anchored to shoot. */
+  /** Weapons remain unholstered on both ladders and walls for full 360° aiming & shooting while climbing. */
   get holstered(): boolean {
-    return (this.onWall !== 0 || this.onLadder) && this.wallAnchorT <= 0;
+    return false;
   }
 
   canFire(): boolean {
@@ -520,8 +520,7 @@ export class Stickman implements Body {
         emit({ type: 'jump', id: this.id, double: false });
       } else if (this.onLadder && ladder) {
         const cx = ladder.x + ladder.w / 2;
-        const anchored = this.wallAnchorT > 0;
-        this.vy = anchored ? 0 : cmd.up ? -LADDER_SPEED : cmd.down ? LADDER_SPEED : 0;
+        this.vy = cmd.up ? -LADDER_SPEED : cmd.down ? LADDER_SPEED : 0;
         this.vx = moveDir === 0 ? (cx - this.x) * 12 : moveDir * 60;
         if (this.vy !== 0) this.climbPhase += dt * 14;
         this.jumpsUsed = 0;
@@ -535,10 +534,9 @@ export class Stickman implements Body {
         }
       } else if (this.onWall !== 0) {
         const dir = this.onWall;
-        const anchored = this.wallAnchorT > 0;
         const upper = probeWall(this, dir, solids, false, 0, this.h - 14);
         this.jumpCut = true;
-        if (cmd.up && !anchored && !upper) {
+        if (cmd.up && !upper) {
           // mantle over the top of the wall
           this.vy = -560;
           this.vx = dir * 170;
@@ -548,7 +546,7 @@ export class Stickman implements Body {
           this.wallJumpLock = 0.14;
           this.wallJumpLockDir = -dir;
         } else {
-          this.vy = anchored ? 0 : cmd.up ? -CLIMB_SPEED : cmd.down ? CLIMB_SPEED * 1.4 : 0;
+          this.vy = cmd.up ? -CLIMB_SPEED : cmd.down ? CLIMB_SPEED * 1.4 : 0;
           this.vx = dir * 40;
           if (this.vy !== 0) this.climbPhase += dt * 12;
         }
@@ -986,28 +984,55 @@ export function computePose(p: PoseInput): Pose {
     const footL = v(x + reachX * 0.8 - (d === 0 ? 5 : 0), y - 4 - 7 * Math.max(0, c));
     const footR = v(x + reachX * 0.8 + (d === 0 ? 5 : 0), y - 11 + 7 * Math.min(0, c));
     const kneeBend = d !== 0 ? -d : 1;
+    const armBend = Math.cos(p.aim) >= 0 ? 1 : -1;
     let handF: Vec2;
     let handB: Vec2;
     let showGun = false;
     let gun = shoulder;
     let gunAngle = p.aim;
+
     if (p.holster) {
       handF = v(x + reachX - (d === 0 ? 6 : 0), y - 61 - 5 * c);
       handB = v(x + reachX + (d === 0 ? 6 : 0), y - 55 + 5 * c);
+    } else if (p.heldGrenade) {
+      // One hand holds ladder rung while the other cocks back the grenade
+      handB = v(x + reachX - (d === 0 ? f * 5 : 0), y - 56 + 5 * c);
+      handF = v(shoulder.x - dir.x * 5 - f * 5, shoulder.y - 7 - dir.y * 3);
+      gun = handF;
+    } else if (def.kind === 'knife') {
+      handB = v(x + reachX - (d === 0 ? f * 5 : 0), y - 56 + 5 * c);
+      if (p.slash >= 0) {
+        const e = 1 - Math.pow(1 - p.slash, 3);
+        const sa = p.aim + (-1.7 + 3.2 * e) * armBend;
+        handF = v(shoulder.x + Math.cos(sa) * 20, shoulder.y + Math.sin(sa) * 20);
+        gunAngle = sa;
+      } else {
+        handF = v(shoulder.x + dir.x * 14, shoulder.y + dir.y * 14 + 2);
+        gunAngle = p.aim - 0.5 * armBend;
+      }
+      gun = handF;
+      showGun = true;
     } else {
-      handB = v(x + reachX - (d === 0 ? 6 : 0), y - 58);
-      gun = v(shoulder.x + dir.x * 16, shoulder.y + dir.y * 16);
+      // Back arm grips & climbs the wall/ladder while front arm aims & fires 360° cleanly aligned with muzzle()
+      handB = v(x + reachX - (d === 0 ? f * 5 : 0), y - 56 + 5 * c);
+      let grip = def.grip - p.recoil * 4;
+      let ang = p.aim - p.recoil * 0.14 * armBend;
+      if (p.reload >= 0) {
+        ang = p.aim - Math.sin(p.reload * Math.PI) * 0.6 * armBend;
+        grip = def.grip - 3;
+      }
+      if (p.switching > 0) ang = p.aim + p.switching * 1.2 * armBend;
+      gunAngle = ang;
+      gun = v(shoulder.x + Math.cos(ang) * grip, shoulder.y + Math.sin(ang) * grip);
       handF = gun;
       showGun = true;
-      gunAngle = p.aim - p.recoil * 0.12 * Math.sign(dir.x || 1);
     }
-    const bendArm = Math.cos(p.aim) >= 0 ? 1 : -1;
     return {
       head,
       neck,
       hip,
       shoulder,
-      elbowF: ik(shoulder, reach(shoulder, handF, 21.5), 11, 11, showGun ? bendArm : -side),
+      elbowF: ik(shoulder, reach(shoulder, handF, 21.5), 11, 11, showGun ? armBend : -side),
       handF: reach(shoulder, handF, 21.5),
       elbowB: ik(shoulder, reach(shoulder, handB, 21.5), 11, 11, -side),
       handB: reach(shoulder, handB, 21.5),
@@ -1015,12 +1040,14 @@ export function computePose(p: PoseInput): Pose {
       footL,
       kneeR: ik(hip, footR, 13, 13, kneeBend),
       footR,
-      facing: side,
+      facing: f,
       showGun,
       gun,
       gunAngle,
       weapon: p.weapon,
+      heldGrenade: p.heldGrenade,
       vx: p.vx,
+      vy: p.vy,
       time: p.time,
     };
   }

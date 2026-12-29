@@ -734,10 +734,6 @@ export class World {
       return;
     }
 
-    if ((cmd.fire || cmd.firePressed) && (p.onWall !== 0 || p.onLadder) && !p.rolling) {
-      if (p.holstered) p.switchT = Math.max(p.switchT, 0.12);
-      p.wallAnchorT = 0.45;
-    }
     if (!p.canFire()) return;
 
     const w = p.weapon;
@@ -774,7 +770,6 @@ export class World {
       }
       p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
       p.recoil = computeShotRecoil(p);
-      if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
       const m = p.muzzle();
       this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
       if (w.ammo === 0 && !d.powerWeapon && w.startReload()) this.emit({ type: 'reload', id: p.id });
@@ -982,11 +977,6 @@ export class World {
       return;
     }
 
-    // anchoring on wall / ladder to draw and shoot
-    if ((cmd.fire || cmd.firePressed) && (p.onWall !== 0 || p.onLadder) && !p.rolling) {
-      if (p.holstered) p.switchT = Math.max(p.switchT, 0.12);
-      p.wallAnchorT = 0.45;
-    }
     if (!p.canFire()) return;
     const w = p.weapon;
     if (w.isMelee) {
@@ -1025,7 +1015,6 @@ export class World {
     }
     p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
     p.recoil = computeShotRecoil(p);
-    if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
     const m = p.muzzle();
     if (d.id === 'rpg') {
       // Heavy rocket launch shoulder recoil kickback

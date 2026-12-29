@@ -47,7 +47,7 @@ import { Camera } from './Camera';
 import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
 import { pointInSolid, raycast } from './Physics';
-import { clamp, emptyCommand, pick, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
+import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
 
 type AppState = 'menu' | 'playing' | 'paused';
@@ -72,6 +72,11 @@ const COIN_TIME_PER_30S = 1;
 const COIN_TIME_MAX = 4;
 const BOT_ONLY_MULT = 0.5;
 const MIN_VALID_MATCH_SEC = 15;
+const BOT_DIFF_REWARD_MULT: Record<BotDifficulty, number> = {
+  easy: 0.5,
+  normal: 1.0,
+  hard: 1.35,
+};
 
 const XP_MATCH_COMPLETE = 80;
 const XP_KILL = 35;
@@ -188,6 +193,7 @@ export class Game {
   private pickupXp = 0;
   private matchMultiKills = 0;
   private activePlaySec = 0;
+  private matchBotDifficulty: BotDifficulty = 'normal';
   private matchNukes = 0;
   private flushedKills = 0;
   private flushedDeaths = 0;
@@ -733,12 +739,12 @@ export class Game {
         this.chat.openInput();
         return;
       }
-      // A/D and Left/Right arrows cycle spectated player while dead or in pure spectator mode (no left/right-click cycling)
+      // Strictly Left/Right arrow keys cycle spectated player while dead or in pure spectator mode (no A/D, clicks, or scroll)
       const local = this.world.get(this.localId);
       const canSpectate = (!local && this.netRole !== 'offline') || (!!local && !local.alive && this.world.match.phase === 'live');
       if (this.state === 'playing' && canSpectate) {
-        if (e.code === 'ArrowRight' || e.code === 'KeyD') this.cycleSpectate(1);
-        else if (e.code === 'ArrowLeft' || e.code === 'KeyA') this.cycleSpectate(-1);
+        if (e.code === 'ArrowRight') this.cycleSpectate(1);
+        else if (e.code === 'ArrowLeft') this.cycleSpectate(-1);
       }
       // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [M] respawn bots ([N] is reserved for Tactical Nuke)
       if (this.state === 'playing' && this.map.id === 'sandbox') {
@@ -1075,6 +1081,7 @@ export class Game {
     const names = [...BOT_NAMES].sort(() => Math.random() - 0.5);
     const personalities = createShuffledPersonalities();
     const diff = this.profile.data.botDifficulty ?? 'normal';
+    this.matchBotDifficulty = diff;
     const botKitPool = KITS;
     this.botChat.reset();
     this.botMultiKill.clear();
@@ -1299,6 +1306,7 @@ export class Game {
     const botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
     const botPersonalities = createShuffledPersonalities();
     const diff = this.profile.data.botDifficulty ?? 'normal';
+    this.matchBotDifficulty = diff;
     this.botChat.reset();
     this.botMultiKill.clear();
     let botIdx = 0;
@@ -2578,6 +2586,28 @@ export class Game {
     return !this.world.players.some((p) => !p.isBot && p.id !== this.localId);
   }
 
+  /**
+   * Computes bot-difficulty XP & Strekas scaling:
+   * - Offline / solo bot-only matches (and host-run bot-heavy online rooms where bots outnumber other humans):
+   *   EASY = 0.5×, NORMAL = 1.0×, HARD = 1.35×.
+   * - Pure human-vs-human or human-majority online PvP lobbies: always 1.0× (never penalizes PvP!).
+   */
+  private getBotDifficultyRewardInfo(): { applied: boolean; difficulty?: BotDifficulty; mult: number } {
+    let otherHumans = 0;
+    let botCount = 0;
+    for (const p of this.world.players) {
+      if (p.id === this.localId) continue;
+      if (p.isBot) botCount++;
+      else otherHumans++;
+    }
+    if (botCount === 0) return { applied: false, mult: 1 };
+    const isBotOnly = otherHumans === 0;
+    const isHostBotHeavy = this.netRole === 'host' && botCount > otherHumans + 1;
+    if (!isBotOnly && !isHostBotHeavy) return { applied: false, mult: 1 };
+    const difficulty = this.matchBotDifficulty ?? this.profile.data.botDifficulty ?? 'normal';
+    return { applied: true, difficulty, mult: BOT_DIFF_REWARD_MULT[difficulty] };
+  }
+
   /** Records live Daily Mission progress for the local active player (bot kills & solo matches count). */
   private advanceMission(metric: MissionMetric, delta = 1): void {
     if (delta <= 0) return;
@@ -2615,6 +2645,8 @@ export class Game {
     const totalFighters = this.world.players.length;
     const isBotOnly = this.isBotOnlyMatch();
     const combatMult = isBotOnly ? BOT_ONLY_MULT : 1;
+    const diffInfo = this.getBotDifficultyRewardInfo();
+    const diffMult = diffInfo.mult;
 
     const tooFewFighters = totalFighters < 2 || Boolean(res.invalidMatch);
     const tooShort = activeSec < MIN_VALID_MATCH_SEC;
@@ -2628,11 +2660,11 @@ export class Game {
 
     // 1. Minimal time-based participation: 1 Streka per 30 full active seconds (capped at 4 for 120s)
     const timeBlocks = isValidMatch ? Math.min(COIN_TIME_MAX, Math.floor(activeSec / 30)) : 0;
-    const timeCoins = timeBlocks * COIN_TIME_PER_30S;
+    const timeCoins = Math.round(timeBlocks * COIN_TIME_PER_30S * diffMult);
 
     // 2. Skill-based combat payouts (blocked entirely when < 2 fighters)
-    const killCoins = tooFewFighters ? 0 : Math.round(kills * COIN_KILL * combatMult);
-    const headshotCoins = tooFewFighters ? 0 : Math.round(headshots * COIN_HS * combatMult);
+    const killCoins = tooFewFighters ? 0 : Math.round(kills * COIN_KILL * combatMult * diffMult);
+    const headshotCoins = tooFewFighters ? 0 : Math.round(headshots * COIN_HS * combatMult * diffMult);
 
     // 3. Tiered K/D performance bonus (valid match + at least 3 kills + positive K/D >= 1.5)
     let baseKdCoins = 0;
@@ -2649,25 +2681,25 @@ export class Game {
         baseKdXp = 45;
       }
     }
-    const kdBonus = Math.round(baseKdCoins * combatMult);
+    const kdBonus = Math.round(baseKdCoins * combatMult * diffMult);
 
-    // 4. Modest conditional win Strekas (online PvP only), while XP counts FULL in both PvP & bot matches
-    const winBonus = won && !isBotOnly ? COIN_WIN_PVP : 0;
+    // 4. Modest conditional win Strekas (online PvP only); XP & Strekas scale by bot difficulty when playing bots
+    const winBonus = won && !isBotOnly ? Math.round(COIN_WIN_PVP * diffMult) : 0;
     const baseMatchXp = isValidMatch ? XP_MATCH_COMPLETE : 0;
     const winXp = won ? XP_WIN : 0;
     const multiKillXp = this.matchMultiKills * XP_MULTIKILL;
 
     const total = tooFewFighters ? 0 : timeCoins + killCoins + headshotCoins + kdBonus + winBonus;
-    const xpEarned = tooFewFighters
-      ? 0
-      : baseMatchXp +
-        kills * XP_KILL +
-        headshots * XP_HS +
-        multiKillXp +
-        baseKdXp +
-        winXp +
-        timeBlocks * XP_TIME_PER_30S +
-        this.pickupXp;
+    const rawXp =
+      baseMatchXp +
+      kills * XP_KILL +
+      headshots * XP_HS +
+      multiKillXp +
+      baseKdXp +
+      winXp +
+      timeBlocks * XP_TIME_PER_30S +
+      this.pickupXp;
+    const xpEarned = tooFewFighters ? 0 : Math.round(rawXp * diffMult);
 
     let newLevel = this.profile.level;
     let levelsGained = 0;
@@ -2724,6 +2756,8 @@ export class Game {
     return {
       invalidReason,
       isBotOnly,
+      botDifficulty: diffInfo.applied ? diffInfo.difficulty : undefined,
+      rewardMult: diffInfo.applied ? diffInfo.mult : undefined,
       activeSec,
       timeCoins,
       kills,
@@ -2940,7 +2974,8 @@ export class Game {
           if (e.headshot) this.audio.hit(true, 0.9);
           this.camera.shake(e.headshot ? 0.36 : 0.28);
           this.hitstop = Math.max(this.hitstop, e.headshot ? 0.062 : 0.03);
-          const popMult = this.isBotOnlyMatch() ? BOT_ONLY_MULT : 1;
+          const popDiff = this.getBotDifficultyRewardInfo().mult;
+          const popMult = (this.isBotOnlyMatch() ? BOT_ONLY_MULT : 1) * popDiff;
           const popKill = Math.round(COIN_KILL * popMult);
           const popHs = Math.round((COIN_KILL + COIN_HS) * popMult);
           this.particles.text(
