@@ -88,10 +88,10 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     grip: 16, fore: 0, muzzle: 17, moveMult: 1.07, shake: 0.07,
   },
   shotgun: {
-    ...base, id: 'shotgun', name: 'Tactical Shotgun', kind: 'shotgun', damage: 15, headMult: 1.6, interval: 0.8,
-    mag: 6, reserve: 30, reload: 2.1, draw: 0.4, spread: 0.146, moveSpread: 0.025, bloom: 0, maxBloom: 0, pellets: 8,
-    speed: 2300, range: 460, falloffStart: 130, falloffEnd: 440, falloffMin: 0.22, knockback: 30, killForce: 1400,
-    grip: 9, fore: 15, muzzle: 33, moveMult: 0.87, shake: 0.4,
+    ...base, id: 'shotgun', name: 'Tactical Shotgun', kind: 'shotgun', damage: 16, headMult: 1.6, interval: 0.72,
+    mag: 6, reserve: 30, reload: 2.1, draw: 0.4, spread: 0.124, moveSpread: 0.02, bloom: 0, maxBloom: 0, pellets: 8,
+    speed: 2300, range: 540, falloffStart: 180, falloffEnd: 520, falloffMin: 0.3, knockback: 30, killForce: 1400,
+    grip: 9, fore: 15, muzzle: 33, moveMult: 0.96, shake: 0.4,
   },
   revolver: {
     ...base, id: 'revolver', name: 'Heavy Revolver', kind: 'pistol', damage: 55, headMult: 2, interval: 0.42,

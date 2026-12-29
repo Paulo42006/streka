@@ -76,6 +76,9 @@ const MAX_LAG_COMP_SEC = 0.18;
 const NOOP_EMIT = (_e: GameEvent): void => {};
 /** Shared ballistic physics & bounce rules for hand-thrown Frag grenades and `gl` 40mm grenades. */
 const GRENADE_GRAVITY = 920;
+// Modest, skill-rewarding swept collision thickness & headshot edge forgiveness for Bolt-Action Sniper only
+const SNIPER_HEAD_FORGIVENESS = 3.0; // px added to 8.5 px head radius -> 11.5 px (upper neck/head graze)
+const SNIPER_BODY_RADIUS = 2.0; // px added to body rect padding (x-2, y-2, w+4, h+4)
 const GRENADE_BOUNCE_VX = 0.56;
 const GRENADE_BOUNCE_VY = 0.48;
 const GRENADE_MAX_BOUNCES = 1;
@@ -776,18 +779,28 @@ export class World {
       const wall = raycast(solids, x0, y0, x1, y1);
       let bestT = wall ? wall.t : 1;
       let hitBody = false;
+      const isSniperCos = pr.weaponId === 'sniper';
       for (const s of this.players) {
         if (!s.alive || s.id === pr.ownerId) continue;
         if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === pr.team) continue;
         const hd = s.head();
         if (hd) {
-          const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
+          const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r + (isSniperCos ? SNIPER_HEAD_FORGIVENESS : 0));
           if (t >= 0 && t < bestT) {
             bestT = t;
             hitBody = true;
           }
         }
-        const hit = segRect(x0, y0, x1, y1, s.bodyHit());
+        const rawBody = s.bodyHit();
+        const bodyRect = isSniperCos
+          ? {
+              x: rawBody.x - SNIPER_BODY_RADIUS,
+              y: rawBody.y - SNIPER_BODY_RADIUS,
+              w: rawBody.w + SNIPER_BODY_RADIUS * 2,
+              h: rawBody.h + SNIPER_BODY_RADIUS * 2,
+            }
+          : rawBody;
+        const hit = segRect(x0, y0, x1, y1, bodyRect);
         if (hit && hit.t < bestT - 1e-4) {
           bestT = hit.t;
           hitBody = true;
@@ -1835,6 +1848,7 @@ export class World {
         }
       }
 
+      const isSniper = pr.weaponId === 'sniper';
       this.withRewoundHitboxes(pr.ownerId, pr.rewindSec, () => {
         for (const s of this.players) {
           if (!s.alive || s.id === pr.ownerId) continue;
@@ -1842,7 +1856,7 @@ export class World {
           if (isFlamer && pr.hitIds?.has(s.id)) continue;
           const hd = s.head();
           if (hd && !isFlamer && !isGl && !isRpg) {
-            const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r);
+            const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r + (isSniper ? SNIPER_HEAD_FORGIVENESS : 0));
             if (t >= 0 && t < bestT) {
               bestT = t;
               victim = s;
@@ -1851,9 +1865,17 @@ export class World {
               hitAirdrop = null;
             }
           }
+          const rawBody = s.bodyHit();
           const bodyRect = isFlamer
-            ? { x: s.bodyHit().x - 10, y: s.bodyHit().y - 8, w: s.bodyHit().w + 20, h: s.bodyHit().h + 14 }
-            : s.bodyHit();
+            ? { x: rawBody.x - 10, y: rawBody.y - 8, w: rawBody.w + 20, h: rawBody.h + 14 }
+            : isSniper
+              ? {
+                  x: rawBody.x - SNIPER_BODY_RADIUS,
+                  y: rawBody.y - SNIPER_BODY_RADIUS,
+                  w: rawBody.w + SNIPER_BODY_RADIUS * 2,
+                  h: rawBody.h + SNIPER_BODY_RADIUS * 2,
+                }
+              : rawBody;
           const hit = segRect(x0, y0, x1, y1, bodyRect);
           if (hit && hit.t < bestT - 1e-4) {
             bestT = hit.t;

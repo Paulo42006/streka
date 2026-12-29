@@ -3017,7 +3017,7 @@ export class Game {
       const sp = pr.speed || 1;
       const len =
         pr.weaponId === 'sniper'
-          ? 58
+          ? 74
           : pr.weaponId === 'dmr'
             ? 46
             : pr.weaponId === 'deagle' || pr.weaponId === 'revolver'
@@ -3027,12 +3027,28 @@ export class Game {
                 : 34;
       const tx = pr.x - (pr.vx / sp) * len;
       const ty = pr.y - (pr.vy / sp) * len;
-      ctx.strokeStyle = pr.weaponId === 'sniper' ? 'rgba(220,248,255,0.95)' : 'rgba(255,220,130,0.92)';
-      ctx.lineWidth = pr.weaponId === 'sniper' ? 2.6 : 1.7;
-      ctx.beginPath();
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(pr.x, pr.y);
-      ctx.stroke();
+      if (pr.weaponId === 'sniper') {
+        // Thicker, sharper high-velocity bolt-action tracer (outer ice-cyan sheath + crisp white core)
+        ctx.strokeStyle = 'rgba(200,242,255,0.92)';
+        ctx.lineWidth = 3.4;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(pr.x, pr.y);
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(tx + (pr.x - tx) * 0.25, ty + (pr.y - ty) * 0.25);
+        ctx.lineTo(pr.x, pr.y);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(255,220,130,0.92)';
+        ctx.lineWidth = 1.7;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(pr.x, pr.y);
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }
