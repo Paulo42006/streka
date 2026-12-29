@@ -601,6 +601,7 @@ export class Menu {
             <span class="mission-title">${escapeAttr(def.title)}</span>
             ${actionHtml}
           </div>
+          <div class="mission-desc">${escapeAttr(def.desc)}</div>
           <div class="mission-row-bot">
             <div class="mission-bar"><i style="width:${pct}%"></i></div>
             <div class="mission-rew">${rewardHtml}</div>

@@ -70,6 +70,38 @@ function fmtConnectedFor(iso: string): string {
   return fmtDur(Math.round(ms / 1000));
 }
 
+function countryCodeToFlag(cc?: string): string {
+  if (!cc || !/^[A-Za-z]{2}$/.test(cc)) return '';
+  const up = cc.toUpperCase();
+  return String.fromCodePoint(0x1f1e6 + up.charCodeAt(0) - 65, 0x1f1e6 + up.charCodeAt(1) - 65);
+}
+
+function fmtGeoLocation(c: { city?: string; country?: string; countryCode?: string }): { short: string; full: string } {
+  const flag = countryCodeToFlag(c.countryCode);
+  const cc = c.countryCode ? c.countryCode.toUpperCase() : '';
+  const city = (c.city || '').trim();
+  const country = (c.country || '').trim();
+  if (city && cc) {
+    return {
+      short: `${flag ? `${flag} ` : ''}${city}, ${cc}`,
+      full: `${city}${country ? `, ${country}` : ` (${cc})`}`,
+    };
+  }
+  if (country) {
+    return {
+      short: `${flag ? `${flag} ` : ''}${country}`,
+      full: country,
+    };
+  }
+  if (cc) {
+    return {
+      short: `${flag ? `${flag} ` : ''}${cc}`,
+      full: cc,
+    };
+  }
+  return { short: 'Unknown', full: 'Unknown location' };
+}
+
 /**
  * In-game Developer & "God Mode" Admin Panel (`DEV` topbar button + `F9`).
  * Shown only when authenticated as `Paulo42006`; every operation is independently
@@ -473,7 +505,7 @@ export class AdminPanel {
 
     const connectedRowsHtml =
       clients.length === 0
-        ? `<tr><td colspan="7" class="dev-empty-cell">${
+        ? `<tr><td colspan="9" class="dev-empty-cell">${
             live
               ? 'No active Socket.io connections.'
               : 'Waiting for streka-server... Ensure ADMIN_USER_ID, SUPABASE_URL, and SUPABASE_ANON_KEY are set on Render.'
@@ -483,6 +515,8 @@ export class AdminPanel {
               const isSelf = c.socketId === mySid;
               const canJoin = c.status === 'IN_ROOM' && Boolean(c.roomCode) && c.roomCode !== myRoomCode;
               const canPull = !isSelf && Boolean(myRoomCode) && c.roomCode !== myRoomCode;
+              const loc = fmtGeoLocation(c);
+              const ipDisplay = c.ip || '—';
               const statusBadge =
                 c.status === 'IN_ROOM' && c.roomCode
                   ? c.isHiddenSolo
@@ -498,6 +532,8 @@ export class AdminPanel {
                 <td><span class="dev-tag ${c.isGuest ? 'guest' : 'acct'}">${c.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
                 <td>${statusBadge}</td>
                 <td><span class="dev-tag ${c.source === 'itch' ? 'gold' : ''}">${esc(c.source)}</span></td>
+                <td class="dev-loc-cell" title="${esc(loc.full)}">${esc(loc.short)}</td>
+                <td class="mono dev-ip-cell" title="${esc(ipDisplay)}">${esc(ipDisplay)}</td>
                 <td class="mono">${c.ping > 0 ? `${c.ping}ms` : '—'}</td>
                 <td class="mono">${fmtConnectedFor(c.connectedAt)}</td>
                 <td class="dev-actions-cell">
@@ -531,6 +567,8 @@ export class AdminPanel {
               <th>Type</th>
               <th>Status</th>
               <th>Source</th>
+              <th>Location</th>
+              <th>IP</th>
               <th>Ping</th>
               <th>Connected</th>
               <th style="text-align:right;">Quick Actions</th>

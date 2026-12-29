@@ -178,6 +178,11 @@ function buildAdminStats() {
       status: room ? 'IN_ROOM' : 'LOBBY',
       roomCode: room ? room.code : null,
       isHiddenSolo: Boolean(room?.isHiddenSolo),
+      // Admin-only transient network metadata (never broadcast to non-admin sockets or persisted)
+      ip: meta?.ip || '',
+      country: meta?.country || '',
+      countryCode: meta?.countryCode || '',
+      city: meta?.city || '',
     });
   }
 
@@ -283,9 +288,90 @@ const socketIdentity = new Map();
  *   level: number;
  *   kit: string;
  *   skin: { color: string; head: string; visor: string; weapon: string };
+ *   ip: string;
+ *   country: string;
+ *   countryCode: string;
+ *   city: string;
  * }>}
  */
 const clientMeta = new Map();
+
+/** In-memory IP -> approximate geo cache (12h TTL, max 500 entries, never persisted to disk/DB). */
+const IP_GEO_TTL_MS = 12 * 60 * 60 * 1000;
+const ipGeoCache = new Map();
+
+function extractClientIp(socket) {
+  const headers = socket?.handshake?.headers || {};
+  const xff = headers['x-forwarded-for'];
+  const cfIp = headers['cf-connecting-ip'];
+  let raw = '';
+  if (typeof xff === 'string' && xff.trim()) {
+    raw = xff.split(',')[0].trim();
+  } else if (Array.isArray(xff) && xff[0]) {
+    raw = String(xff[0]).split(',')[0].trim();
+  } else if (typeof cfIp === 'string' && cfIp.trim()) {
+    raw = cfIp.trim();
+  } else if (socket?.handshake?.address) {
+    raw = String(socket.handshake.address).trim();
+  }
+  if (raw.startsWith('::ffff:')) raw = raw.slice(7);
+  return raw.slice(0, 64);
+}
+
+function isPrivateOrLocalIp(ip) {
+  if (!ip) return true;
+  if (ip === '::1' || ip === '127.0.0.1' || ip === 'localhost') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('127.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  return false;
+}
+
+/** Non-blocking approximate IP geolocation via ipwho.is with in-memory cache & 2.5s timeout. */
+async function resolveApproxGeo(ip, cfCountry) {
+  const fallback = { country: '', countryCode: cfCountry || '', city: '' };
+  if (!ip || isPrivateOrLocalIp(ip)) return fallback;
+
+  const now = Date.now();
+  const cached = ipGeoCache.get(ip);
+  if (cached && now - cached.at < IP_GEO_TTL_MS) {
+    return cached.geo;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const resp = await fetch(
+      `https://ipwho.is/${encodeURIComponent(ip)}?fields=success,country,country_code,city,region`,
+      { signal: controller.signal },
+    );
+    clearTimeout(timer);
+    if (!resp.ok) return fallback;
+    const data = await resp.json();
+    if (!data || data.success === false) return fallback;
+
+    const geo = {
+      country: typeof data.country === 'string' ? data.country.slice(0, 48) : '',
+      countryCode:
+        typeof data.country_code === 'string' && /^[A-Za-z]{2}$/.test(data.country_code)
+          ? data.country_code.toUpperCase()
+          : cfCountry || '',
+      city: typeof data.city === 'string' && data.city.trim()
+        ? data.city.trim().slice(0, 48)
+        : typeof data.region === 'string'
+          ? data.region.trim().slice(0, 48)
+          : '',
+    };
+    if (ipGeoCache.size >= 500) {
+      const oldestKey = ipGeoCache.keys().next().value;
+      if (oldestKey) ipGeoCache.delete(oldestKey);
+    }
+    ipGeoCache.set(ip, { at: now, geo });
+    return geo;
+  } catch {
+    return fallback;
+  }
+}
 
 /**
  * Optional server-side Supabase JWT validation when SUPABASE_URL + SUPABASE_ANON_KEY
@@ -557,7 +643,11 @@ function removeFromRoom(socket, reason = 'left') {
 }
 
 io.on('connection', (socket) => {
-  clientMeta.set(socket.id, {
+  const clientIp = extractClientIp(socket);
+  const rawCf = String(socket?.handshake?.headers?.['cf-ipcountry'] || '').trim().toUpperCase();
+  const cfCountry = /^[A-Z]{2}$/.test(rawCf) && rawCf !== 'XX' && rawCf !== 'T1' ? rawCf : '';
+
+  const initialMeta = {
     connectedAt: Date.now(),
     callsign: '',
     source: detectSocketSource(socket),
@@ -565,7 +655,23 @@ io.on('connection', (socket) => {
     level: 1,
     kit: 'assault',
     skin: { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
-  });
+    ip: clientIp,
+    country: '',
+    countryCode: cfCountry,
+    city: '',
+  };
+  clientMeta.set(socket.id, initialMeta);
+
+  // Fire-and-forget non-blocking geo resolution (admin-only metadata; never delays connection)
+  if (clientIp && !isPrivateOrLocalIp(clientIp)) {
+    void resolveApproxGeo(clientIp, cfCountry).then((geo) => {
+      const cur = clientMeta.get(socket.id);
+      if (!cur) return;
+      cur.country = geo.country;
+      cur.countryCode = geo.countryCode || cur.countryCode;
+      cur.city = geo.city;
+    });
+  }
 
   socket.on('ping_req', (payload, ack) => {
     const isObj = payload && typeof payload === 'object';

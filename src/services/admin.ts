@@ -84,6 +84,10 @@ export interface ConnectedClientStat {
   status: 'IN_ROOM' | 'LOBBY';
   roomCode: string | null;
   isHiddenSolo?: boolean;
+  ip?: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
 }
 
 export interface LiveServerStats {
