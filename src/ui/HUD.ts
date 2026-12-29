@@ -1,13 +1,36 @@
 import type { GamepadGlyphs, InputMode } from '../core/GamepadInput';
 import type { MatchResult } from '../core/Match';
-import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type TeamId } from '../core/types';
+import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type MapId, type PlayableMapId, type TeamId } from '../core/types';
 import type { World } from '../core/World';
 import { KITS } from '../data/kits';
 import { ROLL_CD, computeWeaponSpread, type Stickman } from '../entities/Stickman';
 import { GUN_GAME_LADDER, drawWeaponIcon } from '../entities/Weapon';
+import { MAP_LIST } from '../maps/MapBase';
 import type { TransportMode } from '../network/NetworkClient';
 import { renderStyledNameHtml } from '../services/admin';
 import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
+
+const MAP_VOTE_ACCENT: Record<MapId, string> = {
+  industrial: '#f59e0b',
+  desert: '#d97706',
+  meadow: '#4ade80',
+  sandbox: '#38bdf8',
+  villa: '#fb7185',
+  town: '#94a3b8',
+  docks: '#22d3ee',
+  rooftops: '#a855f7',
+  random: '#f5b942',
+};
+
+export interface MapVoteInit {
+  currentMap: PlayableMapId;
+  mode: GameMode;
+  counts: Partial<Record<MapId, number>>;
+  localVote: MapId | null;
+  totalVoters: number;
+  canVote: boolean;
+  onVote: (mapId: MapId) => void;
+}
 
 export interface KillFeedEntry {
   killer: string;
@@ -94,6 +117,13 @@ export class HUD {
   private startBannerEl: HTMLDivElement;
   private startBannerTimer = 0;
   private calloutStackEl: HTMLDivElement;
+  private mapVoteCards = new Map<MapId, HTMLButtonElement>();
+  private mapVoteOrder: MapId[] = [];
+  private mapVoteSummaryEl: HTMLElement | null = null;
+  private mapVoteFocusIdx = -1;
+  private mapVoteCanVote = false;
+  private mapVoteCb: ((mapId: MapId) => void) | null = null;
+  private mapVoteKeyHandler: ((e: KeyboardEvent) => void) | null = null;
   onNukeClick: (() => void) | null = null;
   onSpectateBack: (() => void) | null = null;
 
@@ -1365,6 +1395,7 @@ export class HUD {
     netRole: 'offline' | 'host' | 'client' = 'offline',
     autoNextSec = 0,
     quickKit?: { current: KitId; unlocked: KitId[] },
+    mapVote?: MapVoteInit,
   ): void {
     this.hideModal();
     const isOnline = netRole === 'host' || netRole === 'client';
@@ -1433,14 +1464,52 @@ export class HUD {
             : ''
         }${
           coins.invalidReason
-            ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11.5px;color:#fbbf24;text-align:center;">${escapeHtml(coins.invalidReason)}</div>`
+            ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11.5px;color:#fbbf24;text-align:center;">${escapeHtml(coins.invalidReason)}</div>`
             : coins.isBotOnly
-              ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% Strekas • Full XP &amp; Daily Mission progress • Play PvP for full Strekas &amp; Win Bonus)</div>`
+              ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% Strekas • Full XP &amp; Daily Mission progress • Play PvP for full Strekas &amp; Win Bonus)</div>`
               : ''
         }`;
 
+    const voteSectionHtml = mapVote
+      ? (() => {
+          const cardsHtml = MAP_LIST.map((m, idx) => {
+            const isLast = m.id === mapVote.currentMap;
+            const disabled = !mapVote.canVote || (mapVote.mode === 'ctf' && m.id === 'sandbox');
+            const accent = MAP_VOTE_ACCENT[m.id] ?? '#f5b942';
+            const badgeHtml =
+              mapVote.mode === 'ctf' && m.id === 'sandbox'
+                ? `<span class="mv-pill muted">NO CTF</span>`
+                : isLast
+                  ? `<span class="mv-pill last">LAST PLAYED</span>`
+                  : `<span class="mv-pill">${escapeHtml(m.tag)}</span>`;
+            return `<button type="button" class="mv-card ${isLast ? 'is-last' : ''} ${m.id === 'random' ? 'is-random' : ''}" data-vote-map="${m.id}" style="--mv-accent:${accent}" ${disabled ? 'disabled' : ''}>
+              <div class="mv-fill" data-vote-bar></div>
+              <div class="mv-top">
+                <span class="mv-key">${idx + 1}</span>
+                <span class="mv-name">${escapeHtml(m.name)}</span>
+                <span class="mv-count" data-vote-count></span>
+              </div>
+              <div class="mv-bot">${badgeHtml}</div>
+            </button>`;
+          }).join('');
+
+          return `<div class="mv-panel">
+            <div class="mv-head">
+              <div class="mv-head-left">
+                <span class="mv-title">NEXT MAP VOTE</span>
+                <span class="mv-summary" data-vote-summary>Click or press 1–9 to vote</span>
+              </div>
+              <span class="mv-timer" data-end-countdown>${autoNextSec > 0 ? `NEXT MATCH IN ${autoNextSec}s` : 'STARTING...'}</span>
+            </div>
+            <div class="mv-grid">${cardsHtml}</div>
+          </div>`;
+        })()
+      : autoNextSec > 0
+        ? `<div class="end-countdown-bar" data-end-countdown style="margin:6px 0 8px;padding:7px 12px;border-radius:6px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.45);color:#fde68a;font-family:var(--font-display);font-size:13px;font-weight:700;letter-spacing:0.1em;text-align:center;">NEXT MATCH IN ${autoNextSec}s...</div>`
+        : '';
+
     wrap.innerHTML = `
-      <div class="modal-card">
+      <div class="modal-card ${mapVote ? 'end-modal-card' : ''}">
         <div class="end-banner">
           <div class="end-title ${titleClass}">${escapeHtml(result.title)}</div>
           <div class="end-sub">${scoreSub} • ${escapeHtml(world.map.name)}</div>
@@ -1479,16 +1548,12 @@ export class HUD {
               </div>`
             : ''
         }
-        ${
-          isOnline && autoNextSec > 0
-            ? `<div class="end-countdown-bar" data-end-countdown style="margin:6px 0 8px;padding:7px 12px;border-radius:6px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.45);color:#fde68a;font-family:var(--font-display);font-size:13px;font-weight:700;letter-spacing:0.1em;text-align:center;">NEXT MATCH IN ${autoNextSec}s...</div>`
-            : ''
-        }
+        ${voteSectionHtml}
         <div class="modal-actions">
-          <button class="btn-secondary" data-act="lobby" style="flex:0 0 auto;padding:10px 18px;">${netRole === 'host' ? 'Return to Room' : isOnlineClient ? 'Back to Lobby' : 'Lobby'}</button>
+          <button class="btn-secondary" data-act="lobby" style="flex:0 0 auto;padding:9px 18px;">${netRole === 'host' ? 'Return to Room' : isOnlineClient ? 'Back to Lobby' : 'Lobby'}</button>
           ${
             !isOnlineClient
-              ? `<button class="play-btn" data-act="again" style="padding:10px 28px;font-size:16px;">${netRole === 'host' ? 'Start Now' : 'Play Again'}</button>`
+              ? `<button class="play-btn" data-act="again" style="padding:9px 26px;font-size:15px;">⚡ Force Start</button>`
               : ''
           }
         </div>
@@ -1502,7 +1567,6 @@ export class HUD {
 
     if (!isOnlineClient) {
       wrap.querySelector('[data-act="again"]')?.addEventListener('click', () => {
-        this.hideModal();
         cb.onPlayAgain();
       });
     }
@@ -1515,6 +1579,148 @@ export class HUD {
     this.modalEl = wrap;
     this.endCountdownEl = wrap.querySelector<HTMLElement>('[data-end-countdown]');
     this.lastEndCountdownShown = autoNextSec;
+
+    if (mapVote) {
+      this.mapVoteCards.clear();
+      this.mapVoteOrder = [];
+      this.mapVoteSummaryEl = wrap.querySelector<HTMLElement>('[data-vote-summary]');
+      this.mapVoteCanVote = mapVote.canVote;
+      this.mapVoteCb = mapVote.onVote;
+      this.mapVoteFocusIdx = -1;
+
+      wrap.querySelectorAll<HTMLButtonElement>('[data-vote-map]').forEach((btn) => {
+        const id = btn.dataset.voteMap as MapId;
+        this.mapVoteCards.set(id, btn);
+        if (!btn.disabled) this.mapVoteOrder.push(id);
+        btn.addEventListener('click', () => {
+          if (btn.disabled || !this.mapVoteCanVote) return;
+          this.mapVoteFocusIdx = this.mapVoteOrder.indexOf(id);
+          this.applyMapVoteFocusVisual();
+          this.mapVoteCb?.(id);
+        });
+      });
+
+      this.updateMapVoteUI(mapVote.counts, mapVote.localVote, mapVote.totalVoters, null);
+
+      if (mapVote.canVote) {
+        this.mapVoteKeyHandler = (e: KeyboardEvent) => {
+          const target = e.target as HTMLElement | null;
+          if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+            return;
+          }
+          if (e.key >= '1' && e.key <= '9') {
+            const idx = Number(e.key) - 1;
+            const meta = MAP_LIST[idx];
+            if (meta) {
+              const btn = this.mapVoteCards.get(meta.id);
+              if (btn && !btn.disabled) {
+                e.preventDefault();
+                this.mapVoteFocusIdx = this.mapVoteOrder.indexOf(meta.id);
+                this.applyMapVoteFocusVisual();
+                this.mapVoteCb?.(meta.id);
+              }
+            }
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            this.moveMapVoteFocus(1);
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.moveMapVoteFocus(-1);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            this.moveMapVoteFocus(3);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            this.moveMapVoteFocus(-3);
+          } else if ((e.key === 'Enter' || e.key === ' ') && this.mapVoteFocusIdx >= 0) {
+            e.preventDefault();
+            this.confirmMapVoteFocus();
+          }
+        };
+        window.addEventListener('keydown', this.mapVoteKeyHandler);
+      }
+    }
+  }
+
+  get isMapVoteOpen(): boolean {
+    return this.modalEl !== null && this.mapVoteCards.size > 0;
+  }
+
+  moveMapVoteFocus(delta: number): void {
+    const n = this.mapVoteOrder.length;
+    if (n === 0 || !this.mapVoteCanVote) return;
+    if (this.mapVoteFocusIdx < 0) {
+      this.mapVoteFocusIdx = delta >= 0 ? 0 : n - 1;
+    } else {
+      this.mapVoteFocusIdx = ((this.mapVoteFocusIdx + delta) % n + n) % n;
+    }
+    this.applyMapVoteFocusVisual();
+  }
+
+  confirmMapVoteFocus(): void {
+    if (!this.mapVoteCanVote || this.mapVoteFocusIdx < 0 || this.mapVoteFocusIdx >= this.mapVoteOrder.length) return;
+    const id = this.mapVoteOrder[this.mapVoteFocusIdx];
+    this.mapVoteCb?.(id);
+  }
+
+  private applyMapVoteFocusVisual(): void {
+    const focusedId = this.mapVoteFocusIdx >= 0 ? this.mapVoteOrder[this.mapVoteFocusIdx] : null;
+    for (const [id, btn] of this.mapVoteCards) {
+      btn.classList.toggle('mv-focused', id === focusedId);
+    }
+  }
+
+  updateMapVoteUI(
+    counts: Partial<Record<MapId, number>>,
+    localVote: MapId | null,
+    totalVoters: number,
+    winningMap?: PlayableMapId | null,
+  ): void {
+    if (this.mapVoteCards.size === 0) return;
+    let totalCast = 0;
+    let maxVotes = 0;
+    for (const id of this.mapVoteCards.keys()) {
+      const c = counts[id] ?? 0;
+      totalCast += c;
+      if (c > maxVotes) maxVotes = c;
+    }
+    const denom = Math.max(1, totalVoters, totalCast);
+
+    for (const [id, btn] of this.mapVoteCards) {
+      const c = counts[id] ?? 0;
+      const pct = c > 0 ? Math.min(100, Math.round((c / denom) * 100)) : 0;
+      const isLeading = maxVotes > 0 && c === maxVotes;
+      btn.classList.toggle('voted', localVote === id);
+      btn.classList.toggle('leading', isLeading);
+      btn.classList.toggle('winner', winningMap != null && id === winningMap);
+      const countEl = btn.querySelector<HTMLElement>('[data-vote-count]');
+      if (countEl) {
+        countEl.textContent = c > 0 ? `${c}` : '';
+        countEl.classList.toggle('has-votes', c > 0);
+      }
+      const barEl = btn.querySelector<HTMLElement>('[data-vote-bar]');
+      if (barEl) {
+        barEl.style.width = `${pct}%`;
+      }
+    }
+
+    if (this.mapVoteSummaryEl) {
+      if (winningMap) {
+        const winMeta = MAP_LIST.find((m) => m.id === winningMap);
+        this.mapVoteSummaryEl.textContent = `LOCKED: ${(winMeta?.name ?? winningMap).toUpperCase()}`;
+        this.mapVoteSummaryEl.classList.add('locked');
+      } else {
+        this.mapVoteSummaryEl.classList.remove('locked');
+        this.mapVoteSummaryEl.textContent =
+          totalCast > 0
+            ? `${totalCast} / ${Math.max(totalCast, totalVoters)} voted`
+            : this.mapVoteCanVote
+              ? 'Click, press 1–9, or use D-Pad to vote'
+              : 'Spectating — waiting for map vote';
+      }
+    }
   }
 
   updateEndCountdown(secsLeft: number): void {
@@ -1522,7 +1728,7 @@ export class HUD {
     const clamped = Math.max(0, Math.ceil(secsLeft));
     if (clamped === this.lastEndCountdownShown) return;
     this.lastEndCountdownShown = clamped;
-    this.endCountdownEl.textContent = clamped > 0 ? `NEXT MATCH IN ${clamped}s...` : 'STARTING NEXT MATCH...';
+    this.endCountdownEl.textContent = clamped > 0 ? `NEXT MATCH IN ${clamped}s` : 'STARTING NEXT MATCH...';
   }
 
   showPauseOverlay(
@@ -1561,6 +1767,16 @@ export class HUD {
   }
 
   hideModal(): void {
+    if (this.mapVoteKeyHandler) {
+      window.removeEventListener('keydown', this.mapVoteKeyHandler);
+      this.mapVoteKeyHandler = null;
+    }
+    this.mapVoteCards.clear();
+    this.mapVoteOrder = [];
+    this.mapVoteSummaryEl = null;
+    this.mapVoteFocusIdx = -1;
+    this.mapVoteCanVote = false;
+    this.mapVoteCb = null;
     if (this.modalEl) {
       this.modalEl.remove();
       this.modalEl = null;

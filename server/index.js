@@ -1007,6 +1007,32 @@ io.on('connection', (socket) => {
     broadcastRoom(room);
   });
 
+  // Post-match Map Voting: Client -> Host vote submission (human non-ghost members only)
+  socket.on('map_vote', (payload) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || !room.inMatch) return;
+    const member = room.members.find((m) => m.socketId === socket.id);
+    if (!member || member.ghost) return;
+    const mapId = String(payload?.mapId || '').trim();
+    if (!mapId) return;
+    const hostSock = io.sockets.sockets.get(room.hostId);
+    if (hostSock) {
+      hostSock.emit('map_vote', { socketId: socket.id, mapId });
+    }
+  });
+
+  // Post-match Map Voting: Host -> Room authoritative tally & wall-clock deadline
+  socket.on('map_vote_state', (payload) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || !room.inMatch || socket.id !== room.hostId) return;
+    socket.to(room.code).emit('map_vote_state', {
+      counts: payload?.counts && typeof payload.counts === 'object' ? payload.counts : {},
+      nextMatchAt: Number(payload?.nextMatchAt) || 0,
+      totalVoters: Math.max(0, Number(payload?.totalVoters) || 0),
+      winningMap: payload?.winningMap ? String(payload.winningMap) : null,
+    });
+  });
+
   // Client -> Host: high-frequency player inputs use volatile relay for transient move/aim packets
   // (so one delayed TCP packet never stalls newer updates), while edge-triggered actions (shot/jump/roll) stay reliable.
   socket.on('player_input', (cmd) => {

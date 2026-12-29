@@ -194,6 +194,13 @@ export interface NetWorldSnapshot {
   }[];
 }
 
+export interface MapVoteSyncState {
+  counts: Partial<Record<MapId, number>>;
+  nextMatchAt: number;
+  totalVoters: number;
+  winningMap?: PlayableMapId | null;
+}
+
 export interface NetworkHandlers {
   onRoomUpdate?: (room: OnlineRoom | null) => void;
   onHostMigrated?: (data: HostMigrationEvent) => void;
@@ -201,6 +208,8 @@ export interface NetworkHandlers {
   onWorldState?: (snap: NetWorldSnapshot) => void;
   onWorldEvents?: (events: GameEvent[]) => void;
   onRemoteInput?: (socketId: string, cmd: PlayerCommand) => void;
+  onMapVote?: (socketId: string, mapId: MapId) => void;
+  onMapVoteState?: (state: MapVoteSyncState) => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onMatchAborted?: (reason: string) => void;
   onReturnToRoom?: (room: OnlineRoom) => void;
@@ -446,6 +455,12 @@ export class NetworkClient {
       this.pingMs = this.pingMs > 0 ? Math.max(1, Math.round(this.pingMs * 0.35 + sample * 0.65)) : sample;
     });
     s.on('chat_message', (msg: ChatMessage) => this.handlers.onChatMessage?.(msg));
+    s.on('map_vote', (data: { socketId?: string; mapId?: MapId }) => {
+      if (data?.socketId && data?.mapId) this.handlers.onMapVote?.(data.socketId, data.mapId);
+    });
+    s.on('map_vote_state', (data: MapVoteSyncState) => {
+      if (data && typeof data === 'object') this.handlers.onMapVoteState?.(data);
+    });
     s.on('match_aborted', (data: { reason: string }) => this.handlers.onMatchAborted?.(data.reason));
     s.on('return_to_room', (room: OnlineRoom) => {
       this.room = room;
@@ -853,6 +868,18 @@ export class NetworkClient {
   sendChat(msg: ChatMessage): void {
     if (this.inRoom) {
       this.socket?.emit('chat_message', msg);
+    }
+  }
+
+  sendMapVote(mapId: MapId): void {
+    if (this.inRoom && !this.isGhostSpectating) {
+      this.socket?.emit('map_vote', { mapId });
+    }
+  }
+
+  sendMapVoteState(state: MapVoteSyncState): void {
+    if (this.inRoom && this.isHost) {
+      this.socket?.emit('map_vote_state', state);
     }
   }
 

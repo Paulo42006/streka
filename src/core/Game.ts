@@ -22,7 +22,7 @@ import {
   drawWorldFlag,
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
-import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, CTF_MAPS, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
+import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, CTF_MAPS, MAP_LIST, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { EntityInterpBuffer } from '../network/EntityInterp';
 import {
   NetworkClient,
@@ -43,7 +43,7 @@ import { Camera } from './Camera';
 import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
 import { pointInSolid, raycast } from './Physics';
-import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
+import { clamp, emptyCommand, pick, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
 
 type AppState = 'menu' | 'playing' | 'paused';
@@ -77,7 +77,7 @@ const XP_PICKUP = 15;
 const XP_WIN = 120;
 const XP_TIME_PER_30S = 10;
 
-const ONLINE_NEXT_MATCH_SEC = 10;
+const POST_MATCH_VOTE_SEC = 15;
 
 /**
  * Top-level game runner: owns the canvas, fixed-timestep loop, FX/ragdolls,
@@ -193,8 +193,14 @@ export class Game {
   private localId = -1;
   private state: AppState = 'menu';
   private endedHandled = false;
-  /** Wall-clock UTC epoch ms when the next online match launches (immune to background-tab RAF throttling). */
+  /** Wall-clock UTC epoch ms when the next match launches after the 15s map vote (tab-throttle proof). */
   private nextMatchAt = 0;
+  private mapVoteActive = false;
+  private mapVotes = new Map<string, MapId>();
+  private mapVoteCounts: Partial<Record<MapId, number>> = {};
+  private localMapVote: MapId | null = null;
+  private mapVoteTotalVoters = 1;
+  private mapVoteWinning: PlayableMapId | null = null;
   private matchIntroAnnounced = false;
   private fightAnnounced = false;
   private lastCountdownBeep = 0;
@@ -475,6 +481,25 @@ export class Game {
         this.chat.push(msg);
         this.menu.pushRoomChat(msg);
       },
+      onMapVote: (socketId, mapId) => {
+        this.handleRemoteMapVote(socketId, mapId);
+      },
+      onMapVoteState: (voteState) => {
+        if (this.netRole !== 'client') return;
+        this.mapVoteCounts = voteState.counts ?? {};
+        this.mapVoteTotalVoters = Math.max(1, voteState.totalVoters || 1);
+        if (voteState.nextMatchAt > 0) this.nextMatchAt = voteState.nextMatchAt;
+        this.mapVoteWinning = voteState.winningMap ?? null;
+        this.hud.updateMapVoteUI(
+          this.mapVoteCounts,
+          this.localMapVote,
+          this.mapVoteTotalVoters,
+          this.mapVoteWinning,
+        );
+        if (this.nextMatchAt > 0) {
+          this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
+        }
+      },
       onMatchAborted: (reason) => {
         this.returnToLobbyWithMsg(reason);
       },
@@ -492,6 +517,10 @@ export class Game {
             pl.disconnected = true;
             if (pl.alive) this.world.kill(pl, -1, 'lava', false, 0, -1, 100);
           }
+        }
+        if (this.netRole === 'host' && this.endedHandled && this.mapVoteActive) {
+          this.mapVotes.delete(socketId);
+          this.refreshAndBroadcastMapVotes();
         }
       },
       onDisconnect: () => {
@@ -888,9 +917,9 @@ export class Game {
     this.renderDirty = true;
   }
 
-  private createWorld(mode: World['mode'], attract: boolean): World {
+  private createWorld(mode: World['mode'], attract: boolean, overrideMap?: PlayableMapId): World {
     this.gamepad.resetMatchState(0);
-    const rawMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
+    const rawMapId: MapId = attract ? 'industrial' : overrideMap ?? this.profile.data.map ?? 'industrial';
     const targetMapId =
       mode === 'ctf' && (rawMapId === 'sandbox' || rawMapId === 'random')
         ? rawMapId === 'random'
@@ -962,7 +991,7 @@ export class Game {
     return world;
   }
 
-  private startMatch(resetRound: boolean): void {
+  private startMatch(resetRound: boolean, overrideMap?: PlayableMapId): void {
     this.netRole = 'offline';
     this.soloBridged = false;
     this.socketToPlayerId.clear();
@@ -976,7 +1005,7 @@ export class Game {
     this.hud.hideModal();
     this.pickupXp = 0;
     this.activePlaySec = 0;
-    this.nextMatchAt = 0;
+    this.resetMapVoteState();
     this.resetMatchAnnouncerState();
     this.resetMatchStatFlushes();
     this.dropHintT = 7;
@@ -985,7 +1014,7 @@ export class Game {
     this.matchKitUsed = this.profile.data.kit;
     this.chat.clear();
     this.chat.setVisible(true);
-    this.world = this.createWorld(this.profile.data.mode, false);
+    this.world = this.createWorld(this.profile.data.mode, false, overrideMap);
     this.state = 'playing';
     this.input.enabled = !this.adminPanel.isOpen;
     this.setMatchProtection(true);
@@ -1064,7 +1093,7 @@ export class Game {
     this.net.sendWorldState(this.world.serializeNet());
   }
 
-  private startOnlineAsHost(resetRound: boolean): void {
+  private startOnlineAsHost(resetRound: boolean, overrideMap?: PlayableMapId): void {
     const room = this.net.room;
     if (!room || !this.net.isHost) return;
     this.audio.unlock();
@@ -1072,8 +1101,11 @@ export class Game {
     if (resetRound) this.round = 1;
     else this.round++;
 
-    const resolvedMap =
-      room.mode === 'ctf'
+    const resolvedMap: PlayableMapId = overrideMap
+      ? room.mode === 'ctf' && overrideMap === 'sandbox'
+        ? pick(CTF_MAPS)
+        : overrideMap
+      : room.mode === 'ctf'
         ? room.map === 'random'
           ? pick(CTF_MAPS)
           : room.map === 'sandbox'
@@ -1163,7 +1195,7 @@ export class Game {
     this.spectateId = -1;
     this.pickupXp = 0;
     this.activePlaySec = 0;
-    this.nextMatchAt = 0;
+    this.resetMapVoteState();
     this.resetMatchAnnouncerState();
     this.resetMatchStatFlushes();
     this.dropHintT = 7;
@@ -1232,7 +1264,7 @@ export class Game {
     this.spectateId = -1;
     this.pickupXp = 0;
     this.activePlaySec = 0;
-    this.nextMatchAt = 0;
+    this.resetMapVoteState();
     this.resetMatchAnnouncerState();
     this.resetMatchStatFlushes();
     this.dropHintT = 7;
@@ -1343,6 +1375,11 @@ export class Game {
         .map((p, idx) => new BotController(p.id, migDiff, migPersonalities[idx % migPersonalities.length]));
 
       this.syncBackgroundHostTick();
+      if (this.endedHandled && this.mapVoteActive) {
+        if (this.nextMatchAt <= 0) this.nextMatchAt = Date.now() + POST_MATCH_VOTE_SEC * 1000;
+        if (this.localMapVote) this.mapVotes.set(this.net.socketId || 'host', this.localMapVote);
+        this.refreshAndBroadcastMapVotes();
+      }
       this.net.sendWorldState(this.world.serializeNet());
     } else {
       // Remaining non-host client: flush stale command deltas while WebRTC reconnects to the new host
@@ -1363,7 +1400,7 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
-    this.nextMatchAt = 0;
+    this.resetMapVoteState();
     this.resetMatchAnnouncerState();
     this.syncBackgroundHostTick();
     if (inMatch) {
@@ -1453,7 +1490,7 @@ export class Game {
     this.netRole = 'offline';
     this.isSpectating = false;
     this.isGhostSpectating = false;
-    this.nextMatchAt = 0;
+    this.resetMapVoteState();
     this.resetMatchAnnouncerState();
     this.syncBackgroundHostTick();
     this.state = 'menu';
@@ -1484,6 +1521,13 @@ export class Game {
     if (this.potg.active) {
       if (gpMeta.skipPressed) {
         this.potg.trySkip();
+      }
+    } else if (this.hud.isMapVoteOpen && !this.adminPanel?.isOpen && !this.chat.typing) {
+      if (gpMeta.spectateDelta !== 0) {
+        this.hud.moveMapVoteFocus(gpMeta.spectateDelta);
+      }
+      if (gpMeta.skipPressed) {
+        this.hud.confirmMapVoteFocus();
       }
     } else {
       if (gpMeta.pausePressed && !this.adminPanel?.isOpen && !this.chat.typing) {
@@ -1559,17 +1603,17 @@ export class Game {
 
     if (this.potg.active) {
       this.potg.updatePlayback(rawDt, this.gamepad.activeMode === 'gamepad', this.map);
-      // Keep online host wall-clock auto-rematch check alive even during POTG replay
+      // Keep online host wall-clock auto-rematch check alive if a deadline was already active
       if (
         this.endedHandled &&
+        this.mapVoteActive &&
         this.nextMatchAt > 0 &&
         this.netRole === 'host' &&
         this.net.inRoom &&
         Date.now() >= this.nextMatchAt
       ) {
-        this.nextMatchAt = 0;
         this.potg.stopPlayback(false);
-        this.startOnlineAsHost(false);
+        this.launchNextVotedMatch();
       }
     } else if (this.hitstop > 0) {
       this.hitstop = Math.max(0, this.hitstop - rawDt);
@@ -2042,23 +2086,8 @@ export class Game {
       const breakdown = this.awardMatchRewards(local, res);
       this.tracker.onMatchEnd();
       const isOnline = this.netRole === 'host' || this.netRole === 'client';
-      if (isOnline) {
-        if (this.netRole === 'host') {
-          this.nextMatchAt = Date.now() + ONLINE_NEXT_MATCH_SEC * 1000;
-          this.world.nextMatchAt = this.nextMatchAt;
-          res.nextMatchAt = this.nextMatchAt;
-          this.net.sendWorldState(this.world.serializeNet());
-        } else {
-          this.nextMatchAt =
-            this.world.nextMatchAt > 0
-              ? this.world.nextMatchAt
-              : res.nextMatchAt && res.nextMatchAt > 0
-                ? res.nextMatchAt
-                : Date.now() + ONLINE_NEXT_MATCH_SEC * 1000;
-        }
-      } else {
-        this.nextMatchAt = 0;
-      }
+      // Keep timer dormant while Play of the Game plays so the full 15s Map Vote begins right after POTG
+      this.resetMapVoteState();
       const unlockedKits = this.profile.data.unlockedKits;
       const openFinalScoreboard = (): void => {
         if (this.state === 'menu') return;
@@ -2074,7 +2103,31 @@ export class Game {
               : res.winnerId === local.id;
           this.announcer.play(localWon ? 'victory' : 'defeat');
         }
-        const initialSecs = isOnline ? Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)) : 0;
+
+        // Start 15-second Post-Match Map Voting window (wall-clock synced for online rooms)
+        this.mapVoteActive = true;
+        if (this.netRole === 'host' || this.netRole === 'offline') {
+          this.nextMatchAt = Date.now() + POST_MATCH_VOTE_SEC * 1000;
+          this.mapVoteTotalVoters = this.getHumanVoterCount();
+          if (this.netRole === 'host') {
+            this.world.nextMatchAt = this.nextMatchAt;
+            res.nextMatchAt = this.nextMatchAt;
+            this.net.sendWorldState(this.world.serializeNet());
+            this.refreshAndBroadcastMapVotes();
+          }
+        } else {
+          if (this.nextMatchAt <= 0) {
+            this.nextMatchAt =
+              this.world.nextMatchAt > 0
+                ? this.world.nextMatchAt
+                : Date.now() + POST_MATCH_VOTE_SEC * 1000;
+          }
+          if (this.mapVoteTotalVoters <= 1 && this.net.room) {
+            this.mapVoteTotalVoters = Math.max(1, this.net.room.players.length);
+          }
+        }
+
+        const initialSecs = Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000));
         this.hud.showEndOverlay(
           this.world,
           res,
@@ -2082,13 +2135,11 @@ export class Game {
           breakdown,
           {
             onPlayAgain: () => {
-              this.nextMatchAt = 0;
-              if (this.netRole === 'host') this.startOnlineAsHost(false);
-              else if (this.netRole === 'offline') this.startMatch(false);
-              else this.toLobby();
+              // Host / Solo "Force Start": immediately resolve winning map & launch next match
+              this.launchNextVotedMatch();
             },
             onLobby: () => {
-              this.nextMatchAt = 0;
+              this.resetMapVoteState();
               this.toLobby();
             },
             onQuickKitChange: isOnline
@@ -2104,6 +2155,15 @@ export class Game {
           this.netRole,
           initialSecs,
           isOnline ? { current: this.profile.data.kit, unlocked: unlockedKits } : undefined,
+          {
+            currentMap: this.map.id,
+            mode: this.world.mode,
+            counts: this.mapVoteCounts,
+            localVote: this.localMapVote,
+            totalVoters: this.mapVoteTotalVoters,
+            canVote: !this.isGhostSpectating,
+            onVote: (mapId: MapId) => this.submitLocalMapVote(mapId),
+          },
         );
       };
 
@@ -2130,21 +2190,131 @@ export class Game {
       }
     }
 
-    // Wall-clock 10-second rematch countdown in online rooms (tab-throttle proof; promotes non-ghost spectators)
-    if (
-      this.endedHandled &&
-      this.nextMatchAt > 0 &&
-      (this.netRole === 'host' || this.netRole === 'client')
-    ) {
+    // Wall-clock 15-second Post-Match Map Vote countdown (Solo & Online; tab-throttle proof)
+    if (this.endedHandled && this.mapVoteActive && this.nextMatchAt > 0) {
       if (this.netRole === 'client' && this.world.nextMatchAt > 0 && this.world.nextMatchAt !== this.nextMatchAt) {
         this.nextMatchAt = this.world.nextMatchAt;
       }
       const secsLeft = Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000));
       this.hud.updateEndCountdown(secsLeft);
-      if (Date.now() >= this.nextMatchAt && this.netRole === 'host' && this.net.inRoom) {
-        this.nextMatchAt = 0;
-        this.startOnlineAsHost(false);
+      if (Date.now() >= this.nextMatchAt) {
+        if ((this.netRole === 'host' && this.net.inRoom) || this.netRole === 'offline') {
+          this.launchNextVotedMatch();
+        }
       }
+    }
+  }
+
+  private resetMapVoteState(): void {
+    this.nextMatchAt = 0;
+    this.mapVoteActive = false;
+    this.mapVotes.clear();
+    this.mapVoteCounts = {};
+    this.localMapVote = null;
+    this.mapVoteTotalVoters = 1;
+    this.mapVoteWinning = null;
+  }
+
+  /** Human-only voter count (bots NEVER vote; Ghost Spectators excluded). */
+  private getHumanVoterCount(): number {
+    if (this.netRole === 'offline') return 1;
+    return Math.max(1, this.net.room?.players.length ?? 1);
+  }
+
+  private isValidVoteOption(mapId: MapId): boolean {
+    if (!MAP_LIST.some((m) => m.id === mapId)) return false;
+    if (this.world.mode === 'ctf' && mapId === 'sandbox') return false;
+    return true;
+  }
+
+  private submitLocalMapVote(mapId: MapId): void {
+    if (!this.endedHandled || !this.mapVoteActive || this.isGhostSpectating) return;
+    if (!this.isValidVoteOption(mapId)) return;
+    this.localMapVote = mapId;
+    this.audio.ui();
+    if (this.netRole === 'client') {
+      this.net.sendMapVote(mapId);
+      this.hud.updateMapVoteUI(this.mapVoteCounts, this.localMapVote, this.mapVoteTotalVoters, this.mapVoteWinning);
+      return;
+    }
+    const voterKey = this.netRole === 'host' ? this.net.socketId || 'host' : 'local';
+    this.mapVotes.set(voterKey, mapId);
+    this.refreshAndBroadcastMapVotes();
+  }
+
+  private handleRemoteMapVote(socketId: string, mapId: MapId): void {
+    if (this.netRole !== 'host' || !this.endedHandled) return;
+    if (!this.isValidVoteOption(mapId)) return;
+    this.mapVotes.set(socketId, mapId);
+    this.refreshAndBroadcastMapVotes();
+  }
+
+  private refreshAndBroadcastMapVotes(): void {
+    const counts: Partial<Record<MapId, number>> = {};
+    for (const mapId of this.mapVotes.values()) {
+      if (!this.isValidVoteOption(mapId)) continue;
+      counts[mapId] = (counts[mapId] ?? 0) + 1;
+    }
+    this.mapVoteCounts = counts;
+    this.mapVoteTotalVoters = this.getHumanVoterCount();
+    this.hud.updateMapVoteUI(counts, this.localMapVote, this.mapVoteTotalVoters, this.mapVoteWinning);
+    if (this.netRole === 'host') {
+      this.net.sendMapVoteState({
+        counts,
+        nextMatchAt: this.nextMatchAt,
+        totalVoters: this.mapVoteTotalVoters,
+        winningMap: this.mapVoteWinning,
+      });
+    }
+  }
+
+  /**
+   * Resolves the next playable map strictly from human votes:
+   * - Highest vote count wins.
+   * - Ties among 2+ options break uniformly at random.
+   * - Zero votes falls back to a random eligible map (avoiding repeating the last played map).
+   * - If `'random'` wins, rolls uniformly across all eligible playable maps.
+   */
+  private resolveVotedMap(): PlayableMapId {
+    const pool: PlayableMapId[] = this.world.mode === 'ctf' ? CTF_MAPS : PLAYABLE_MAPS;
+    const counts = new Map<MapId, number>();
+    let maxVotes = 0;
+    for (const mapId of this.mapVotes.values()) {
+      if (!this.isValidVoteOption(mapId)) continue;
+      const next = (counts.get(mapId) ?? 0) + 1;
+      counts.set(mapId, next);
+      if (next > maxVotes) maxVotes = next;
+    }
+
+    if (maxVotes === 0) {
+      const fresh = pool.filter((m) => m !== this.map.id);
+      return pick(fresh.length > 0 ? fresh : pool);
+    }
+
+    const tied: MapId[] = [];
+    for (const [id, c] of counts) {
+      if (c === maxVotes) tied.push(id);
+    }
+    const chosen = pick(tied);
+    if (chosen === 'random') {
+      return pick(pool);
+    }
+    return chosen;
+  }
+
+  private launchNextVotedMatch(): void {
+    if (!this.endedHandled || !this.mapVoteActive) return;
+    this.mapVoteActive = false;
+    this.nextMatchAt = 0;
+    const winner = this.resolveVotedMap();
+    this.mapVoteWinning = winner;
+    if (this.netRole === 'host' && this.net.inRoom) {
+      this.refreshAndBroadcastMapVotes();
+      this.startOnlineAsHost(false, winner);
+    } else if (this.netRole === 'offline') {
+      this.startMatch(false, winner);
+    } else {
+      this.toLobby();
     }
   }
 
