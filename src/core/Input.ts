@@ -47,6 +47,9 @@ export class Input {
   /** True strictly while actively in a match (not in lobby/menu) to suppress disruptive browser shortcuts. */
   matchActive = false;
   onEscape: (() => void) | null = null;
+  onKbmActivity: (() => void) | null = null;
+  private lastActivityMouseX = -999;
+  private lastActivityMouseY = -999;
 
   constructor(target: HTMLCanvasElement) {
     window.addEventListener('keydown', (e) => {
@@ -61,6 +64,7 @@ export class Input {
 
       if (!this.keys.has(k)) this.pressed.add(k);
       this.keys.add(k);
+      this.onKbmActivity?.();
       if (k === 'Escape') this.onEscape?.();
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
@@ -72,8 +76,14 @@ export class Input {
       const r = target.getBoundingClientRect();
       this.mouseX = e.clientX - r.left;
       this.mouseY = e.clientY - r.top;
+      if (Math.hypot(this.mouseX - this.lastActivityMouseX, this.mouseY - this.lastActivityMouseY) > 4) {
+        this.lastActivityMouseX = this.mouseX;
+        this.lastActivityMouseY = this.mouseY;
+        this.onKbmActivity?.();
+      }
     });
     target.addEventListener('mousedown', (e) => {
+      this.onKbmActivity?.();
       if (e.button === 0) {
         this.mouseDown = true;
         this.mousePressed = true;
@@ -95,6 +105,7 @@ export class Input {
       (e) => {
         if (this.matchActive) {
           this.wheel += Math.sign(e.deltaY);
+          this.onKbmActivity?.();
           e.preventDefault();
         }
       },

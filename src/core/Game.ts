@@ -37,6 +37,7 @@ import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
 import { Camera } from './Camera';
+import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
 import { pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
@@ -145,6 +146,11 @@ export class Game {
   private bgWorker: Worker | null = null;
   private bgTimerActive = false;
   private input: Input;
+  private gamepad = new GamepadManager();
+  private gpTabHeld = false;
+  private mobileCompact = false;
+  private portraitDismissed = false;
+  private rotateOverlayEl: HTMLDivElement;
   private camera = new Camera();
   private map: GameMap;
   private particles: ParticleSystem;
@@ -230,6 +236,7 @@ export class Game {
   private chActive = false;
   private lastChGap = -1;
   private lastChLocked = false;
+  private lastChAssist = false;
   private lastChHitAlpha = -1;
   private lastChHitRed = false;
 
@@ -242,6 +249,9 @@ export class Game {
     this.announcer.preload();
 
     this.input = new Input(canvas);
+    this.input.onKbmActivity = () => {
+      this.gamepad.notifyKbmActivity();
+    };
     this.input.onEscape = () => {
       if (this.adminPanel?.isOpen) {
         this.adminPanel.close();
@@ -250,6 +260,30 @@ export class Game {
       if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
       else if (this.state === 'paused') this.resume();
     };
+
+    // Dismissible mobile portrait -> rotate-to-landscape overlay (never shown on desktop)
+    this.rotateOverlayEl = document.createElement('div');
+    this.rotateOverlayEl.className = 'rotate-landscape-overlay';
+    this.rotateOverlayEl.innerHTML = `
+      <div class="rotate-card" role="dialog" aria-label="Rotate to Landscape">
+        <div class="rotate-icon" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="54" height="54" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="20" y="8" width="24" height="44" rx="4" />
+            <circle cx="32" cy="46" r="1.8" fill="currentColor" stroke="none" />
+            <path d="M50 18a20 20 0 0 1 4 22" stroke="#f5b942" />
+            <polyline points="50,36 54,40 58,36" stroke="#f5b942" />
+          </svg>
+        </div>
+        <div class="rotate-title">ROTATE TO LANDSCAPE</div>
+        <div class="rotate-sub">Turn your device sideways for the best widescreen arena view with your controller.</div>
+        <button type="button" class="rotate-dismiss-btn" data-act="dismiss-rotate">Continue in Portrait</button>
+      </div>
+    `;
+    this.rotateOverlayEl.querySelector('[data-act="dismiss-rotate"]')?.addEventListener('click', () => {
+      this.portraitDismissed = true;
+      this.rotateOverlayEl.classList.remove('active');
+    });
+    overlay.appendChild(this.rotateOverlayEl);
 
     this.hud = new HUD(overlay);
     this.hud.onNukeClick = () => {
@@ -510,8 +544,25 @@ export class Game {
     });
 
     this.world = this.createWorld('tdm', true);
+    this.gamepad.onConnectionChange = () => {
+      this.menu.setGamepadStatus(this.gamepad.connected, this.gamepad.brand, this.gamepad.controllerName);
+      this.updateMobileLayout();
+      this.resize();
+    };
+    this.gamepad.onModeChange = () => {
+      this.renderDirty = true;
+    };
+    this.menu.setGamepadStatus(this.gamepad.connected, this.gamepad.brand, this.gamepad.controllerName);
+    this.updateMobileLayout();
     this.resize();
-    window.addEventListener('resize', () => this.resize());
+    window.addEventListener('resize', () => {
+      this.updateMobileLayout();
+      this.resize();
+    });
+    window.addEventListener('orientationchange', () => {
+      this.updateMobileLayout();
+      this.resize();
+    });
 
     this.canvas.addEventListener('mousedown', (e) => {
       this.audio.unlock();
@@ -607,7 +658,7 @@ export class Game {
     window.addEventListener(
       'mousemove',
       (e) => {
-        if (this.chActive) {
+        if (this.chActive && this.gamepad.activeMode === 'kbm') {
           this.chEl.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
         }
       },
@@ -726,7 +777,31 @@ export class Game {
     this.net.destroy();
     this.fpsEl.remove();
     this.chEl.remove();
+    this.rotateOverlayEl.remove();
     this.chat.destroy();
+  }
+
+  private detectMobileViewport(): boolean {
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const touchCapable = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+    const minSide = Math.min(window.innerWidth, window.innerHeight);
+    return coarse || (touchCapable && minSide <= 920);
+  }
+
+  private updateMobileLayout(): void {
+    const mobile = this.detectMobileViewport();
+    const portrait = window.innerHeight > window.innerWidth;
+    const mobileCtrl = mobile && this.gamepad.connected;
+    const compact = mobile && (this.gamepad.connected || window.innerWidth <= 960);
+
+    if (!portrait) this.portraitDismissed = false;
+
+    this.mobileCompact = compact;
+
+    document.body.classList.toggle('mobile-device', mobile);
+    document.body.classList.toggle('mobile-controller', mobileCtrl);
+    document.body.classList.toggle('mobile-portrait', mobile && portrait);
+    this.rotateOverlayEl.classList.toggle('active', mobile && portrait && !this.portraitDismissed);
   }
 
   private syncAudioSettings(): void {
@@ -770,11 +845,25 @@ export class Game {
     this.cssH = window.innerHeight;
     this.canvas.width = Math.round(this.cssW * this.dpr);
     this.canvas.height = Math.round(this.cssH * this.dpr);
+
+    // Desktop keeps exact 1050 world-unit width; mobile + controller tightens framing for crisp phone readability
+    if (this.mobileCompact && this.cssH > 0) {
+      const aspect = this.cssW / this.cssH;
+      if (aspect < 1) {
+        this.camera.setViewWidth(780);
+      } else {
+        this.camera.setViewWidth(Math.round(clamp(860 + Math.max(0, aspect - 1.65) * 140, 840, 960)));
+      }
+    } else {
+      this.camera.setViewWidth(1050);
+    }
+
     this.camera.resize(this.canvas.width, this.canvas.height);
     this.renderDirty = true;
   }
 
   private createWorld(mode: World['mode'], attract: boolean): World {
+    this.gamepad.resetMatchState(0);
     const rawMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
     const targetMapId =
       mode === 'ctf' && (rawMapId === 'sandbox' || rawMapId === 'random')
@@ -1343,6 +1432,54 @@ export class Game {
     const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
     this.lastTime = now;
 
+    // Poll Gamepad meta controls (auto input switch, Start/Options pause, View/Share scoreboard, spectate, sandbox)
+    const gpMeta = this.gamepad.pollMeta(this.state === 'playing' || this.state === 'paused');
+    if (gpMeta.pausePressed && !this.adminPanel?.isOpen && !this.chat.typing) {
+      this.audio.unlock();
+      if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
+      else if (this.state === 'paused') this.resume();
+    }
+    if (this.state === 'playing' && !this.adminPanel?.isOpen && !this.chat.typing) {
+      if (gpMeta.scoreboardHeld !== this.gpTabHeld) {
+        this.gpTabHeld = gpMeta.scoreboardHeld;
+        if (this.gpTabHeld) {
+          this.hud.setTabBoard(
+            true,
+            this.world,
+            this.localId,
+            this.profile.level,
+            this.netRole === 'offline' ? 0 : this.net.activePingMs,
+            this.playerLevels,
+            this.netRole === 'offline' ? 'local' : this.net.transportMode,
+            this.netRole === 'host',
+          );
+        } else if (!this.tabHeld) {
+          this.hud.setTabBoard(false);
+        }
+      }
+      const localForMeta = this.world.get(this.localId);
+      const canSpectate =
+        (!localForMeta && this.netRole !== 'offline') ||
+        (!!localForMeta && !localForMeta.alive && this.world.match.phase === 'live');
+      if (canSpectate && gpMeta.spectateDelta !== 0) {
+        this.cycleSpectate(gpMeta.spectateDelta);
+      } else if (this.map.id === 'sandbox' && localForMeta && localForMeta.alive) {
+        if (gpMeta.sandboxCrate) {
+          this.world.spawnCrate(
+            localForMeta.x + localForMeta.facing * 64 - CROUCH_COVER_WIDTH / 2,
+            localForMeta.y - CROUCH_COVER_HEIGHT,
+          );
+          this.audio.ui();
+        } else if (gpMeta.sandboxRespawn) {
+          this.world.respawnAllBots();
+          this.audio.ui();
+        }
+      }
+    } else if (this.gpTabHeld) {
+      this.gpTabHeld = false;
+      if (!this.tabHeld) this.hud.setTabBoard(false);
+    }
+
     // Smoothed FPS readout updated ~3x per second
     this.fpsAccum += rawDt;
     this.fpsFrames++;
@@ -1357,6 +1494,7 @@ export class Game {
     }
 
     if (this.state === 'paused' && this.netRole === 'offline') {
+      this.gamepad.finishFrame();
       this.syncCrosshair();
       if (this.renderDirty) {
         this.render();
@@ -1376,6 +1514,7 @@ export class Game {
       }
     }
 
+    this.gamepad.finishFrame();
     this.syncCrosshair();
     if (this.endedHandled && this.nextMatchAt > 0 && (this.netRole === 'host' || this.netRole === 'client')) {
       this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
@@ -1384,6 +1523,29 @@ export class Game {
     this.raf = requestAnimationFrame(this.loop);
   };
 
+  private getLocalAimWorld(): { x: number; y: number } {
+    if (this.gamepad.activeMode === 'gamepad') {
+      return { x: this.gamepad.aimWorldX, y: this.gamepad.aimWorldY };
+    }
+    return this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+  }
+
+  private getReticleScreenPos(): { x: number; y: number } {
+    if (this.gamepad.activeMode === 'gamepad') {
+      return this.camera.worldToScreen(this.gamepad.aimWorldX, this.gamepad.aimWorldY, this.dpr);
+    }
+    return { x: this.input.mouseX, y: this.input.mouseY };
+  }
+
+  private sampleLocalCommand(local: Stickman, dt: number): PlayerCommand {
+    if (this.gamepad.activeMode === 'gamepad') {
+      this.input.clearEdges();
+      return this.gamepad.buildCommand(local, this.world, dt, this.profile.data.aimAssist ?? 'strong');
+    }
+    const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+    return this.input.buildCommand(aim.x, aim.y, local.slot);
+  }
+
   private syncCrosshair(): void {
     const local = this.world.get(this.localId);
     const active = this.state === 'playing' && !!local && local.alive && this.world.match.phase !== 'ended';
@@ -1391,10 +1553,21 @@ export class Game {
       this.chActive = active;
       this.chEl.classList.toggle('active', active);
       if (active) {
-        this.chEl.style.transform = `translate3d(${this.input.mouseX}px, ${this.input.mouseY}px, 0)`;
+        const pos = this.getReticleScreenPos();
+        this.chEl.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
       }
     }
     if (!active || !local) return;
+
+    if (this.gamepad.activeMode === 'gamepad') {
+      const pos = this.getReticleScreenPos();
+      this.chEl.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+    }
+    const assistOn = this.gamepad.activeMode === 'gamepad' && this.gamepad.assistLocked;
+    if (assistOn !== this.lastChAssist) {
+      this.lastChAssist = assistOn;
+      this.chEl.classList.toggle('assist-lock', assistOn);
+    }
 
     const r = this.hud.reticleState;
     const gap = Math.round(r.spread);
@@ -1422,8 +1595,7 @@ export class Game {
       // Non-host online client: sequence-numbered prediction + 1-to-1 active input stream + remote interpolation
       let cmd = emptyCommand();
       if (local && this.state === 'playing' && this.world.match.phase !== 'ended') {
-        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
-        cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+        cmd = this.sampleLocalCommand(local, dt);
         cmd.seq = ++this.clientInputSeq;
 
         // Latch edge-triggered actions until sent over the wire
@@ -1527,10 +1699,9 @@ export class Game {
     } else {
       const commands = new Map<number, PlayerCommand>();
 
-      // Local player input (pure manual aiming using exact canvas rect ratio)
+      // Local player input (KBM pure manual aiming OR Gamepad with controller-only aim assist)
       if (local && this.state === 'playing' && this.world.match.phase !== 'ended') {
-        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
-        const cmd = this.input.buildCommand(aim.x, aim.y, local.slot);
+        const cmd = this.sampleLocalCommand(local, dt);
         commands.set(local.id, cmd);
       } else {
         this.input.clearEdges();
@@ -1719,7 +1890,7 @@ export class Game {
         const isLocalFocus = focus === local;
         const ox = isLocalFocus && this.netRole === 'client' ? this.world.localVisualOffX : 0;
         const oy = isLocalFocus && this.netRole === 'client' ? this.world.localVisualOffY : 0;
-        const aim = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const aim = this.getLocalAimWorld();
         const lookAhead = isLocalFocus && focus.alive && this.world.match.phase !== 'ended';
         this.camera.update(dt, focus.x + ox, focus.y + oy - 24, aim.x, aim.y, this.map.width, this.map.height, lookAhead);
       }
@@ -1734,7 +1905,7 @@ export class Game {
         this.net.sendTelemetry(this.net.activePingMs, local?.kills ?? 0, local ? Math.ceil(local.hp) : null, this.profile.level);
       }
     }
-    if (this.tabHeld && this.state === 'playing') {
+    if ((this.tabHeld || this.gpTabHeld) && this.state === 'playing') {
       this.tabUpdateT -= dt;
       if (this.tabUpdateT <= 0) {
         this.tabUpdateT = 0.25;
@@ -2503,7 +2674,7 @@ export class Game {
       // Keep the local player's rendered aim & facing locked to the exact camera transform used this frame
       const localForAim = this.world.get(this.localId);
       if (localForAim && localForAim.alive && !localForAim.rolling && this.state === 'playing' && this.world.match.phase !== 'ended') {
-        const aimW = this.camera.screenToWorld(this.input.mouseX, this.input.mouseY, this.dpr, this.canvas);
+        const aimW = this.getLocalAimWorld();
         const sh = localForAim.shoulder();
         localForAim.aim = Math.atan2(aimW.y - sh.y, aimW.x - sh.x);
         localForAim.facing = aimW.x >= localForAim.x ? 1 : -1;
@@ -2591,14 +2762,15 @@ export class Game {
       if (this.state !== 'menu') {
         const isPureSpec = !local && this.netRole !== 'offline';
         const specTarget = (local && !local.alive) || isPureSpec ? this.world.get(this.spectateId) : undefined;
+        const retPos = this.getReticleScreenPos();
         this.hud.render(
           ctx,
           this.cssW,
           this.cssH,
           this.world,
           local,
-          this.input.mouseX,
-          this.input.mouseY,
+          retPos.x,
+          retPos.y,
           this.profile.coins,
           false,
           false,
@@ -2606,6 +2778,12 @@ export class Game {
           this.netRole === 'offline' ? 0 : this.net.activePingMs,
           this.netRole === 'offline' ? 'local' : this.net.transportMode,
           this.netRole === 'host',
+          {
+            gamepadConnected: this.gamepad.connected,
+            inputMode: this.gamepad.activeMode,
+            glyphs: this.gamepad.glyphs,
+            compactMobile: this.mobileCompact,
+          },
         );
         // Draw subtle reload arc directly in canvas only while reloading
         if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {
@@ -2615,12 +2793,12 @@ export class Game {
           ctx.strokeStyle = 'rgba(0,0,0,0.5)';
           ctx.lineWidth = 3.5;
           ctx.beginPath();
-          ctx.arc(this.input.mouseX, this.input.mouseY, r, 0, Math.PI * 2);
+          ctx.arc(retPos.x, retPos.y, r, 0, Math.PI * 2);
           ctx.stroke();
           ctx.strokeStyle = '#f5b942';
           ctx.lineWidth = 2.2;
           ctx.beginPath();
-          ctx.arc(this.input.mouseX, this.input.mouseY, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
+          ctx.arc(retPos.x, retPos.y, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w.reloadProgress);
           ctx.stroke();
           ctx.restore();
         }

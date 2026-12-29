@@ -1,3 +1,4 @@
+import type { AimAssistMode, ControllerBrand } from '../core/GamepadInput';
 import { MODE_INFO, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
@@ -87,6 +88,10 @@ export class Menu {
   private movedBanner = '';
   private copiedCodeFlash = false;
   private settingsOpen = false;
+  private controlsTab: 'kbm' | 'gamepad' = 'kbm';
+  private gamepadConnected = false;
+  private gamepadBrand: ControllerBrand = 'generic';
+  private gamepadName = '';
   private pendingSpectateRoom: OnlineRoom | null = null;
   private previewRaf = 0;
   private previewT = 0;
@@ -157,6 +162,16 @@ export class Menu {
   setRoomMessage(msg: string): void {
     this.roomMsg = msg;
     if (this.visible) this.render();
+  }
+
+  setGamepadStatus(connected: boolean, brand: ControllerBrand, name: string): void {
+    const changed =
+      this.gamepadConnected !== connected || this.gamepadBrand !== brand || this.gamepadName !== name;
+    this.gamepadConnected = connected;
+    this.gamepadBrand = brand;
+    this.gamepadName = name;
+    if (connected && this.settingsOpen) this.controlsTab = 'gamepad';
+    if (changed && this.visible) this.render();
   }
 
   onRoomUpdated(room: OnlineRoom | null): void {
@@ -391,7 +406,8 @@ export class Menu {
             <div class="xp-bar"><i style="width:${xpPct}%"></i></div>
           </div>
           <div class="coin-pill" title="Strekas">${strekasIconSvg(18)}<span>${p.coins}</span><small class="streka-unit">STREKAS</small></div>
-          <button class="icon-btn" data-act="open-settings" title="Audio &amp; Game Controls">⚙ Settings</button>
+          ${this.gamepadConnected ? `<button type="button" class="icon-btn gp-topbar-pill" data-act="open-settings" title="${escapeAttr(this.gamepadName || 'Controller Connected')}">🎮 ${this.gamepadBrand === 'playstation' ? 'PS' : 'XBOX'}</button>` : ''}
+          <button class="icon-btn" data-act="open-settings" title="Audio, Controller &amp; Game Controls">⚙ Settings</button>
           <button class="icon-btn" data-act="mute">${muted ? 'SFX: OFF' : 'SFX: ON'}</button>
         </div>
       </div>
@@ -1285,10 +1301,31 @@ export class Menu {
     });
 
     // Settings Modal (Audio + Game Controls)
-    r.querySelector('[data-act="open-settings"]')?.addEventListener('click', () => {
-      this.settingsOpen = true;
-      this.cb.onUiSound();
-      this.render();
+    r.querySelectorAll<HTMLElement>('[data-act="open-settings"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.settingsOpen = true;
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-aim-assist]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.aimAssist as AimAssistMode;
+        if (mode !== 'off' && mode !== 'standard' && mode !== 'strong') return;
+        this.profile.data.aimAssist = mode;
+        this.profile.saveAudioPrefs();
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-controls-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.controlsTab;
+        if (tab !== 'kbm' && tab !== 'gamepad') return;
+        this.controlsTab = tab;
+        this.cb.onUiSound();
+        this.render();
+      });
     });
     r.querySelectorAll<HTMLElement>('[data-act="close-settings"]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1758,6 +1795,45 @@ export class Menu {
     const masterPct = Math.round((d.masterVolume ?? 1) * 100);
     const sfxPct = Math.round((d.sfxVolume ?? 1) * 100);
     const annPct = Math.round((d.announcerVolume ?? 1) * 100);
+    const assist: AimAssistMode = d.aimAssist ?? 'strong';
+    const gpLabel = this.gamepadConnected
+      ? `${this.gamepadBrand === 'playstation' ? 'PlayStation' : this.gamepadBrand === 'xbox' ? 'Xbox' : 'Gamepad'} Connected`
+      : 'No Controller Detected — Press any button';
+    const controlsGrid =
+      this.controlsTab === 'gamepad'
+        ? `
+            <div class="controls-grid-modal">
+              <kbd>Left Stick</kbd><span>Move, Wall-Climb &amp; Pull Down to Crouch (Flick ×2 Drop)</span>
+              <kbd>Right Stick</kbd><span>360° Manual Aim (with Controller Aim Assist)</span>
+              <kbd>R2 / RT</kbd><span>Fire Weapon / Throw Held Grenade</span>
+              <kbd>L2 / LT (or L3)</kbd><span>Hold Crouch (36 px Crouch-Peek Cover)</span>
+              <kbd>✕ / A</kbd><span>Jump / Double Jump / Wall-Jump / Hold Jetpack</span>
+              <kbd>○ / B</kbd><span>Tactical Dodge Roll (or Cancel Held Grenade)</span>
+              <kbd>□ / X</kbd><span>Reload (Tap) • Drop Primary Weapon (Hold)</span>
+              <kbd>△ / Y</kbd><span>Swap Weapon (Primary / Secondary / Knife)</span>
+              <kbd>R1 / RB</kbd><span>Frag Grenade (Hold for Arc → Release to Throw)</span>
+              <kbd>L1 / LB</kbd><span>Smoke Grenade (Hold for Arc → Release to Throw)</span>
+              <kbd>R3</kbd><span>Equip Knife • Throw Knife (when Knife equipped)</span>
+              <kbd>▲ / ▼ (D-Pad)</kbd><span>Call Tactical Nuke (5-Streak) / Drop Weapon</span>
+              <kbd>OPTIONS / START</kbd><span>Pause / Match Menu • SHARE/VIEW: Scoreboard</span>
+            </div>
+          `
+        : `
+            <div class="controls-grid-modal">
+              <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
+              <kbd>Space</kbd><span>Jump / Double Jump / Wall-Jump / Jetpack</span>
+              <kbd>S / ↓</kbd><span>Crouch (tightens weapon accuracy)</span>
+              <kbd>S×2 / S+Space</kbd><span>Drop Through One-Way Platforms</span>
+              <kbd>Shift</kbd><span>Tactical Dodge Roll</span>
+              <kbd>LMB</kbd><span>Fire Weapon / Throw Equipped Grenade</span>
+              <kbd>1 / 2 / 3 / F</kbd><span>Primary / Secondary / Tactical Knife</span>
+              <kbd>4 / 5</kbd><span>Hold Frag / Smoke Grenade (RMB Cancels)</span>
+              <kbd>G / RMB</kbd><span>Throw Knife (when Knife is equipped)</span>
+              <kbd>R / X</kbd><span>Reload / Drop Primary Weapon</span>
+              <kbd>N</kbd><span>Call Tactical Nuke (5-Kill Streak)</span>
+              <kbd>Tab / Y / Esc</kbd><span>Scoreboard / Chat / Pause Menu</span>
+            </div>
+          `;
     return `
       <div class="settings-backdrop">
         <div class="settings-card" role="dialog" aria-label="Settings & Controls">
@@ -1798,21 +1874,32 @@ export class Menu {
           </div>
 
           <div class="settings-section">
-            <div class="settings-sec-title">Controls</div>
-            <div class="controls-grid-modal">
-              <kbd>A / D</kbd><span>Move &amp; Wall-Climb</span>
-              <kbd>Space</kbd><span>Jump / Double Jump / Wall-Jump / Jetpack</span>
-              <kbd>S / ↓</kbd><span>Crouch (tightens weapon accuracy)</span>
-              <kbd>S×2 / S+Space</kbd><span>Drop Through One-Way Platforms</span>
-              <kbd>Shift</kbd><span>Tactical Dodge Roll</span>
-              <kbd>LMB</kbd><span>Fire Weapon / Throw Equipped Grenade</span>
-              <kbd>1 / 2 / 3 / F</kbd><span>Primary / Secondary / Tactical Knife</span>
-              <kbd>4 / 5</kbd><span>Hold Frag / Smoke Grenade (RMB Cancels)</span>
-              <kbd>G / RMB</kbd><span>Throw Knife (when Knife is equipped)</span>
-              <kbd>R / X</kbd><span>Reload / Drop Primary Weapon</span>
-              <kbd>N</kbd><span>Call Tactical Nuke (5-Kill Streak)</span>
-              <kbd>Tab / Y / Esc</kbd><span>Scoreboard / Chat / Pause Menu</span>
+            <div class="settings-sec-head">
+              <div class="settings-sec-title" style="margin-bottom:0;">Controller &amp; Aim Assist</div>
+              <span class="gp-status-badge ${this.gamepadConnected ? 'connected' : ''}">${this.gamepadConnected ? '●' : '○'} ${escapeAttr(gpLabel)}</span>
             </div>
+            <div class="settings-audio-box">
+              <div class="settings-row settings-row-plain">
+                <span>Controller Aim Assist</span>
+                <div class="aa-seg-group" role="group" aria-label="Controller Aim Assist Strength">
+                  <button type="button" class="aa-seg-btn ${assist === 'off' ? 'active' : ''}" data-aim-assist="off">Off</button>
+                  <button type="button" class="aa-seg-btn ${assist === 'standard' ? 'active' : ''}" data-aim-assist="standard">Standard</button>
+                  <button type="button" class="aa-seg-btn ${assist === 'strong' ? 'active' : ''}" data-aim-assist="strong">Strong</button>
+                </div>
+              </div>
+              <div class="gp-assist-note">Active strictly when using a PlayStation / Xbox controller — Mouse &amp; Keyboard aiming is completely unaffected.</div>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-sec-head">
+              <div class="settings-sec-title" style="margin-bottom:0;">Controls</div>
+              <div class="aa-seg-group">
+                <button type="button" class="aa-seg-btn ${this.controlsTab === 'kbm' ? 'active' : ''}" data-controls-tab="kbm">Keyboard + Mouse</button>
+                <button type="button" class="aa-seg-btn ${this.controlsTab === 'gamepad' ? 'active' : ''}" data-controls-tab="gamepad">Controller (PS / Xbox)</button>
+              </div>
+            </div>
+            ${controlsGrid}
           </div>
         </div>
       </div>

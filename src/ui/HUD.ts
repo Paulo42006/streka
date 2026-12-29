@@ -1,3 +1,4 @@
+import type { GamepadGlyphs, InputMode } from '../core/GamepadInput';
 import type { MatchResult } from '../core/Match';
 import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type TeamId } from '../core/types';
 import type { World } from '../core/World';
@@ -44,6 +45,13 @@ export interface EndOverlayCallbacks {
   onQuickKitChange?: (kit: KitId) => void;
 }
 
+export interface HudInputState {
+  gamepadConnected: boolean;
+  inputMode: InputMode;
+  glyphs: GamepadGlyphs;
+  compactMobile: boolean;
+}
+
 /**
  * In-game HUD rendered on the canvas for crisp 60 FPS feedback, plus a small
  * DOM overlay for the end-of-round scoreboard / pause modal.
@@ -72,6 +80,7 @@ export class HUD {
   private deathTintEl: HTMLDivElement;
   private nukeBtnEl: HTMLButtonElement;
   private nukeBtnVisible = false;
+  private lastNukeHint = 'N';
   private specLobbyBtnEl: HTMLButtonElement;
   private specLobbyBtnVisible = false;
   private netBadgeEl: HTMLDivElement;
@@ -188,7 +197,11 @@ export class HUD {
     this.nukeBannerT = incoming ? 3.8 : 2.8;
   }
 
-  setNukeButtonVisible(show: boolean): void {
+  setNukeButtonVisible(show: boolean, keyLabel = 'N'): void {
+    if (keyLabel !== this.lastNukeHint) {
+      this.lastNukeHint = keyLabel;
+      this.nukeBtnEl.innerHTML = `<span class="nuke-icon">☢</span><span>CALL NUKE <b>[${escapeHtml(keyLabel)}]</b></span>`;
+    }
     if (this.nukeBtnVisible === show) return;
     this.nukeBtnVisible = show;
     this.nukeBtnEl.classList.toggle('active', show);
@@ -206,17 +219,29 @@ export class HUD {
     this.netBadgeEl.classList.toggle('active', show);
   }
 
-  private updateNetBadge(mode: GameMode, pingMs: number, transport: TransportMode, isHost: boolean): void {
+  private updateNetBadge(
+    mode: GameMode,
+    pingMs: number,
+    transport: TransportMode,
+    isHost: boolean,
+    inputState?: HudInputState,
+  ): void {
     this.setNetBadgeVisible(true);
     const isOnline = isHost || transport !== 'local';
     const shownMs = isHost ? 0 : Math.max(0, Math.round(pingMs));
-    const key = `${mode}|${isOnline ? 1 : 0}|${isHost ? 1 : 0}|${transport}|${shownMs}`;
+    const gpTag = inputState?.gamepadConnected ? inputState.glyphs.shortTag : '';
+    const gpActive = inputState?.inputMode === 'gamepad' ? 1 : 0;
+    const key = `${mode}|${isOnline ? 1 : 0}|${isHost ? 1 : 0}|${transport}|${shownMs}|${gpTag}|${gpActive}`;
     if (key === this.lastNetBadgeKey) return;
     this.lastNetBadgeKey = key;
 
+    const gpHtml = gpTag
+      ? `<span class="hud-ping-sep">•</span><span class="hud-gp-pill ${gpActive ? 'active' : ''}" title="${gpActive ? 'Gamepad active (Controller Aim Assist enabled)' : 'Gamepad connected — press any button to switch'}">🎮 ${gpTag}</span>`
+      : '';
+
     if (!isOnline) {
       this.netBadgeEl.title = 'Local Match';
-      this.netBadgeEl.innerHTML = `<span class="hud-ping-mode">LOCAL • ${mode.toUpperCase()}</span>`;
+      this.netBadgeEl.innerHTML = `<span class="hud-ping-mode">LOCAL • ${mode.toUpperCase()}</span>${gpHtml}`;
       return;
     }
 
@@ -226,7 +251,7 @@ export class HUD {
       `<span class="hud-ping-dot" style="background:${col}"></span>` +
       `<span class="hud-ping-ms" style="color:${col}">${shownMs}ms</span>` +
       `<span class="hud-ping-sep">•</span>` +
-      `<span class="hud-ping-mode">${mode.toUpperCase()}</span>`;
+      `<span class="hud-ping-mode">${mode.toUpperCase()}</span>${gpHtml}`;
   }
 
   setDeathTint(active: boolean): void {
@@ -395,8 +420,13 @@ export class HUD {
     onlinePingMs = 0,
     transport: TransportMode = 'local',
     isHost = false,
+    inputState?: HudInputState,
   ): void {
     ctx.save();
+    const compact = Boolean(inputState?.compactMobile);
+    const hudScale = compact ? clamp(Math.min(cssW / 940, cssH / 470), 0.72, 0.88) : 1;
+    const isGp = inputState?.inputMode === 'gamepad';
+    const glyphs = inputState?.glyphs;
 
     // Damage & low-HP vignette (cached gradient)
     const lowHp = local && local.alive && local.hp < 35 ? (35 - local.hp) / 35 : 0;
@@ -418,7 +448,7 @@ export class HUD {
     }
 
     // Minimal top-left ping dot + mode pill (HTML element with hover tooltip for P2P vs RELAY; updates only on change)
-    this.updateNetBadge(world.mode, onlinePingMs, transport, isHost);
+    this.updateNetBadge(world.mode, onlinePingMs, transport, isHost, inputState);
 
     // Subtle high-contrast corner pills (readable on dark Industrial AND bright Meadow/Sandbox)
     ctx.font = '700 11.5px "Chakra Petch", Rajdhani, sans-serif';
@@ -426,7 +456,7 @@ export class HUD {
     ctx.textAlign = 'left';
 
     if (world.map.id === 'sandbox') {
-      const sbTxt = '[B] SPAWN CRATE  •  [M] RESPAWN BOTS';
+      const sbTxt = isGp ? '[◀] SPAWN CRATE  •  [▶] RESPAWN BOTS' : '[B] SPAWN CRATE  •  [M] RESPAWN BOTS';
       const sbW = ctx.measureText(sbTxt).width + 14;
       ctx.fillStyle = 'rgba(10,12,18,0.78)';
       ctx.fillRect(10, 48, sbW, 18);
@@ -444,14 +474,50 @@ export class HUD {
     ctx.textAlign = 'right';
     ctx.fillText(mapTxt, cssW - 26, 22.5);
 
-    this.drawTopCenter(ctx, cssW, world, local);
-    this.drawKillFeed(ctx, cssW);
+    if (hudScale < 1) {
+      // Compact mobile + controller layout: anchor each HUD corner cleanly without clipping
+      ctx.save();
+      ctx.translate(cssW / 2, 0);
+      ctx.scale(hudScale, hudScale);
+      ctx.translate(-cssW / 2, 0);
+      this.drawTopCenter(ctx, cssW, world, local);
+      ctx.restore();
 
-    if (local) {
-      this.drawBottomLeft(ctx, cssH, local, infiniteAmmo, world.time);
-      this.drawBottomRight(ctx, cssW, cssH, local, coins);
+      ctx.save();
+      ctx.translate(cssW, 0);
+      ctx.scale(hudScale, hudScale);
+      ctx.translate(-cssW, 0);
+      this.drawKillFeed(ctx, cssW);
+      ctx.restore();
+
+      if (local) {
+        ctx.save();
+        ctx.translate(0, cssH);
+        ctx.scale(hudScale, hudScale);
+        ctx.translate(0, -cssH);
+        this.drawBottomLeft(ctx, cssH, local, infiniteAmmo, world.time, isGp ? glyphs : undefined);
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(cssW, cssH);
+        ctx.scale(hudScale, hudScale);
+        ctx.translate(-cssW, -cssH);
+        this.drawBottomRight(ctx, cssW, cssH, local, coins, isGp ? glyphs : undefined);
+        ctx.restore();
+      }
+    } else {
+      this.drawTopCenter(ctx, cssW, world, local);
+      this.drawKillFeed(ctx, cssW);
+
+      if (local) {
+        this.drawBottomLeft(ctx, cssH, local, infiniteAmmo, world.time, isGp ? glyphs : undefined);
+        this.drawBottomRight(ctx, cssW, cssH, local, coins, isGp ? glyphs : undefined);
+      }
     }
-    this.setNukeButtonVisible(Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'));
+    this.setNukeButtonVisible(
+      Boolean(!this.modalEl && local && local.alive && local.hasNuke && world.match.phase === 'live'),
+      isGp && glyphs ? glyphs.nuke : 'N',
+    );
     this.setSpectateBackVisible(Boolean(!this.modalEl && !local && world.match.phase !== 'ended'));
 
     const waitingForPlayers =
@@ -761,7 +827,14 @@ export class HUD {
     ctx.restore();
   }
 
-  private drawBottomLeft(ctx: CanvasRenderingContext2D, cssH: number, local: Stickman, infiniteAmmo: boolean, time = 0): void {
+  private drawBottomLeft(
+    ctx: CanvasRenderingContext2D,
+    cssH: number,
+    local: Stickman,
+    infiniteAmmo: boolean,
+    time = 0,
+    gp?: GamepadGlyphs,
+  ): void {
     const x = 20;
     const y = cssH - 96;
     ctx.save();
@@ -866,8 +939,12 @@ export class HUD {
       const tag =
         cur.ammo === 0
           ? isPower
-            ? 'EMPTY • SWAP [2/3]'
-            : 'RELOAD [R]'
+            ? gp
+              ? `EMPTY • SWAP [${gp.swap}]`
+              : 'EMPTY • SWAP [2/3]'
+            : gp
+              ? `RELOAD [${gp.reload}]`
+              : 'RELOAD [R]'
           : cur.def.id === 'flamer'
             ? 'LOW FUEL'
             : 'LOW AMMO';
@@ -908,7 +985,7 @@ export class HUD {
       ctx.fillText(isSmoke ? `SMOKE ×${local.smokeGrenades}` : `FRAG ×${local.grenades}`, x + primaryW - 10, sy + 26);
       ctx.font = '700 10.5px Rajdhani, sans-serif';
       ctx.fillStyle = '#cbd5e1';
-      ctx.fillText('LMB THROW • RMB CANCEL', x + primaryW - 10, sy + 44);
+      ctx.fillText(gp ? `${gp.fire} THROW • ${gp.roll} CANCEL` : 'LMB THROW • RMB CANCEL', x + primaryW - 10, sy + 44);
     } else {
       drawWeaponIcon(ctx, cur.def.id, x + 46, sy + 24, 74, 28, 'rich');
       ctx.textAlign = 'right';
@@ -1048,7 +1125,7 @@ export class HUD {
         ctx.fillText('EMPTY', sx + sideW / 2, sy + slotH - 3);
       } else if (i === 2) {
         ctx.fillStyle = local.hasKnife ? '#4ade80' : '#ff6b6d';
-        ctx.fillText(local.hasKnife ? 'G / RMB' : 'THROWN', sx + sideW / 2, sy + slotH - 3);
+        ctx.fillText(local.hasKnife ? (gp ? gp.melee : 'G / RMB') : 'THROWN', sx + sideW / 2, sy + slotH - 3);
       } else if (i === 3) {
         ctx.fillStyle = local.grenades > 0 ? '#fb923c' : '#64748b';
         ctx.fillText(`FRAG ×${local.grenades}`, sx + sideW / 2, sy + slotH - 3);
@@ -1061,7 +1138,14 @@ export class HUD {
     ctx.restore();
   }
 
-  private drawBottomRight(ctx: CanvasRenderingContext2D, cssW: number, cssH: number, local: Stickman, coins: number): void {
+  private drawBottomRight(
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number,
+    local: Stickman,
+    coins: number,
+    gp?: GamepadGlyphs,
+  ): void {
     const xRight = cssW - 20;
     const y = cssH - 74;
     ctx.save();
@@ -1120,7 +1204,7 @@ export class HUD {
 
     ctx.font = '700 12px Rajdhani, sans-serif';
     ctx.fillStyle = ready ? '#4ade80' : '#f5b942';
-    ctx.fillText(ready ? '[READY]  SHIFT' : `${local.rollCd.toFixed(1)}s`, bx + 12, y + 29);
+    ctx.fillText(ready ? `[READY]  ${gp ? gp.roll : 'SHIFT'}` : `${local.rollCd.toFixed(1)}s`, bx + 12, y + 29);
 
     // Small status dot/chevron
     ctx.fillStyle = ready ? '#4ade80' : '#555d6b';
@@ -1150,7 +1234,7 @@ export class HUD {
       ctx.fillText(hot ? 'OVERHEAT' : 'JETPACK', badgeX + bw / 2, y + 10);
       ctx.font = '700 10px Rajdhani, sans-serif';
       ctx.fillStyle = hot ? '#ff8b8d' : local.jetpacking ? '#ffae42' : '#9aa3b2';
-      ctx.fillText(hot ? 'COOLING...' : 'HOLD SPACE', badgeX + bw / 2, y + 29);
+      ctx.fillText(hot ? 'COOLING...' : gp ? `HOLD ${gp.jump}` : 'HOLD SPACE', badgeX + bw / 2, y + 29);
       badgeX -= 8;
     }
     if (local.grenades > 0) {
@@ -1167,7 +1251,7 @@ export class HUD {
       ctx.fillText(`FRAG ×${local.grenades}`, badgeX + bw / 2, y + 10);
       ctx.font = '700 10px Rajdhani, sans-serif';
       ctx.fillStyle = '#9aa3b2';
-      ctx.fillText('KEY [C]', badgeX + bw / 2, y + 29);
+      ctx.fillText(gp ? `HOLD ${gp.frag}` : 'KEY [C]', badgeX + bw / 2, y + 29);
     }
     ctx.restore();
   }

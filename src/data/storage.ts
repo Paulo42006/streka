@@ -1,3 +1,4 @@
+import type { AimAssistMode } from '../core/GamepadInput';
 import type { GameMode, KitId, MapId, MatchDuration } from '../core/types';
 import { KITS, normalizeKitId } from './kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadout } from './skins';
@@ -56,6 +57,7 @@ export interface SaveData {
   masterVolume: number;
   sfxVolume: number;
   announcerVolume: number;
+  aimAssist: AimAssistMode;
   marketListings: MarketListing[];
   marketRefreshedAt: number;
   marketFullResetAt: number;
@@ -69,6 +71,11 @@ const clampUnit = (v: unknown, fallback = 1): number => {
   const n = typeof v === 'number' ? v : Number(v);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(1, n));
+};
+
+const parseAimAssist = (v: unknown): AimAssistMode => {
+  if (v === 'off' || v === 'standard' || v === 'strong') return v;
+  return 'strong';
 };
 
 export function xpForLevel(level: number): number {
@@ -127,6 +134,7 @@ export function createGuestSaveData(): SaveData {
     masterVolume: 1,
     sfxVolume: 1,
     announcerVolume: 1,
+    aimAssist: 'strong',
     marketListings: [],
     marketRefreshedAt: 0,
     marketFullResetAt: 0,
@@ -224,6 +232,7 @@ export class Profile {
       merged.masterVolume = clampUnit(parsed.masterVolume, 1);
       merged.sfxVolume = clampUnit(parsed.sfxVolume, 1);
       merged.announcerVolume = clampUnit(parsed.announcerVolume, 1);
+      merged.aimAssist = parseAimAssist(parsed.aimAssist);
       return merged;
     } catch {
       return d;
@@ -236,6 +245,7 @@ export class Profile {
     const masterVolume = this.data.masterVolume;
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
+    const aimAssist = this.data.aimAssist;
     const cached = Profile.load();
     this.isGuest = true;
     this.userId = null;
@@ -245,6 +255,7 @@ export class Profile {
     this.data.masterVolume = masterVolume;
     this.data.sfxVolume = sfxVolume;
     this.data.announcerVolume = announcerVolume;
+    this.data.aimAssist = aimAssist;
     // Keep timed market state intact so switching to Guest cannot bypass shop cooldowns
     this.data.marketListings = cached.marketListings;
     this.data.marketRefreshedAt = cached.marketRefreshedAt;
@@ -275,6 +286,7 @@ export class Profile {
     const masterVolume = this.data.masterVolume;
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
+    const aimAssist = this.data.aimAssist;
     const mode = this.data.mode;
     const map = this.data.map;
     const duration: MatchDuration = 120;
@@ -400,6 +412,7 @@ export class Profile {
       masterVolume,
       sfxVolume,
       announcerVolume,
+      aimAssist,
       unlockedKits,
       unlockedSkins,
       skinCounts,
@@ -446,6 +459,7 @@ export class Profile {
         masterVolume: this.data.masterVolume,
         sfxVolume: this.data.sfxVolume,
         announcerVolume: this.data.announcerVolume,
+        aimAssist: this.data.aimAssist,
       };
       localStorage.setItem(KEY, JSON.stringify(next));
     } catch {

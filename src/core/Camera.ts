@@ -16,6 +16,10 @@ export class Camera {
   offX = 0;
   offY = 0;
 
+  setViewWidth(w: number): void {
+    this.viewW = clamp(w, 720, 1280);
+  }
+
   resize(pxW: number, pxH: number): void {
     this.zoom = pxW / this.viewW;
     this.viewH = pxH / this.zoom;
