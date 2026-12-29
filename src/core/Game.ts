@@ -168,6 +168,13 @@ export class Game {
   private hud: HUD;
   private potg: BestKillReplay;
   private lastRawDt = FIXED_DT;
+  private menuRenderAcc = 0;
+  private hudInputState = {
+    gamepadConnected: false,
+    inputMode: 'kbm' as 'kbm' | 'gamepad',
+    glyphs: null as unknown as GamepadManager['glyphs'],
+    compactMobile: false,
+  };
   private menu: Menu;
   private profileModal: ProfileModal;
   private adminPanel: AdminPanel;
@@ -1015,12 +1022,17 @@ export class Game {
   }
 
   private resize(): void {
-    // Lock DPR to 1.0 for crisp, locked 60 FPS on integrated laptop GPUs
+    // Cap DPR at 1.0 for locked high FPS on integrated laptop GPUs; only resize GPU buffer on actual change
     this.dpr = Math.min(window.devicePixelRatio || 1, 1.0);
     this.cssW = window.innerWidth;
     this.cssH = window.innerHeight;
-    this.canvas.width = Math.round(this.cssW * this.dpr);
-    this.canvas.height = Math.round(this.cssH * this.dpr);
+    const targetW = Math.round(this.cssW * this.dpr);
+    const targetH = Math.round(this.cssH * this.dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+    this.input?.syncRect();
 
     // Desktop keeps exact 1050 world-unit width; mobile + controller tightens framing for crisp phone readability
     if (this.mobileCompact && this.cssH > 0) {
@@ -1034,7 +1046,7 @@ export class Game {
       this.camera.setViewWidth(1050);
     }
 
-    this.camera.resize(this.canvas.width, this.canvas.height);
+    this.camera.resize(this.canvas.width, this.canvas.height, this.cssW, this.cssH);
     this.renderDirty = true;
   }
 
@@ -1744,14 +1756,18 @@ export class Game {
       this.hitstop = Math.max(0, this.hitstop - rawDt);
     } else {
       this.acc += rawDt;
-      while (this.acc >= FIXED_DT) {
+      let steps = 0;
+      while (this.acc >= FIXED_DT && steps < 3) {
         this.fixedUpdate(FIXED_DT);
         this.acc -= FIXED_DT;
+        steps++;
         if (this.potg.active) {
           this.acc = 0;
           break;
         }
       }
+      // Discard spiral-of-death backlog after background tab switches so frame pacing stays steady
+      if (this.acc > FIXED_DT * 2) this.acc = 0;
     }
 
     this.gamepad.finishFrame();
@@ -1759,7 +1775,19 @@ export class Game {
     if (this.endedHandled && this.nextMatchAt > 0 && (this.netRole === 'host' || this.netRole === 'client')) {
       this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
     }
-    this.render();
+    // In Lobby Menu, pace background attract canvas at ~30 Hz so Lobby UI & live skin previews stay silky-smooth;
+    // in live matches, render every native frame (60 / 120 / 144 Hz).
+    if (this.state === 'menu') {
+      this.menuRenderAcc += rawDt;
+      if (this.menuRenderAcc >= 1 / 30 || this.renderDirty) {
+        this.menuRenderAcc = 0;
+        this.renderDirty = false;
+        this.render();
+      }
+    } else {
+      this.menuRenderAcc = 0;
+      this.render();
+    }
     this.raf = requestAnimationFrame(this.loop);
   };
 
@@ -2871,7 +2899,7 @@ export class Game {
         }
         const prevVictimStreak = this.playerStreaks.get(e.victimId) ?? 0;
         this.playerStreaks.set(e.victimId, 0);
-        if (victim && (this.state === 'playing' || this.state === 'paused') && !this.endedHandled) {
+        if (victim && e.cause !== 'nuke' && (this.state === 'playing' || this.state === 'paused') && !this.endedHandled) {
           this.potg.recordKill(this.world, killer, victim, e.cause, e.headshot, e.dirX, e.dirY, e.force, prevVictimStreak);
         }
         if (e.victimId === this.localId) {
@@ -3302,7 +3330,14 @@ export class Game {
 
       this.map.renderBackground(ctx, this.camera);
       this.map.renderGeometry(ctx, t, this.camera);
-      this.particles.renderDecals(ctx);
+
+      // Viewport culling bounds (160px safety margin so capes/weapons/explosions never pop at edges)
+      const vl = this.camera.left - 160;
+      const vr = this.camera.left + this.camera.viewW + 160;
+      const vt = this.camera.top - 160;
+      const vb = this.camera.top + this.camera.viewH + 160;
+
+      this.particles.renderDecals(ctx, vl, vt, vr, vb);
 
       // CTF flag bases & planted/dropped flags
       for (const fl of this.world.flags) {
@@ -3310,8 +3345,11 @@ export class Game {
         drawWorldFlag(ctx, fl, t);
       }
 
-      // Breakable wooden crates, blue balloon airdrop crates, sentry turrets & ground pickups
-      for (const c of this.world.crates) drawBreakableCrate(ctx, c);
+      // Breakable wooden crates, blue balloon airdrop crates, sentry turrets & ground pickups (viewport culled)
+      for (const c of this.world.crates) {
+        if (c.x + c.w < vl || c.x > vr || c.y + c.h < vt || c.y > vb) continue;
+        drawBreakableCrate(ctx, c);
+      }
       for (const a of this.world.airdrops) drawAirdropCrate(ctx, a, t);
       const localTurretRef = this.world.get(this.localId);
       for (const tr of this.world.turrets) {
@@ -3320,17 +3358,24 @@ export class Game {
           Boolean(localTurretRef && (this.world.mode === 'tdm' || this.world.mode === 'ctf') && tr.team === localTurretRef.team);
         drawSentryTurret(ctx, tr, t, friendly);
       }
-      for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
+      for (const pk of this.world.pickups) {
+        if (pk.x < vl || pk.x > vr || pk.y < vt || pk.y > vb) continue;
+        drawPickup(ctx, pk, t);
+      }
 
-      // Ragdolls
-      for (const r of this.ragdolls) r.render(ctx);
+      // Ragdolls (culled when off-screen)
+      for (const r of this.ragdolls) {
+        const rp = r.pts[1];
+        if (rp && (rp.x < vl || rp.x > vr || rp.y < vt || rp.y > vb)) continue;
+        r.render(ctx);
+      }
 
       // Live projectiles, thrown knives, grenades & falling nuke warheads
-      this.renderProjectiles(ctx);
+      this.renderProjectiles(ctx, vl, vt, vr, vb);
       for (const g of this.world.grenades) drawGrenade(ctx, g);
       for (const nb of this.world.nukeBombs) drawNukeBomb(ctx, nb);
 
-      // Stickmen + lightweight dodge-roll afterimage ghosts
+      // Stickmen + lightweight dodge-roll afterimage ghosts (viewport culled)
       const local = this.world.get(this.localId);
       if (this.state === 'playing' && local && local.alive) {
         if (local.isHoldingGrenade && !local.rolling && !local.holstered) {
@@ -3341,14 +3386,16 @@ export class Game {
         }
       }
       const showTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
+      const clothDt = this.lastRawDt || FIXED_DT;
       for (const p of this.world.players) {
         if (!p.alive) continue;
+        if (p.x < vl || p.x > vr || p.y < vt || p.y > vb) continue;
         for (const g of p.rollGhosts) {
           const a = (g.life / g.maxLife) * 0.18;
           drawStickmanGhost(ctx, g.pose, p.skin.color, a);
         }
         const pose = computePose(p.poseInput());
-        p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, this.lastRawDt || 1 / 60, {
+        p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, clothDt, {
           rolling: p.rolling,
           recoil: p.recoil,
         });
@@ -3385,8 +3432,8 @@ export class Game {
       // Dense Smoke Grenade clouds rendered AFTER stickmen & name-tags so they physically block line of sight
       for (const sc of this.world.smokes) drawSmokeCloud(ctx, sc, t);
 
-      this.particles.render(ctx);
-      this.particles.renderGlow(ctx);
+      this.particles.render(ctx, vl, vt, vr, vb);
+      this.particles.renderGlow(ctx, vl, vt, vr, vb);
       this.particles.renderText(ctx);
 
       // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
@@ -3395,6 +3442,10 @@ export class Game {
         const isPureSpec = !local && this.netRole !== 'offline';
         const specTarget = (local && !local.alive) || isPureSpec ? this.world.get(this.spectateId) : undefined;
         const retPos = this.getReticleScreenPos();
+        this.hudInputState.gamepadConnected = this.gamepad.connected;
+        this.hudInputState.inputMode = this.gamepad.activeMode;
+        this.hudInputState.glyphs = this.gamepad.glyphs;
+        this.hudInputState.compactMobile = this.mobileCompact;
         this.hud.render(
           ctx,
           this.cssW,
@@ -3410,12 +3461,7 @@ export class Game {
           this.netRole === 'offline' ? 0 : this.net.activePingMs,
           this.netRole === 'offline' ? 'local' : this.net.transportMode,
           this.netRole === 'host',
-          {
-            gamepadConnected: this.gamepad.connected,
-            inputMode: this.gamepad.activeMode,
-            glyphs: this.gamepad.glyphs,
-            compactMobile: this.mobileCompact,
-          },
+          this.hudInputState,
         );
         // Draw subtle reload arc directly in canvas only while reloading
         if (this.state === 'playing' && local && local.alive && local.weapon.reloading) {
@@ -3543,11 +3589,12 @@ export class Game {
     ctx.restore();
   }
 
-  private renderProjectiles(ctx: CanvasRenderingContext2D): void {
+  private renderProjectiles(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
     if (this.world.projectiles.length === 0) return;
     ctx.save();
     ctx.lineCap = 'round';
     for (const pr of this.world.projectiles) {
+      if (pr.x < vl || pr.x > vr || pr.y < vt || pr.y > vb) continue;
       if (pr.weaponId === 'rpg') {
         const ang = Math.atan2(pr.vy, pr.vx);
         ctx.save();

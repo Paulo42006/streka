@@ -229,17 +229,30 @@ function poly(ctx: CanvasRenderingContext2D, p: Poly): void {
 }
 
 const PATTERN_CACHE = new Map<string, CanvasPattern | null>();
+const SHARED_PAT_MATRIX = typeof DOMMatrix !== 'undefined' ? new DOMMatrix() : null;
 
 function buildWeaponPattern(ctx: CanvasRenderingContext2D, key: string): CanvasPattern | null {
   if (PATTERN_CACHE.has(key)) return PATTERN_CACHE.get(key) ?? null;
   if (typeof document === 'undefined') return null;
   const c = document.createElement('canvas');
-  c.width = 24;
-  c.height = 24;
+  c.width = key === 'rainbow' ? 48 : 24;
+  c.height = key === 'rainbow' ? 8 : 24;
   const p = c.getContext('2d');
   if (!p) return null;
 
   switch (key) {
+    case 'rainbow': {
+      const g = p.createLinearGradient(0, 0, 48, 0);
+      g.addColorStop(0, '#ff3b47');
+      g.addColorStop(0.2, '#ffd44d');
+      g.addColorStop(0.4, '#22e56b');
+      g.addColorStop(0.6, '#00d8ff');
+      g.addColorStop(0.8, '#b14dff');
+      g.addColorStop(1, '#ff3b47');
+      p.fillStyle = g;
+      p.fillRect(0, 0, 48, 8);
+      break;
+    }
     case 'woodland_camo':
       p.fillStyle = '#4d6237';
       p.fillRect(0, 0, 24, 24);
@@ -409,15 +422,19 @@ function resolveWeaponStyle(
   fill: string,
   finishKey: string | undefined,
   time: number,
-): string | CanvasPattern | CanvasGradient {
+): string | CanvasPattern {
   const key = finishKey && finishKey !== 'default' ? finishKey : fill;
   if (key === 'rainbow') {
-    const h0 = Math.floor(time * 260) % 360;
-    const g = ctx.createLinearGradient(-16, -6, 36, 6);
-    g.addColorStop(0, `hsl(${h0}, 100%, 56%)`);
-    g.addColorStop(0.5, `hsl(${(h0 + 120) % 360}, 100%, 56%)`);
-    g.addColorStop(1, `hsl(${(h0 + 240) % 360}, 100%, 56%)`);
-    return g;
+    const pat = buildWeaponPattern(ctx, 'rainbow');
+    if (pat) {
+      if (SHARED_PAT_MATRIX) {
+        SHARED_PAT_MATRIX.e = (time * 38) % 48;
+        SHARED_PAT_MATRIX.f = 0;
+        pat.setTransform(SHARED_PAT_MATRIX);
+      }
+      return pat;
+    }
+    return resolveSkinColor('rainbow', time);
   }
   if (
     key === 'woodland_camo' ||
@@ -433,11 +450,13 @@ function resolveWeaponStyle(
     const pat = buildWeaponPattern(ctx, key);
     if (pat) {
       if (
-        typeof DOMMatrix !== 'undefined' &&
+        SHARED_PAT_MATRIX &&
         (key === 'magma_cracks' || key === 'galaxy_swirl' || key === 'aurora_pulse' || key === 'void_sovereign')
       ) {
         const speed = key === 'void_sovereign' ? 16 : key === 'aurora_pulse' ? 18 : 11;
-        pat.setTransform(new DOMMatrix().translate((time * speed) % 24, (time * speed * 0.5) % 24));
+        SHARED_PAT_MATRIX.e = (time * speed) % 24;
+        SHARED_PAT_MATRIX.f = (time * speed * 0.5) % 24;
+        pat.setTransform(SHARED_PAT_MATRIX);
       }
       return pat;
     }

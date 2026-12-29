@@ -14,6 +14,7 @@ export interface Particle {
   max: number;
   size: number;
   color: string;
+  rgbColor?: string;
   rot: number;
   vr: number;
   grav: number;
@@ -33,13 +34,14 @@ interface Decal {
   blobs: { dx: number; dy: number; r: number }[];
 }
 
-const MAX_PARTICLES = 280;
-const MAX_DECALS = 40;
+const MAX_PARTICLES = 240;
+const MAX_DECALS = 36;
 
-/** Client-side visual effects: never affects simulation. */
+/** Client-side visual effects: never affects simulation. Uses object pooling to avoid GC spikes. */
 export class ParticleSystem {
   list: Particle[] = [];
   decals: Decal[] = [];
+  private pool: Particle[] = [];
   private solids: Solid[];
   private glowSprites = new Map<string, HTMLCanvasElement>();
 
@@ -72,27 +74,40 @@ export class ParticleSystem {
   }
 
   clear(): void {
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.pool.length < MAX_PARTICLES) this.pool.push(this.list[i]);
+    }
     this.list.length = 0;
     this.decals.length = 0;
   }
 
   add(p: Partial<Particle> & { kind: PKind; x: number; y: number }): Particle {
     const life = p.life ?? 1;
-    const part: Particle = {
-      vx: 0,
-      vy: 0,
-      size: 2,
-      color: '#fff',
-      rot: 0,
-      vr: 0,
-      grav: 0,
-      drag: 0,
-      ...p,
-      life,
-      max: life,
-    };
+    const color = p.color ?? '#fff';
+    const part: Particle = this.pool.pop() ?? ({} as Particle);
+    part.kind = p.kind;
+    part.x = p.x;
+    part.y = p.y;
+    part.vx = p.vx ?? 0;
+    part.vy = p.vy ?? 0;
+    part.life = life;
+    part.max = life;
+    part.size = p.size ?? 2;
+    part.color = color;
+    part.rgbColor = p.kind === 'smoke' || p.kind === 'tracer' ? `rgb(${color})` : undefined;
+    part.rot = p.rot ?? 0;
+    part.vr = p.vr ?? 0;
+    part.grav = p.grav ?? 0;
+    part.drag = p.drag ?? 0;
+    part.text = p.text;
+    part.x2 = p.x2;
+    part.y2 = p.y2;
+    part.big = p.big;
+    part.resting = false;
+
     if (this.list.length >= MAX_PARTICLES) {
-      // O(1) drop oldest via overwrite of random ambient slot or index 0 swap
+      const evicted = this.list[0];
+      if (this.pool.length < MAX_PARTICLES) this.pool.push(evicted);
       this.list[0] = part;
       return part;
     }
@@ -642,7 +657,10 @@ export class ParticleSystem {
     for (let i = 0; i < this.list.length; i++) {
       const p = this.list[i];
       p.life -= dt;
-      if (p.life <= 0) continue;
+      if (p.life <= 0) {
+        if (this.pool.length < MAX_PARTICLES) this.pool.push(p);
+        continue;
+      }
       if (p.drag) {
         const k = Math.max(0, 1 - p.drag * dt);
         p.vx *= k;
@@ -671,6 +689,7 @@ export class ParticleSystem {
         const ny = p.y + p.vy * dt;
         if (pointInSolid(solids, nx, ny)) {
           this.addDecal(nx, ny);
+          if (this.pool.length < MAX_PARTICLES) this.pool.push(p);
           continue;
         }
         p.x = nx;
@@ -693,10 +712,11 @@ export class ParticleSystem {
     this.decals.length = d;
   }
 
-  renderDecals(ctx: CanvasRenderingContext2D): void {
+  renderDecals(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
+    ctx.fillStyle = '#8f0d17';
     for (const d of this.decals) {
+      if (d.x < vl || d.x > vr || d.y < vt || d.y > vb) continue;
       ctx.globalAlpha = Math.min(1, d.life / 2) * 0.85;
-      ctx.fillStyle = '#8f0d17';
       ctx.beginPath();
       for (const b of d.blobs) {
         ctx.moveTo(d.x + b.dx + b.r, d.y + b.dy);
@@ -707,22 +727,26 @@ export class ParticleSystem {
     ctx.globalAlpha = 1;
   }
 
-  /** Normal-blended particles (smoke, blood, shells). */
-  render(ctx: CanvasRenderingContext2D): void {
-    for (const p of this.list) {
+  /** Normal-blended particles (smoke, blood, shells) with zero per-frame string allocations & viewport culling. */
+  render(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
+    for (let i = 0; i < this.list.length; i++) {
+      const p = this.list[i];
+      if (p.x < vl || p.x > vr || p.y < vt || p.y > vb) continue;
       const t = p.life / p.max;
       switch (p.kind) {
         case 'smoke': {
           const r = p.size * (1 + (1 - t) * 2.2);
-          ctx.fillStyle = `rgba(${p.color},${0.22 * t})`;
+          ctx.globalAlpha = 0.22 * t;
+          ctx.fillStyle = p.rgbColor ?? '#c8c8cd';
           ctx.beginPath();
           ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
           ctx.fill();
           break;
         }
         case 'blood':
+          ctx.globalAlpha = 1;
           ctx.fillStyle = p.color;
-          ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+          ctx.fillRect(p.x - p.size * 0.5, p.y - p.size * 0.5, p.size, p.size);
           break;
         case 'shell':
           ctx.save();
@@ -735,13 +759,16 @@ export class ParticleSystem {
           break;
       }
     }
+    ctx.globalAlpha = 1;
   }
 
   /** Bright FX (sparks, flashes, tracers, embers, cached glow sprites) — zero composite-op switches. */
-  renderGlow(ctx: CanvasRenderingContext2D): void {
+  renderGlow(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
     ctx.save();
     ctx.lineCap = 'round';
-    for (const p of this.list) {
+    for (let i = 0; i < this.list.length; i++) {
+      const p = this.list[i];
+      if (p.kind !== 'tracer' && (p.x < vl || p.x > vr || p.y < vt || p.y > vb)) continue;
       const t = p.life / p.max;
       switch (p.kind) {
         case 'spark':
@@ -768,7 +795,7 @@ export class ParticleSystem {
         case 'tracer': {
           const mx = (p.x + p.x2!) * 0.5;
           const my = (p.y + p.y2!) * 0.5;
-          ctx.strokeStyle = `rgb(${p.color})`;
+          ctx.strokeStyle = p.rgbColor ?? '#ffd78c';
           ctx.lineWidth = p.size;
           ctx.globalAlpha = t * 0.38;
           ctx.beginPath();

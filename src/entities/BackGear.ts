@@ -127,10 +127,12 @@ export class BackGearSim {
     }
 
     // ---- Multi-segment Verlet chain for capes & scarves ----
+    const adx = anchorX - this.prevAnchorX;
+    const ady = anchorY - this.prevAnchorY;
     const teleported =
       !this.initialized ||
       this.nodes.length !== spec.count ||
-      Math.hypot(anchorX - this.prevAnchorX, anchorY - this.prevAnchorY) > 120;
+      adx * adx + ady * ady > 14400;
 
     if (teleported) {
       this.nodes = [];
@@ -187,7 +189,7 @@ export class BackGearSim {
       n.y += ivy + ay * dt2;
     }
 
-    // Distance constraint relaxation (3 iterations — super light and snappy)
+    // Distance constraint relaxation (3 iterations — fast scalar sqrt, zero allocations)
     const seg = isRolling ? spec.segLen * 0.78 : spec.segLen;
     for (let iter = 0; iter < 3; iter++) {
       this.nodes[0].x = anchorX;
@@ -197,7 +199,8 @@ export class BackGearSim {
         const b = this.nodes[i];
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        const d = Math.hypot(dx, dy) || 0.001;
+        const dSq = dx * dx + dy * dy;
+        const d = dSq > 1e-6 ? Math.sqrt(dSq) : 0.001;
         const diff = (d - seg) / d;
         if (i === 1) {
           b.x -= dx * diff;
@@ -231,6 +234,13 @@ export class BackGearSim {
   }
 }
 
+// Reusable zero-allocation scratch buffers for procedural cloth chains & ribbon extrusion
+const PROC_CHAIN: Vec2[] = Array.from({ length: 6 }, () => ({ x: 0, y: 0 }));
+const RIBBON_LX = new Float64Array(8);
+const RIBBON_LY = new Float64Array(8);
+const RIBBON_RX = new Float64Array(8);
+const RIBBON_RY = new Float64Array(8);
+
 /** Procedural fallback chain when rendering static thumbnails, replays, or ragdolls without a live BackGearSim. */
 function proceduralChain(
   gear: BackGear,
@@ -239,19 +249,24 @@ function proceduralChain(
   vx: number,
   vy: number,
   time: number,
-): Vec2[] {
+): { pts: Vec2[]; len: number } {
   const spec = CLOTH_SPECS[gear] ?? { count: 5, segLen: 5.5, gravity: 450, drag: 0.88, windBias: 150, breezeAmp: 35 };
-  const pts: Vec2[] = [{ x: neck.x - facing * 1.4, y: neck.y + 1.5 }];
+  const count = Math.min(spec.count, PROC_CHAIN.length);
+  const rootX = neck.x - facing * 1.4;
+  const rootY = neck.y + 1.5;
+  PROC_CHAIN[0].x = rootX;
+  PROC_CHAIN[0].y = rootY;
   const trail = clamp((-facing * vx) / 210, -0.8, 1.55);
+  const posTrail = trail > 0 ? trail : 0;
   const rise = clamp(vy / 520, -0.7, 1.0);
-  for (let i = 1; i < spec.count; i++) {
-    const u = i / (spec.count - 1);
+  const invLast = 1 / Math.max(1, count - 1);
+  for (let i = 1; i < count; i++) {
+    const u = i * invLast;
     const wave = Math.sin(time * 6.2 - i * 0.9) * (1.4 + u * 2.2);
-    const bx = pts[0].x - facing * (i * spec.segLen * (0.58 + 0.34 * Math.max(0, trail))) + wave * 0.45;
-    const by = pts[0].y + i * spec.segLen * (0.72 - 0.25 * Math.max(0, trail) - 0.24 * rise) + wave * 0.7;
-    pts.push({ x: bx, y: by });
+    PROC_CHAIN[i].x = rootX - facing * (i * spec.segLen * (0.58 + 0.34 * posTrail)) + wave * 0.45;
+    PROC_CHAIN[i].y = rootY + i * spec.segLen * (0.72 - 0.25 * posTrail - 0.24 * rise) + wave * 0.7;
   }
-  return pts;
+  return { pts: PROC_CHAIN, len: count };
 }
 
 function getChain(
@@ -262,35 +277,37 @@ function getChain(
   vy: number,
   time: number,
   sim?: BackGearSim,
-): Vec2[] {
+): { pts: Vec2[]; len: number } {
   if (sim && sim.nodes.length >= 2) {
-    return sim.nodes;
+    return { pts: sim.nodes, len: sim.nodes.length };
   }
   return proceduralChain(gear, neck, facing, vx, vy, time);
 }
 
-/** Draw a tapered ribbon polygon along a Verlet node chain (zero GC thrash, smooth curve). */
-function fillRibbon(ctx: CanvasRenderingContext2D, pts: Vec2[], widthStart: number, widthEnd: number): void {
-  if (pts.length < 2) return;
-  const left: Vec2[] = [];
-  const right: Vec2[] = [];
-  const last = pts.length - 1;
+/** Draw a tapered ribbon polygon along a Verlet node chain (zero per-frame heap allocations). */
+function fillRibbon(ctx: CanvasRenderingContext2D, pts: Vec2[], len: number, widthStart: number, widthEnd: number): void {
+  if (len < 2) return;
+  const last = len - 1;
+  const invLast = 1 / last;
   for (let i = 0; i <= last; i++) {
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(last, i + 1)];
+    const prev = pts[i > 0 ? i - 1 : 0];
+    const next = pts[i < last ? i + 1 : last];
     const tx = next.x - prev.x;
     const ty = next.y - prev.y;
-    const len = Math.hypot(tx, ty) || 1;
-    const nx = -ty / len;
-    const ny = tx / len;
-    const w = (widthStart + (widthEnd - widthStart) * (i / last)) * 0.5;
-    left.push({ x: pts[i].x + nx * w, y: pts[i].y + ny * w });
-    right.push({ x: pts[i].x - nx * w, y: pts[i].y - ny * w });
+    const dSq = tx * tx + ty * ty;
+    const inv = dSq > 1e-6 ? 1 / Math.sqrt(dSq) : 1;
+    const nx = -ty * inv;
+    const ny = tx * inv;
+    const w = (widthStart + (widthEnd - widthStart) * (i * invLast)) * 0.5;
+    RIBBON_LX[i] = pts[i].x + nx * w;
+    RIBBON_LY[i] = pts[i].y + ny * w;
+    RIBBON_RX[i] = pts[i].x - nx * w;
+    RIBBON_RY[i] = pts[i].y - ny * w;
   }
   ctx.beginPath();
-  ctx.moveTo(left[0].x, left[0].y);
-  for (let i = 1; i < left.length; i++) ctx.lineTo(left[i].x, left[i].y);
-  for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i].x, right[i].y);
+  ctx.moveTo(RIBBON_LX[0], RIBBON_LY[0]);
+  for (let i = 1; i <= last; i++) ctx.lineTo(RIBBON_LX[i], RIBBON_LY[i]);
+  for (let i = last; i >= 0; i--) ctx.lineTo(RIBBON_RX[i], RIBBON_RY[i]);
   ctx.closePath();
   ctx.fill();
 }
@@ -363,38 +380,38 @@ export function drawBackGearBehind(
     }
 
     case 'ranger_bandana': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       // Twin short trailing knot tails behind neck
       ctx.strokeStyle = '#7f2f25';
       ctx.lineWidth = 3.2;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y + 1);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y + i * 0.7);
+      for (let i = 1; i < len; i++) ctx.lineTo(pts[i].x, pts[i].y + i * 0.7);
       ctx.stroke();
 
       ctx.fillStyle = '#b84233';
-      fillRibbon(ctx, pts, 4.4, 1.6);
+      fillRibbon(ctx, pts, len, 4.4, 1.6);
       ctx.strokeStyle = '#f5d0a9';
       ctx.lineWidth = 0.85;
       ctx.beginPath();
       ctx.moveTo(pts[1].x, pts[1].y);
-      ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+      ctx.lineTo(pts[len - 1].x, pts[len - 1].y);
       ctx.stroke();
       break;
     }
 
     case 'slate_scarf': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       ctx.fillStyle = '#475569';
-      fillRibbon(ctx, pts, 5.2, 3.6);
+      fillRibbon(ctx, pts, len, 5.2, 3.6);
       ctx.strokeStyle = '#94a3b8';
       ctx.lineWidth = 1.0;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      for (let i = 1; i < len; i++) ctx.lineTo(pts[i].x, pts[i].y);
       ctx.stroke();
       // Subtle knit end fringe
-      const tip = pts[pts.length - 1];
+      const tip = pts[len - 1];
       ctx.strokeStyle = '#cbd5e1';
       ctx.lineWidth = 0.9;
       ctx.beginPath();
@@ -437,37 +454,37 @@ export function drawBackGearBehind(
 
     // ==================== RARE ====================
     case 'crimson_ninja_scarf': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       // Shadow under-tail for split shinobi look
       ctx.strokeStyle = '#7f1d1d';
       ctx.lineWidth = 3.2;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y + 1.5);
-      for (let i = 1; i < pts.length; i++) {
+      for (let i = 1; i < len; i++) {
         ctx.lineTo(pts[i].x + Math.sin(time * 7 + i) * 1.2, pts[i].y + 2.4 + i * 0.5);
       }
       ctx.stroke();
 
       // Main vivid crimson flowing shinobi ribbon
       ctx.fillStyle = '#dc2626';
-      fillRibbon(ctx, pts, 5.4, 1.4);
+      fillRibbon(ctx, pts, len, 5.4, 1.4);
       ctx.strokeStyle = '#fca5a5';
       ctx.lineWidth = 0.85;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y - 1);
-      for (let i = 1; i < pts.length - 1; i++) ctx.lineTo(pts[i].x, pts[i].y - 0.8);
+      for (let i = 1; i < len - 1; i++) ctx.lineTo(pts[i].x, pts[i].y - 0.8);
       ctx.stroke();
       break;
     }
 
     case 'desert_shemagh': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       ctx.fillStyle = '#d6c29f';
-      fillRibbon(ctx, pts, 6.2, 4.4);
+      fillRibbon(ctx, pts, len, 6.2, 4.4);
       // Checkered desert keffiyeh dark stitch ticks
       ctx.strokeStyle = '#3f3428';
       ctx.lineWidth = 1.1;
-      for (let i = 1; i < pts.length; i++) {
+      for (let i = 1; i < len; i++) {
         ctx.beginPath();
         ctx.moveTo(pts[i].x - 1.5, pts[i].y - 1.4);
         ctx.lineTo(pts[i].x + 1.5, pts[i].y + 1.4);
@@ -477,20 +494,21 @@ export function drawBackGearBehind(
     }
 
     case 'striped_wool_scarf': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       ctx.fillStyle = '#9f1239';
-      fillRibbon(ctx, pts, 5.6, 4.6);
+      fillRibbon(ctx, pts, len, 5.6, 4.6);
       // Alternating gold & cream wool stripes
-      for (let i = 1; i < pts.length; i++) {
+      for (let i = 1; i < len; i++) {
         ctx.strokeStyle = i % 2 === 1 ? '#facc15' : '#fef3c7';
         ctx.lineWidth = 2.0;
         const p = pts[i];
         const prev = pts[i - 1];
         const dx = p.x - prev.x;
         const dy = p.y - prev.y;
-        const l = Math.hypot(dx, dy) || 1;
-        const nx = (-dy / l) * 2.1;
-        const ny = (dx / l) * 2.1;
+        const dSq = dx * dx + dy * dy;
+        const inv = dSq > 1e-6 ? 2.1 / Math.sqrt(dSq) : 2.1;
+        const nx = -dy * inv;
+        const ny = dx * inv;
         ctx.beginPath();
         ctx.moveTo(p.x - nx, p.y - ny);
         ctx.lineTo(p.x + nx, p.y + ny);
@@ -534,14 +552,14 @@ export function drawBackGearBehind(
 
     // ==================== EPIC ====================
     case 'nomad_cape': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       // Wide weathered desert nomad cloak with torn ragged bottom hem
       ctx.fillStyle = '#574c3d';
-      fillRibbon(ctx, pts, 7.5, 13.5);
+      fillRibbon(ctx, pts, len, 7.5, 13.5);
       ctx.fillStyle = '#786851';
-      fillRibbon(ctx, pts.slice(0, Math.max(2, pts.length - 1)), 5.8, 9.2);
+      fillRibbon(ctx, pts, Math.max(2, len - 1), 5.8, 9.2);
       // Ragged tattered hem strips at tip
-      const tip = pts[pts.length - 1];
+      const tip = pts[len - 1];
       ctx.strokeStyle = '#3e352a';
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -554,21 +572,22 @@ export function drawBackGearBehind(
     }
 
     case 'hero_cape': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       // Dark scarlet inner fold
       ctx.fillStyle = '#991b1b';
-      fillRibbon(ctx, pts, 7.2, 14.5);
+      fillRibbon(ctx, pts, len, 7.2, 14.5);
       // Vibrant heroic crimson outer cape
       ctx.fillStyle = '#ef4444';
-      fillRibbon(ctx, pts, 6.2, 11.4);
+      fillRibbon(ctx, pts, len, 6.2, 11.4);
       // Crisp gold trim along bottom hem
-      const prev = pts[pts.length - 2];
-      const tip = pts[pts.length - 1];
+      const prev = pts[len - 2];
+      const tip = pts[len - 1];
       const dx = tip.x - prev.x;
       const dy = tip.y - prev.y;
-      const l = Math.hypot(dx, dy) || 1;
-      const nx = (-dy / l) * 5.2;
-      const ny = (dx / l) * 5.2;
+      const dSq = dx * dx + dy * dy;
+      const inv = dSq > 1e-6 ? 5.2 / Math.sqrt(dSq) : 5.2;
+      const nx = -dy * inv;
+      const ny = dx * inv;
       ctx.strokeStyle = '#facc15';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -645,7 +664,7 @@ export function drawBackGearBehind(
 
     // ==================== LEGENDARY ====================
     case 'vampire_cloak': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       const sheen = resolveSkinColor('rainbow', time * 0.45);
       // Dramatic tall pointed black-and-crimson high collar behind neck/head
       ctx.fillStyle = '#0f0a14';
@@ -661,15 +680,15 @@ export function drawBackGearBehind(
 
       // Wide dramatic dark cloak with glowing crimson inner lining
       ctx.fillStyle = '#7f1d1d';
-      fillRibbon(ctx, pts, 8.8, 16.5);
+      fillRibbon(ctx, pts, len, 8.8, 16.5);
       ctx.fillStyle = '#120d18';
-      fillRibbon(ctx, pts, 7.6, 13.8);
+      fillRibbon(ctx, pts, len, 7.6, 13.8);
       // Subtle animated prismatic trim along the trailing edge
       ctx.strokeStyle = sheen;
       ctx.lineWidth = 1.15;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      for (let i = 1; i < len; i++) ctx.lineTo(pts[i].x, pts[i].y);
       ctx.stroke();
       break;
     }
@@ -730,28 +749,29 @@ export function drawBackGearBehind(
 
     // ==================== MYTHIC ====================
     case 'royal_velvet_cape': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       const imperialGlow = resolveSkinColor('royal_amethyst', time);
       // Rich deep imperial purple outer velvet cape
       ctx.fillStyle = '#3b0764';
-      fillRibbon(ctx, pts, 9.2, 17.0);
+      fillRibbon(ctx, pts, len, 9.2, 17.0);
       ctx.fillStyle = '#6d28d9';
-      fillRibbon(ctx, pts, 7.6, 14.2);
+      fillRibbon(ctx, pts, len, 7.6, 14.2);
       // Animated cosmic purple shimmer stripe down center fold
       ctx.strokeStyle = imperialGlow;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      for (let i = 1; i < len; i++) ctx.lineTo(pts[i].x, pts[i].y);
       ctx.stroke();
       // Gleaming gold brocade bottom hem border
-      const prev = pts[pts.length - 2];
-      const tip = pts[pts.length - 1];
+      const prev = pts[len - 2];
+      const tip = pts[len - 1];
       const dx = tip.x - prev.x;
       const dy = tip.y - prev.y;
-      const l = Math.hypot(dx, dy) || 1;
-      const nx = (-dy / l) * 6.8;
-      const ny = (dx / l) * 6.8;
+      const dSq = dx * dx + dy * dy;
+      const inv = dSq > 1e-6 ? 6.8 / Math.sqrt(dSq) : 6.8;
+      const nx = -dy * inv;
+      const ny = dx * inv;
       ctx.strokeStyle = '#ffd44d';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
@@ -770,32 +790,34 @@ export function drawBackGearBehind(
     }
 
     case 'phantom_void_scarf': {
-      const pts = getChain(gear, neck, facing, vx, vy, time, sim);
+      const { pts, len } = getChain(gear, neck, facing, vx, vy, time, sim);
       // Outer cosmic purple aura glow
       ctx.fillStyle = 'rgba(155, 48, 255, 0.34)';
-      fillRibbon(ctx, pts, 8.2, 4.5);
+      fillRibbon(ctx, pts, len, 8.2, 4.5);
       // Deep void obsidian-violet core scarf
       ctx.fillStyle = '#1b0736';
-      fillRibbon(ctx, pts, 5.6, 2.2);
+      fillRibbon(ctx, pts, len, 5.6, 2.2);
       // Luminous lavender-purple edge filament
       ctx.strokeStyle = '#c084fc';
       ctx.lineWidth = 1.25;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y - 1);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y - 0.8);
+      for (let i = 1; i < len; i++) ctx.lineTo(pts[i].x, pts[i].y - 0.8);
       ctx.stroke();
       // Subtle animated cosmic stardust motes drifting off the scarf tail
       for (let k = 0; k < 4; k++) {
-        const idx = Math.min(pts.length - 1, 2 + (k % (pts.length - 2)));
+        const idx = Math.min(len - 1, 2 + (k % Math.max(1, len - 2)));
         const p = pts[idx];
         const phase = (time * 2.4 + k * 1.7) % 1;
         const px = p.x - facing * phase * 9 + Math.sin(time * 5 + k * 2.1) * 2.5;
         const py = p.y - phase * 5.5 + Math.cos(time * 4 + k * 1.9) * 2.5;
-        ctx.fillStyle = k % 2 === 0 ? `rgba(192, 132, 252, ${(1 - phase) * 0.9})` : `rgba(245, 208, 254, ${(1 - phase) * 0.95})`;
+        ctx.fillStyle = k % 2 === 0 ? '#c084fc' : '#f5d0fe';
+        ctx.globalAlpha = (1 - phase) * 0.92;
         ctx.beginPath();
         ctx.arc(px, py, 1.35 * (1 - phase * 0.45), 0, Math.PI * 2);
         ctx.fill();
       }
+      ctx.globalAlpha = 1;
       break;
     }
 

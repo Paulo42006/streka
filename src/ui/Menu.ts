@@ -2551,9 +2551,32 @@ export class Menu {
     const ctx = c.getContext('2d');
     if (!ctx) return;
 
-    const tick = () => {
-      if (!this.root || (this.tab !== 'collection' && this.tab !== 'market' && this.tab !== 'profile')) return;
-      this.previewT += 0.016;
+    let lastPaint = 0;
+    const previewSkin: SkinLoadout = { ...this.profile.data.equipped };
+
+    const tick = (now: number) => {
+      if (!this.root || !c.isConnected || (this.tab !== 'collection' && this.tab !== 'market' && this.tab !== 'profile')) {
+        this.previewRaf = 0;
+        return;
+      }
+
+      // Pause preview canvas work when tab is backgrounded or covered by a full-screen modal
+      if (document.hidden || this.waitingRoomOpen || this.serverBrowserOpen || this.settingsOpen) {
+        lastPaint = now;
+        this.previewRaf = requestAnimationFrame(tick);
+        return;
+      }
+
+      // Pace live lobby preview smoothly at ~30 FPS across 60/120/144 Hz monitors to keep Lobby UI ultra-responsive
+      const elapsedMs = lastPaint === 0 ? 33 : now - lastPaint;
+      if (elapsedMs < 32) {
+        this.previewRaf = requestAnimationFrame(tick);
+        return;
+      }
+      lastPaint = now;
+      const stepDt = Math.min(0.05, elapsedMs / 1000);
+      this.previewT += stepDt;
+
       ctx.clearRect(0, 0, c.width, c.height);
 
       const floorY = c.height - 20;
@@ -2564,21 +2587,26 @@ export class Menu {
       ctx.ellipse(c.width / 2, floorY + 2, 26, 5.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Composite hovered Black Market item onto equipped skin when previewing in Market
-      const activeSkin: SkinLoadout = { ...this.profile.data.equipped };
+      // Reuse previewSkin object (zero per-frame allocations) and composite hovered Black Market item
+      const eq = this.profile.data.equipped;
+      previewSkin.color = eq.color;
+      previewSkin.head = eq.head;
+      previewSkin.visor = eq.visor;
+      previewSkin.weapon = eq.weapon;
+      previewSkin.backGear = eq.backGear ?? 'none';
       if (this.tab === 'market' && this.marketPreviewSkinId) {
         const previewItem = getSkinById(this.marketPreviewSkinId);
         if (previewItem) {
-          if (previewItem.category === 'color') activeSkin.color = previewItem.value;
-          else if (previewItem.category === 'head') activeSkin.head = previewItem.value as HeadGear;
-          else if (previewItem.category === 'visor') activeSkin.visor = previewItem.value as VisorGear;
-          else if (previewItem.category === 'weapon') activeSkin.weapon = previewItem.value;
-          else if (previewItem.category === 'back') activeSkin.backGear = previewItem.value as BackGear;
+          if (previewItem.category === 'color') previewSkin.color = previewItem.value;
+          else if (previewItem.category === 'head') previewSkin.head = previewItem.value as HeadGear;
+          else if (previewItem.category === 'visor') previewSkin.visor = previewItem.value as VisorGear;
+          else if (previewItem.category === 'weapon') previewSkin.weapon = previewItem.value;
+          else if (previewItem.category === 'back') previewSkin.backGear = previewItem.value as BackGear;
         }
       }
 
       const kit = getKit(this.profile.data.kit);
-      // Gentle breathing sway + virtual lobby breeze so capes, scarves, wings & plumes visibly billow!
+      // Gentle breathing sway + virtual lobby breeze so capes, scarves, wings & plumes visibly billow
       const breezeVx = 58 + Math.sin(this.previewT * 1.8) * 44;
       const breathBob = Math.sin(this.previewT * 2.2) * 0.5;
       const pose = computePose({
@@ -2608,21 +2636,21 @@ export class Menu {
       });
 
       this.previewBackSim.step(
-        activeSkin.backGear,
+        previewSkin.backGear,
         pose.neck,
         pose.hip,
         pose.facing,
         breezeVx,
         pose.vy ?? 0,
         this.previewT,
-        0.016,
+        stepDt,
         { previewBreeze: 1.4 },
       );
 
       ctx.save();
       ctx.translate(c.width / 2 - 2, floorY);
       ctx.scale(sc, sc);
-      drawStickman(ctx, pose, { skin: activeSkin, team: 0, backSim: this.previewBackSim });
+      drawStickman(ctx, pose, { skin: previewSkin, team: 0, backSim: this.previewBackSim });
       ctx.restore();
 
       this.previewRaf = requestAnimationFrame(tick);

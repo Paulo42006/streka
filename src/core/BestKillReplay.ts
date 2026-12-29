@@ -306,7 +306,7 @@ export class BestKillReplay {
 
   hasClip(): boolean {
     if (this.pendingCapture) this.finalizePendingCapture();
-    return Boolean(this.frozenClip && this.frozenClip.frames.length >= 2);
+    return Boolean(this.frozenClip && this.frozenClip.meta.cause !== 'nuke' && this.frozenClip.frames.length >= 2);
   }
 
   recordTracer(x0: number, y0: number, x1: number, y1: number, heavy: boolean): void {
@@ -365,6 +365,9 @@ export class BestKillReplay {
     prevVictimStreak: number,
   ): void {
     if (this.active) return;
+
+    // Hard-exclude Nuke kills from POTG scoring, multi-kill windows, and highlight capture
+    if (cause === 'nuke') return;
 
     if (cause !== 'lava') {
       if (this.liveBloods.length >= 6) this.liveBloods.shift();
@@ -460,7 +463,6 @@ export class BestKillReplay {
 
     const muzzle = killer.muzzle();
     const isLongRange =
-      cause !== 'nuke' &&
       cause !== 'flamer' &&
       (dist >= LONG_RANGE_DIST_PX ||
         (cause === 'sniper' && dist >= 420) ||
@@ -473,11 +475,9 @@ export class BestKillReplay {
         ? 1180
         : cause === 'grenade'
           ? 690
-          : cause === 'nuke'
-            ? 1100
-            : cause === 'turret'
-              ? 2400
-              : WEAPONS[cause]?.speed || 2600;
+          : cause === 'turret'
+            ? 2400
+            : WEAPONS[cause]?.speed || 2600;
     const estTravel = clamp(dist / Math.max(400, projSpeed), 0.04, 0.65);
     const shotTime = Math.max(0, killTime - estTravel);
 

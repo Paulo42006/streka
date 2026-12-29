@@ -1222,13 +1222,13 @@ export function drawStickmanGhost(ctx: CanvasRenderingContext2D, pose: Pose, col
   ctx.lineJoin = 'round';
   ctx.strokeStyle = color;
   ctx.lineWidth = 4.6;
-  line(ctx, [pose.hip, pose.kneeR, pose.footR]);
-  line(ctx, [pose.hip, pose.kneeL, pose.footL]);
+  seg3(ctx, pose.hip, pose.kneeR, pose.footR);
+  seg3(ctx, pose.hip, pose.kneeL, pose.footL);
   ctx.lineWidth = 4;
-  line(ctx, [pose.shoulder, pose.elbowB, pose.handB]);
-  line(ctx, [pose.shoulder, pose.elbowF, pose.handF]);
+  seg3(ctx, pose.shoulder, pose.elbowB, pose.handB);
+  seg3(ctx, pose.shoulder, pose.elbowF, pose.handF);
   ctx.lineWidth = 5.6;
-  line(ctx, [pose.hip, pose.neck]);
+  seg2(ctx, pose.hip, pose.neck);
   ctx.fillStyle = color;
   ctx.beginPath();
   ctx.arc(pose.head.x, pose.head.y, 7.6, 0, Math.PI * 2);
@@ -1255,6 +1255,21 @@ function line(ctx: CanvasRenderingContext2D, pts: Vec2[]): void {
   ctx.beginPath();
   ctx.moveTo(pts[0].x, pts[0].y);
   for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+}
+
+function seg2(ctx: CanvasRenderingContext2D, a: Vec2, b: Vec2): void {
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+}
+
+function seg3(ctx: CanvasRenderingContext2D, a: Vec2, b: Vec2, c: Vec2): void {
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.lineTo(c.x, c.y);
   ctx.stroke();
 }
 
@@ -1289,14 +1304,14 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
 
   // legs
   ctx.lineWidth = 5.2;
-  line(ctx, [pose.hip, pose.kneeR, pose.footR]);
-  line(ctx, [pose.hip, pose.kneeL, pose.footL]);
+  seg3(ctx, pose.hip, pose.kneeR, pose.footR);
+  seg3(ctx, pose.hip, pose.kneeL, pose.footL);
   // back arm
   ctx.lineWidth = 4.6;
-  line(ctx, [pose.shoulder, pose.elbowB, pose.handB]);
+  seg3(ctx, pose.shoulder, pose.elbowB, pose.handB);
   // torso
   ctx.lineWidth = 6.4;
-  line(ctx, [pose.hip, pose.neck]);
+  seg2(ctx, pose.hip, pose.neck);
 
   // Subtle collar / clasp layer anchoring scarves, capes, and neck wraps cleanly to the neck
   drawBackGearCollar(ctx, look.skin.backGear, pose.neck, pose.facing, pose.time);
@@ -1329,10 +1344,16 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   ctx.lineWidth = 2;
   const tx = pose.neck.x - pose.hip.x;
   const ty = pose.neck.y - pose.hip.y;
-  const tl = Math.hypot(tx, ty) || 1;
-  const bx = pose.hip.x + (tx / tl) * 3;
-  const by = pose.hip.y + (ty / tl) * 3;
-  line(ctx, [v(bx - (ty / tl) * 3.4, by + (tx / tl) * 3.4), v(bx + (ty / tl) * 3.4, by - (tx / tl) * 3.4)]);
+  const tl = Math.sqrt(tx * tx + ty * ty) || 1;
+  const invTl = 1 / tl;
+  const bx = pose.hip.x + tx * invTl * 3;
+  const by = pose.hip.y + ty * invTl * 3;
+  const bnx = ty * invTl * 3.4;
+  const bny = tx * invTl * 3.4;
+  ctx.beginPath();
+  ctx.moveTo(bx - bnx, by + bny);
+  ctx.lineTo(bx + bnx, by - bny);
+  ctx.stroke();
 
   // weapon
   if (pose.showGun) {
@@ -1347,12 +1368,15 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   // front arm with accent armband
   ctx.strokeStyle = body;
   ctx.lineWidth = 4.8;
-  line(ctx, [pose.shoulder, pose.elbowF, pose.handF]);
+  seg3(ctx, pose.shoulder, pose.elbowF, pose.handF);
   ctx.strokeStyle = accent;
   ctx.lineWidth = 5;
   const ax = pose.elbowF.x - pose.shoulder.x;
   const ay = pose.elbowF.y - pose.shoulder.y;
-  line(ctx, [v(pose.shoulder.x + ax * 0.35, pose.shoulder.y + ay * 0.35), v(pose.shoulder.x + ax * 0.7, pose.shoulder.y + ay * 0.7)]);
+  ctx.beginPath();
+  ctx.moveTo(pose.shoulder.x + ax * 0.35, pose.shoulder.y + ay * 0.35);
+  ctx.lineTo(pose.shoulder.x + ax * 0.7, pose.shoulder.y + ay * 0.7);
+  ctx.stroke();
 
   // gloves
   ctx.fillStyle = accent.startsWith('#') ? mixHex(accent, '#000000', 0.35) : '#1f242c';
@@ -2558,34 +2582,30 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       break;
     }
     case 'ski_mirror': {
-      // Wide curved athletic ski goggles with vibrant orange-magenta-cyan mirror sheen
+      // Wide curved athletic ski goggles with vibrant orange-magenta-cyan mirror bands (zero per-frame gradients)
       ctx.fillStyle = '#f8fafc';
       ctx.fillRect(hx - r - 0.4, hy - 2.8, r * 2 + 0.8, 2.6);
       const gx = f > 0 ? hx - 0.6 : hx - 8.6;
-      const g = ctx.createLinearGradient(gx, hy - 4.2, gx + 9.2, hy + 1.2);
-      g.addColorStop(0, '#f97316');
-      g.addColorStop(0.5, '#ec4899');
-      g.addColorStop(1, '#22d3ee');
-      ctx.fillStyle = g;
+      ctx.fillStyle = '#ec4899';
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 1.15;
       ctx.beginPath();
       ctx.roundRect(gx, hy - 4.2, 9.2, 5.2, 2.3);
       ctx.fill();
+      ctx.fillStyle = '#f97316';
+      ctx.fillRect(gx + 0.8, hy - 3.6, 3.0, 4.0);
+      ctx.fillStyle = '#22d3ee';
+      ctx.fillRect(gx + 5.8, hy - 3.6, 2.6, 4.0);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.fillStyle = 'rgba(255,255,255,0.72)';
       ctx.fillRect(gx + 2.0, hy - 3.3, 4.4, 1.0);
       break;
     }
     case 'holo_prism': {
-      // Legendary angular wrap shades with animated rainbow prismatic lens & holographic glow
+      // Legendary angular wrap shades with animated dual-prism rainbow lens (zero per-frame gradients)
       const colA = resolveSkinColor('rainbow', t * 0.75);
       const colB = resolveSkinColor('rainbow', t * 0.75 + 0.35);
-      const sx = f > 0 ? hx - 1.0 : hx - 9.2;
-      const grad = ctx.createLinearGradient(sx, hy - 3.6, sx + 10.2, hy + 0.8);
-      grad.addColorStop(0, colA);
-      grad.addColorStop(1, colB);
-      ctx.fillStyle = grad;
+      ctx.fillStyle = colA;
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.0;
       ctx.beginPath();
@@ -2595,8 +2615,16 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.lineTo(hx + f * 0.8, hy + 0.3);
       ctx.closePath();
       ctx.fill();
+      ctx.fillStyle = colB;
+      ctx.beginPath();
+      ctx.moveTo(hx + f * 4.4, hy - 3.4);
+      ctx.lineTo(hx + f * 9.6, hy - 3.1);
+      ctx.lineTo(hx + f * 8.1, hy + 0.7);
+      ctx.lineTo(hx + f * 3.8, hy + 0.5);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      ctx.fillStyle = 'rgba(255,255,255,0.82)';
       ctx.fillRect(f > 0 ? hx + 3.2 : hx - 6.6, hy - 2.6, 3.2, 0.9);
       break;
     }

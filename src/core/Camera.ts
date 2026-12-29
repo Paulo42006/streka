@@ -7,6 +7,10 @@ export class Camera {
   viewW = 1050;
   viewH = 590;
   zoom = 1; // device px per world unit
+  private pxW = 1280;
+  private pxH = 720;
+  private cssW = 1280;
+  private cssH = 720;
   private trauma = 0;
   private kickX = 0;
   private kickY = 0;
@@ -22,7 +26,11 @@ export class Camera {
     this.viewW = clamp(w, 720, 1280);
   }
 
-  resize(pxW: number, pxH: number): void {
+  resize(pxW: number, pxH: number, cssW?: number, cssH?: number): void {
+    this.pxW = pxW;
+    this.pxH = pxH;
+    if (cssW && cssW > 0) this.cssW = cssW;
+    if (cssH && cssH > 0) this.cssH = cssH;
     this.zoom = pxW / this.viewW;
     this.viewH = pxH / this.zoom;
   }
@@ -103,15 +111,12 @@ export class Camera {
     return this.y - this.viewH / 2 + this.offY;
   }
 
-  /** CSS px -> world using exact canvas bounding-rect ratio (handles any browser zoom or split-screen). */
+  /** CSS px -> world using cached canvas dimensions (zero per-frame getBoundingClientRect reflows). */
   screenToWorld(sx: number, sy: number, dpr: number, canvas?: HTMLCanvasElement): { x: number; y: number } {
-    if (canvas) {
-      const r = canvas.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        const px = (sx / r.width) * canvas.width;
-        const py = (sy / r.height) * canvas.height;
-        return { x: this.left + px / this.zoom, y: this.top + py / this.zoom };
-      }
+    if (canvas && this.cssW > 0 && this.cssH > 0) {
+      const px = (sx / this.cssW) * this.pxW;
+      const py = (sy / this.cssH) * this.pxH;
+      return { x: this.left + px / this.zoom, y: this.top + py / this.zoom };
     }
     return { x: this.left + (sx * dpr) / this.zoom, y: this.top + (sy * dpr) / this.zoom };
   }

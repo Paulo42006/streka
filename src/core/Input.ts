@@ -50,10 +50,25 @@ export class Input {
   matchActive = false;
   onEscape: (() => void) | null = null;
   onKbmActivity: (() => void) | null = null;
+  private targetEl: HTMLCanvasElement;
+  private rectLeft = 0;
+  private rectTop = 0;
   private lastActivityMouseX = -999;
   private lastActivityMouseY = -999;
 
+  /** Refresh cached canvas offset (called on resize / scroll / fullscreen change — never on mousemove). */
+  syncRect(): void {
+    const r = this.targetEl.getBoundingClientRect();
+    this.rectLeft = r.left;
+    this.rectTop = r.top;
+  }
+
   constructor(target: HTMLCanvasElement) {
+    this.targetEl = target;
+    this.syncRect();
+    window.addEventListener('resize', () => this.syncRect(), { passive: true });
+    window.addEventListener('scroll', () => this.syncRect(), { passive: true });
+    document.addEventListener('fullscreenchange', () => this.syncRect());
     window.addEventListener('keydown', (e) => {
       if (isEditableTarget(e.target)) return;
       const k = e.code;
@@ -76,16 +91,21 @@ export class Input {
       this.rightDown = false;
       this.suppressAdsUntilRelease = false;
     });
-    window.addEventListener('mousemove', (e) => {
-      const r = target.getBoundingClientRect();
-      this.mouseX = e.clientX - r.left;
-      this.mouseY = e.clientY - r.top;
-      if (Math.hypot(this.mouseX - this.lastActivityMouseX, this.mouseY - this.lastActivityMouseY) > 4) {
-        this.lastActivityMouseX = this.mouseX;
-        this.lastActivityMouseY = this.mouseY;
-        this.onKbmActivity?.();
-      }
-    });
+    window.addEventListener(
+      'mousemove',
+      (e) => {
+        this.mouseX = e.clientX - this.rectLeft;
+        this.mouseY = e.clientY - this.rectTop;
+        const dx = this.mouseX - this.lastActivityMouseX;
+        const dy = this.mouseY - this.lastActivityMouseY;
+        if (dx * dx + dy * dy > 16) {
+          this.lastActivityMouseX = this.mouseX;
+          this.lastActivityMouseY = this.mouseY;
+          this.onKbmActivity?.();
+        }
+      },
+      { passive: true },
+    );
     target.addEventListener('mousedown', (e) => {
       this.onKbmActivity?.();
       if (e.button === 0) {
