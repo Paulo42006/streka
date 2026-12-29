@@ -10,7 +10,16 @@ export interface Vec2 {
 export type TeamId = 0 | 1 | 2;
 export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf' | 'gungame';
 export type MatchDuration = 60 | 90 | 120;
-export type MapId = 'industrial' | 'desert' | 'meadow' | 'sandbox' | 'random';
+export type MapId =
+  | 'industrial'
+  | 'desert'
+  | 'meadow'
+  | 'sandbox'
+  | 'villa'
+  | 'town'
+  | 'docks'
+  | 'rooftops'
+  | 'random';
 export type PlayableMapId = Exclude<MapId, 'random'>;
 export type WeaponId =
   | 'ar'

@@ -2,6 +2,7 @@ import type { Camera } from '../core/Camera';
 import type { Rect, Solid, SolidKind } from '../core/Physics';
 import type { MapId, PlayableMapId, Vec2 } from '../core/types';
 import { IndustrialMap } from './IndustrialMap';
+import { DocksMap, RooftopsMap, TownMap, VillaMap } from './NewMaps';
 import {
   CROUCH_COVER_HEIGHT,
   CROUCH_COVER_WIDTH,
@@ -935,6 +936,14 @@ export function createMap(id: MapId): GameMap {
       return new MeadowMap();
     case 'sandbox':
       return new SandboxMap();
+    case 'villa':
+      return new VillaMap();
+    case 'town':
+      return new TownMap();
+    case 'docks':
+      return new DocksMap();
+    case 'rooftops':
+      return new RooftopsMap();
     default:
       return new IndustrialMap();
   }

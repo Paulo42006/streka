@@ -28,7 +28,7 @@ import {
 import { CONTRABAND_CRATE_PRICE, type Profile } from '../data/storage';
 import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from '../entities/Stickman';
 import { WEAPONS, drawWeaponIcon } from '../entities/Weapon';
-import { MAP_LIST } from '../maps/MapBase';
+import { CTF_MAPS, MAP_LIST, PLAYABLE_MAPS } from '../maps/MapBase';
 import { isValidRoomCode } from '../net/NetAdapter';
 import type { NetworkClient, OnlineRoom, PublicRoomSummary } from '../network/NetworkClient';
 import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
@@ -410,7 +410,7 @@ export class Menu {
         <div class="panel panel-left">
           <div class="panel-title"><span>Game Mode</span><span>${room && !isHost ? 'HOST PICKS' : '2:00 Round'}</span></div>
           <div class="mode-list">${modeButtons}</div>
-          <div class="panel-title" style="margin-top:0;"><span>Arena Map</span><span>${mode === 'ctf' ? '3 CTF Maps' : '4 Maps'}</span></div>
+          <div class="panel-title" style="margin-top:0;"><span>Arena Map</span><span>${mode === 'ctf' ? `${CTF_MAPS.length} CTF Maps` : `${PLAYABLE_MAPS.length} Maps`}</span></div>
           <div class="map-grid-compact">${mapButtons}</div>
         </div>
 

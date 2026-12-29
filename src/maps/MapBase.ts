@@ -102,6 +102,30 @@ export const MAP_LIST: MapMeta[] = [
     desc: 'Spacious flat & tiered range with breakable crates, jetpacks & quick bot resets.',
   },
   {
+    id: 'villa',
+    name: 'Courtyard Villa',
+    tag: 'MEDITERRANEAN',
+    desc: 'Two-story terracotta villas flanking a sunlit fountain courtyard & balcony cover.',
+  },
+  {
+    id: 'town',
+    name: 'Shattered Town',
+    tag: 'RUINS',
+    desc: 'War-torn rubble terraces, collapsed roofs, wall-bounce arches & lower underpass.',
+  },
+  {
+    id: 'docks',
+    name: 'Blackout Docks',
+    tag: 'NIGHT PIER',
+    desc: 'Floodlit harbor containers, overhead gantry & crisp high-contrast night visibility.',
+  },
+  {
+    id: 'rooftops',
+    name: 'Rooftops',
+    tag: 'SKYLINE',
+    desc: 'Three linked urban rooftops, AC crouch cover, skylights & lower scaffolding flank.',
+  },
+  {
     id: 'random',
     name: 'Random Map',
     tag: 'SHUFFLE',
@@ -109,7 +133,18 @@ export const MAP_LIST: MapMeta[] = [
   },
 ];
 
-export const PLAYABLE_MAPS: PlayableMapId[] = ['industrial', 'desert', 'meadow', 'sandbox'];
+export const PLAYABLE_MAPS: PlayableMapId[] = [
+  'industrial',
+  'desert',
+  'meadow',
+  'sandbox',
+  'villa',
+  'town',
+  'docks',
+  'rooftops',
+];
+
+export const CTF_MAPS: PlayableMapId[] = PLAYABLE_MAPS.filter((m) => m !== 'sandbox');
 
 export interface GameMap {
   readonly id: PlayableMapId;

@@ -20,7 +20,7 @@ import {
   drawWorldFlag,
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
-import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
+import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, CTF_MAPS, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { EntityInterpBuffer } from '../network/EntityInterp';
 import {
   NetworkClient,
@@ -776,11 +776,10 @@ export class Game {
 
   private createWorld(mode: World['mode'], attract: boolean): World {
     const rawMapId = attract ? 'industrial' : this.profile.data.map ?? 'industrial';
-    const ctfMaps: World['map']['id'][] = ['industrial', 'desert', 'meadow'];
     const targetMapId =
       mode === 'ctf' && (rawMapId === 'sandbox' || rawMapId === 'random')
         ? rawMapId === 'random'
-          ? pick(ctfMaps)
+          ? pick(CTF_MAPS)
           : 'industrial'
         : rawMapId;
     this.map = createMap(targetMapId);
@@ -951,11 +950,10 @@ export class Game {
     if (resetRound) this.round = 1;
     else this.round++;
 
-    const ctfMaps: World['map']['id'][] = ['industrial', 'desert', 'meadow'];
     const resolvedMap =
       room.mode === 'ctf'
         ? room.map === 'random'
-          ? pick(ctfMaps)
+          ? pick(CTF_MAPS)
           : room.map === 'sandbox'
             ? 'industrial'
             : room.map
