@@ -1,7 +1,18 @@
 import type { Camera } from '../core/Camera';
 import type { Rect, Solid, SolidKind } from '../core/Physics';
 import type { PlayableMapId, Vec2 } from '../core/types';
-import type { CoverSpot, EdgeType, GameMap, NavEdge, NavNode, PickupSpawn } from './MapBase';
+import {
+  CROUCH_COVER_HEIGHT,
+  CROUCH_COVER_WIDTH,
+  drawCrouchCoverRim,
+  isPeekableCover,
+  type CoverSpot,
+  type EdgeType,
+  type GameMap,
+  type NavEdge,
+  type NavNode,
+  type PickupSpawn,
+} from './MapBase';
 
 export type { CoverSpot, EdgeType, NavEdge, NavNode };
 
@@ -86,21 +97,22 @@ export class IndustrialMap implements GameMap {
     this.add(790, 560, 44, 300, 'pillar', false, true);
     this.add(1566, 560, 44, 300, 'pillar', false, true);
 
-    // crates (44x44), mirrored left/right
-    const C = 44;
+    // crouch-peek cover crates (44x36) + stepped full-height double-stack at 294, mirrored left/right
+    const CW = CROUCH_COVER_WIDTH;
+    const CH = CROUCH_COVER_HEIGHT;
     const crates: [number, number][] = [
-      [250, 1000 - C],
-      [294, 1000 - C],
-      [294, 1000 - 2 * C],
-      [690, 1000 - C],
-      [380, 760 - C],
-      [260, 500 - C],
-      [900, 360 - C],
+      [250, 1000 - CH],
+      [294, 1000 - CH],
+      [294, 1000 - 2 * CH],
+      [690, 1000 - CH],
+      [380, 760 - CH],
+      [260, 500 - CH],
+      [900, 360 - CH],
     ];
     for (const [x, y] of crates) {
-      this.add(x, y, C, C, 'crate');
-      const mx = W - x - C;
-      if (mx !== x) this.add(mx, y, C, C, 'crate');
+      this.add(x, y, CW, CH, 'crate');
+      const mx = W - x - CW;
+      if (mx !== x) this.add(mx, y, CW, CH, 'crate');
     }
 
     // ladders: top sits 2px above the platform so climbers step onto it
@@ -130,23 +142,24 @@ export class IndustrialMap implements GameMap {
       { x: 1840, y: 760 },
     ];
 
-    // Destructible loot crates placed as extra tactical cover
+    // Destructible loot crates placed as extra tactical crouch-peek cover
     this.breakableSpawns = [
-      { x: 520, y: 1000 - C },
-      { x: W - 520 - C, y: 1000 - C },
-      { x: 1178, y: 1000 - C },
-      { x: 1178, y: 740 - C },
-      { x: 1178, y: 360 - C },
-      { x: 150, y: 760 - C },
-      { x: W - 150 - C, y: 760 - C },
+      { x: 520, y: 1000 - CH },
+      { x: W - 520 - CW, y: 1000 - CH },
+      { x: 1178, y: 1000 - CH },
+      { x: 1178, y: 740 - CH },
+      { x: 1178, y: 360 - CH },
+      { x: 150, y: 760 - CH },
+      { x: W - 150 - CW, y: 760 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 360, kind: 'jetpack' }];
 
-    // cover spots beside ground-level crates
+    // cover spots beside single-height crouch-peek crates (standing cleanly shoots over 36px)
     const crateList = this.solids.filter((s) => s.kind === 'crate');
-    const surfaces = [1000, 760, 500, 360];
+    const surfaces = [1000, 760, 500, 360, 740];
     for (const s of crateList) {
+      if (!isPeekableCover(s, crateList)) continue;
       const fy = s.y + s.h;
       if (!surfaces.includes(fy)) continue;
       for (const [x, side] of [
@@ -154,7 +167,7 @@ export class IndustrialMap implements GameMap {
         [s.x + s.w + 14, -1],
       ]) {
         const blocked = crateList.some((o) => o.y + o.h === fy && x > o.x - 12 && x < o.x + o.w + 12);
-        if (!blocked && this.sameSurface(x, x, fy)) this.cover.push({ x, y: fy, side });
+        if (!blocked && this.sameSurface(x, x, fy)) this.cover.push({ x, y: fy, side, height: s.h });
       }
     }
 
@@ -473,7 +486,7 @@ export class IndustrialMap implements GameMap {
           this.drawPlatform(ctx, s);
           break;
         case 'crate':
-          drawCrate(ctx, s);
+          drawCrate(ctx, s, isPeekableCover(s, this.solids));
           break;
         case 'pillar':
           this.drawPillar(ctx, s);
@@ -991,7 +1004,7 @@ function makeGrainPattern(): CanvasPattern | null {
   return x.createPattern(c, 'repeat');
 }
 
-function drawCrate(ctx: CanvasRenderingContext2D, s: Rect): void {
+function drawCrate(ctx: CanvasRenderingContext2D, s: Rect, peekable = false): void {
   ctx.fillStyle = '#5a3c1e';
   ctx.fillRect(s.x, s.y, s.w, s.h);
   ctx.fillStyle = '#9a6d3c';
@@ -1008,8 +1021,12 @@ function drawCrate(ctx: CanvasRenderingContext2D, s: Rect): void {
   ctx.moveTo(s.x + s.w - 5, s.y + 5);
   ctx.lineTo(s.x + 5, s.y + s.h - 5);
   ctx.stroke();
-  ctx.fillStyle = 'rgba(255,225,170,0.22)';
-  ctx.fillRect(s.x, s.y, s.w, 2);
+  if (peekable) {
+    drawCrouchCoverRim(ctx, s, '#d8b47c', 'rgba(255,244,214,0.72)');
+  } else {
+    ctx.fillStyle = 'rgba(255,225,170,0.22)';
+    ctx.fillRect(s.x, s.y, s.w, 2);
+  }
   ctx.fillStyle = 'rgba(0,0,0,0.25)';
   ctx.fillRect(s.x, s.y + s.h - 3, s.w, 3);
 }

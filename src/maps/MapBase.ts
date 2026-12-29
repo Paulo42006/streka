@@ -3,6 +3,44 @@ import type { Rect, Solid } from '../core/Physics';
 import type { MapId, PlayableMapId, Vec2 } from '../core/types';
 import type { PickupKind } from '../entities/WorldObjects';
 
+/**
+ * Single source of truth for tactical crouch-peek cover dimensions:
+ * - Crouched stickman hitbox top: CROUCH_H (32) + head top (32.5 px above floor) -> fully shielded behind 36 px.
+ * - Standing stickman shoulder / horizontal muzzle Y: 41 px above floor -> cleanly clears 36 px by 5 px.
+ */
+export const CROUCH_COVER_HEIGHT = 36;
+export const CROUCH_COVER_WIDTH = 44;
+
+/** True when `s` is a single-height peekable cover piece (no stacked crate resting directly on top). */
+export function isPeekableCover(s: Solid, solids: readonly Solid[]): boolean {
+  if (s.kind !== 'crate' || s.h > CROUCH_COVER_HEIGHT + 2) return false;
+  for (const o of solids) {
+    if (o === s || o.kind !== 'crate') continue;
+    const horizOverlap = o.x < s.x + s.w - 4 && o.x + o.w > s.x + 4;
+    const sitsOnTop = Math.abs(o.y + o.h - s.y) <= 4;
+    if (horizOverlap && sitsOnTop) return false;
+  }
+  return true;
+}
+
+/**
+ * Crisp visual cue along the top edge of crouch-peek cover props (zero runtime perf cost on baked maps):
+ * clean tactical top bevel cap + bright highlight rim + subtle dark underside crease.
+ */
+export function drawCrouchCoverRim(
+  ctx: CanvasRenderingContext2D,
+  s: Rect,
+  capColor = '#d4b483',
+  hiColor = 'rgba(255,244,218,0.68)',
+): void {
+  ctx.fillStyle = capColor;
+  ctx.fillRect(s.x + 1, s.y, s.w - 2, 3.5);
+  ctx.fillStyle = hiColor;
+  ctx.fillRect(s.x + 2, s.y, s.w - 4, 1.4);
+  ctx.fillStyle = 'rgba(0,0,0,0.34)';
+  ctx.fillRect(s.x + 1, s.y + 3.5, s.w - 2, 1.2);
+}
+
 export interface NavNode {
   id: number;
   x: number;
@@ -22,6 +60,7 @@ export interface CoverSpot {
   x: number;
   y: number;
   side: number;
+  height?: number;
 }
 
 export interface PickupSpawn {

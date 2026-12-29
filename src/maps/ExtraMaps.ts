@@ -3,9 +3,13 @@ import type { Rect, Solid, SolidKind } from '../core/Physics';
 import type { MapId, PlayableMapId, Vec2 } from '../core/types';
 import { IndustrialMap } from './IndustrialMap';
 import {
+  CROUCH_COVER_HEIGHT,
+  CROUCH_COVER_WIDTH,
   PLAYABLE_MAPS,
   blitCropped,
   buildNavHelpers,
+  drawCrouchCoverRim,
+  isPeekableCover,
   type CoverSpot,
   type EdgeType,
   type GameMap,
@@ -51,9 +55,10 @@ abstract class PrebakedMap implements GameMap {
     for (const e of this.edges) this.adj[e.from].push(e);
     this.nav = buildNavHelpers(this.solids, this.nodes, this.adj);
 
-    // Auto-compute crouch cover spots beside crates
+    // Auto-compute crouch-peek cover spots beside single-height peekable crates
     const crates = this.solids.filter((s) => s.kind === 'crate');
     for (const s of crates) {
+      if (!isPeekableCover(s, crates)) continue;
       const fy = s.y + s.h;
       if (!surfaces.includes(fy)) continue;
       for (const [x, side] of [
@@ -61,7 +66,7 @@ abstract class PrebakedMap implements GameMap {
         [s.x + s.w + 14, -1],
       ]) {
         const blocked = crates.some((o) => o.y + o.h === fy && x > o.x - 12 && x < o.x + o.w + 12);
-        if (!blocked && this.nav.sameSurface(x, x, fy)) this.cover.push({ x, y: fy, side });
+        if (!blocked && this.nav.sameSurface(x, x, fy)) this.cover.push({ x, y: fy, side, height: s.h });
       }
     }
   }
@@ -144,18 +149,23 @@ export class DesertMap extends PrebakedMap {
     this.add(760, 560, 36, 320, 'pillar', false, true);
     this.add(W - 796, 560, 36, 320, 'pillar', false, true);
 
-    // Static barrels/crates cover
-    const C = 44;
+    // Static barrels/crates standardized to CROUCH_COVER_HEIGHT (36px) for clean crouch-peek duels
+    const CW = CROUCH_COVER_WIDTH;
+    const CH = CROUCH_COVER_HEIGHT;
     for (const [x, y] of [
-      [420, F - C],
-      [940, F - C],
-      [1416, F - C],
-      [1936, F - C],
-      [340, 800 - C],
-      [W - 384, 800 - C],
-      [1178, 740 - C],
+      [420, F - CH],
+      [940, F - CH],
+      [1416, F - CH],
+      [1936, F - CH],
+      [340, 800 - CH],
+      [W - 384, 800 - CH],
+      [450, 560 - CH],
+      [W - 494, 560 - CH],
+      [1178, 740 - CH],
+      [1092, 480 - CH],
+      [1264, 480 - CH],
     ]) {
-      this.add(x, y, C, C, 'crate');
+      this.add(x, y, CW, CH, 'crate');
     }
 
     this.ladders = [
@@ -181,12 +191,12 @@ export class DesertMap extends PrebakedMap {
     ];
 
     this.breakableSpawns = [
-      { x: 680, y: F - C },
-      { x: 1178, y: F - C },
-      { x: 1676, y: F - C },
-      { x: 500, y: 800 - C },
-      { x: W - 544, y: 800 - C },
-      { x: 1178, y: 480 - C },
+      { x: 680, y: F - CH },
+      { x: 1178, y: F - CH },
+      { x: 1676, y: F - CH },
+      { x: 500, y: 800 - CH },
+      { x: W - 544, y: 800 - CH },
+      { x: 1178, y: 480 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 480, kind: 'jetpack' }];
@@ -376,14 +386,17 @@ export class DesertMap extends PrebakedMap {
         ctx.fillStyle = '#3d2511';
         for (let py = s.y + 20; py < s.y + s.h - 10; py += 38) ctx.fillRect(s.x, py, s.w, 3);
       } else if (s.kind === 'crate') {
-        // Wooden barrel / crate
+        // Wooden barrel / crate (crouch-peek cover with crisp top bevel rim)
         ctx.fillStyle = '#5c381a';
         ctx.fillRect(s.x, s.y, s.w, s.h);
         ctx.fillStyle = '#8c5a2f';
         ctx.fillRect(s.x + 3, s.y + 3, s.w - 6, s.h - 6);
         ctx.fillStyle = '#373b42';
-        ctx.fillRect(s.x, s.y + 10, s.w, 4);
-        ctx.fillRect(s.x, s.y + s.h - 14, s.w, 4);
+        ctx.fillRect(s.x, s.y + 9, s.w, 3.5);
+        ctx.fillRect(s.x, s.y + s.h - 11, s.w, 3.5);
+        if (isPeekableCover(s, this.solids)) {
+          drawCrouchCoverRim(ctx, s, '#d8b077', 'rgba(255,244,218,0.74)');
+        }
       } else {
         ctx.fillStyle = '#5d3e24';
         ctx.fillRect(s.x, s.y, s.w, s.h);
@@ -484,18 +497,21 @@ export class MeadowMap extends PrebakedMap {
     this.add(740, 550, 34, 300, 'pillar', false, true);
     this.add(W - 774, 550, 34, 300, 'pillar', false, true);
 
-    // Hay bales (crates) for crouch cover
-    const C = 44;
+    // Hay bales (crates) standardized to CROUCH_COVER_HEIGHT (36px) for crouch-peek cover
+    const CW = CROUCH_COVER_WIDTH;
+    const CH = CROUCH_COVER_HEIGHT;
     for (const [x, y] of [
-      [340, F - C],
-      [880, F - C],
-      [1476, F - C],
-      [2016, F - C],
-      [1178, 770 - C],
-      [460, 810 - C],
-      [W - 504, 810 - C],
+      [340, F - CH],
+      [880, F - CH],
+      [1476, F - CH],
+      [2016, F - CH],
+      [1178, 770 - CH],
+      [460, 810 - CH],
+      [W - 504, 810 - CH],
+      [560, 550 - CH],
+      [W - 604, 550 - CH],
     ]) {
-      this.add(x, y, C, C, 'crate');
+      this.add(x, y, CW, CH, 'crate');
     }
 
     this.ladders = [
@@ -521,12 +537,12 @@ export class MeadowMap extends PrebakedMap {
     ];
 
     this.breakableSpawns = [
-      { x: 520, y: F - C },
-      { x: 1178, y: F - C },
-      { x: 1836, y: F - C },
-      { x: 940, y: 770 - C },
-      { x: 1416, y: 770 - C },
-      { x: 1178, y: 490 - C },
+      { x: 520, y: F - CH },
+      { x: 1178, y: F - CH },
+      { x: 1836, y: F - CH },
+      { x: 940, y: 770 - CH },
+      { x: 1416, y: 770 - CH },
+      { x: 1178, y: 490 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 490, kind: 'jetpack' }];
@@ -674,7 +690,7 @@ export class MeadowMap extends PrebakedMap {
         ctx.fillStyle = '#946e48';
         ctx.fillRect(s.x + 4, s.y, 6, s.h);
       } else if (s.kind === 'crate') {
-        // Golden hay bale cover
+        // Golden hay bale cover (standardized crouch-peek height + bright straw top rim)
         ctx.fillStyle = '#c29232';
         ctx.fillRect(s.x, s.y, s.w, s.h);
         ctx.fillStyle = '#e0b34c';
@@ -682,6 +698,9 @@ export class MeadowMap extends PrebakedMap {
         ctx.fillStyle = '#9c6e20';
         ctx.fillRect(s.x + 11, s.y, 3, s.h);
         ctx.fillRect(s.x + s.w - 14, s.y, 3, s.h);
+        if (isPeekableCover(s, this.solids)) {
+          drawCrouchCoverRim(ctx, s, '#f2d06b', 'rgba(255,252,228,0.82)');
+        }
       } else {
         ctx.fillStyle = '#4e6f45';
         ctx.fillRect(s.x, s.y, s.w, s.h);
@@ -743,9 +762,19 @@ export class SandboxMap extends PrebakedMap {
     this.add(820, 620, 36, 360, 'pillar', false, true);
     this.add(1544, 620, 36, 360, 'pillar', false, true);
 
-    const C = 44;
-    this.add(520, F - C, C, C, 'crate');
-    this.add(1836, F - C, C, C, 'crate');
+    const CW = CROUCH_COVER_WIDTH;
+    const CH = CROUCH_COVER_HEIGHT;
+    // Symmetrical crouch-peek barricades on main range floor & center deck
+    for (const [x, y] of [
+      [520, F - CH],
+      [740, F - CH],
+      [W - 784, F - CH],
+      [1836, F - CH],
+      [1040, 820 - CH],
+      [1316, 820 - CH],
+    ]) {
+      this.add(x, y, CW, CH, 'crate');
+    }
 
     this.ladders = [
       { x: 260, y: 858, w: 28, h: F - 858 },
@@ -765,17 +794,17 @@ export class SandboxMap extends PrebakedMap {
       { x: 1660, y: 580 },
     ];
 
-    // Lots of breakable crates for easy testing
+    // Lots of breakable crates for easy testing (exact CROUCH_COVER_HEIGHT)
     this.breakableSpawns = [
-      { x: 980, y: F - C },
-      { x: 1030, y: F - C },
-      { x: 1326, y: F - C },
-      { x: 1376, y: F - C },
-      { x: 1178, y: 820 - C },
-      { x: 960, y: 580 - C },
-      { x: 1400, y: 580 - C },
-      { x: 440, y: 860 - C },
-      { x: 1920, y: 860 - C },
+      { x: 980, y: F - CH },
+      { x: 1030, y: F - CH },
+      { x: 1326, y: F - CH },
+      { x: 1376, y: F - CH },
+      { x: 1178, y: 820 - CH },
+      { x: 960, y: 580 - CH },
+      { x: 1400, y: 580 - CH },
+      { x: 440, y: 860 - CH },
+      { x: 1920, y: 860 - CH },
     ];
 
     // Guaranteed Jetpack & weapon/grenade spawns right near the center
@@ -885,6 +914,9 @@ export class SandboxMap extends PrebakedMap {
         ctx.strokeStyle = '#2d333d';
         ctx.lineWidth = 3;
         ctx.strokeRect(s.x + 1.5, s.y + 1.5, s.w - 3, s.h - 3);
+        if (isPeekableCover(s, this.solids)) {
+          drawCrouchCoverRim(ctx, s, '#f5b942', 'rgba(255,244,210,0.85)');
+        }
       } else {
         ctx.fillStyle = '#2e343e';
         ctx.fillRect(s.x, s.y, s.w, s.h);

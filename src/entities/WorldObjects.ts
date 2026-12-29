@@ -1,5 +1,6 @@
 import type { Solid } from '../core/Physics';
 import type { GrenadeKind, TeamId, Vec2, WeaponId } from '../core/types';
+import { drawCrouchCoverRim } from '../maps/MapBase';
 import { drawWeaponIcon, isPowerWeapon } from './Weapon';
 
 export type PickupKind = 'jetpack' | 'medkit' | 'ammo' | 'grenade' | 'rare_weapon' | 'shield';
@@ -175,10 +176,10 @@ export function drawBreakableCrate(ctx: CanvasRenderingContext2D, c: BreakableCr
   ctx.fillStyle = c.flash > 0 ? '#f6dfb2' : '#b28046';
   ctx.fillRect(x + 3, y + 3, w - 6, h - 6);
 
-  // Horizontal planks
+  // Horizontal planks scaled cleanly to CROUCH_COVER_HEIGHT (36px)
   ctx.fillStyle = '#8b5e2e';
-  ctx.fillRect(x + 3, y + 14, w - 6, 1.5);
-  ctx.fillRect(x + 3, y + 28, w - 6, 1.5);
+  ctx.fillRect(x + 3, y + Math.round(h * 0.35), w - 6, 1.5);
+  ctx.fillRect(x + 3, y + Math.round(h * 0.68), w - 6, 1.5);
 
   // Diagonal brace & border
   ctx.strokeStyle = '#5c3b1a';
@@ -189,10 +190,11 @@ export function drawBreakableCrate(ctx: CanvasRenderingContext2D, c: BreakableCr
   ctx.lineTo(x + w - 5, y + h - 5);
   ctx.stroke();
 
-  // Subtle gold corner studs so players immediately recognize destructible loot crates
+  // Crisp top peek-cover bevel rim + subtle gold corner studs for destructible loot crates
+  drawCrouchCoverRim(ctx, c, '#e2be78', 'rgba(255,248,224,0.82)');
   ctx.fillStyle = '#e5b94c';
-  ctx.fillRect(x + 3, y + 3, 4, 4);
-  ctx.fillRect(x + w - 7, y + 3, 4, 4);
+  ctx.fillRect(x + 3, y + 4, 4, 4);
+  ctx.fillRect(x + w - 7, y + 4, 4, 4);
   ctx.fillRect(x + 3, y + h - 7, 4, 4);
   ctx.fillRect(x + w - 7, y + h - 7, 4, 4);
 

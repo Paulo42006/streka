@@ -20,7 +20,7 @@ import {
 } from '../entities/WorldObjects';
 import type { KitDef } from '../data/kits';
 import type { SkinLoadout } from '../data/skins';
-import type { GameMap } from '../maps/MapBase';
+import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, type GameMap } from '../maps/MapBase';
 import type { NetWorldSnapshot } from '../network/NetworkClient';
 import { Match } from './Match';
 import { GRAVITY, pointInSolid, raycast, segCircle, segRect, type Solid } from './Physics';
@@ -258,8 +258,8 @@ export class World {
   }
 
   spawnCrate(x: number, y: number): BreakableCrate {
-    const w = 44;
-    const h = 44;
+    const w = CROUCH_COVER_WIDTH;
+    const h = CROUCH_COVER_HEIGHT;
     const solid: Solid = { x, y, w, h, kind: 'crate', oneWay: false, climbable: false };
     const crate: BreakableCrate = { id: this.nextObjId++, x, y, w, h, hp: 55, maxHp: 55, alive: true, flash: 0, solid };
     if (this.mode !== 'gungame') {
@@ -2336,8 +2336,8 @@ export class World {
     for (const cs of snap.crates) {
       let c = this.crates.find((x) => x.id === cs.id);
       if (!c) {
-        const solid: Solid = { x: cs.x, y: cs.y, w: 44, h: 44, kind: 'crate', oneWay: false, climbable: false };
-        c = { id: cs.id, x: cs.x, y: cs.y, w: 44, h: 44, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
+        const solid: Solid = { x: cs.x, y: cs.y, w: CROUCH_COVER_WIDTH, h: CROUCH_COVER_HEIGHT, kind: 'crate', oneWay: false, climbable: false };
+        c = { id: cs.id, x: cs.x, y: cs.y, w: CROUCH_COVER_WIDTH, h: CROUCH_COVER_HEIGHT, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
         this.crates.push(c);
         solidsDirty = true;
       } else {

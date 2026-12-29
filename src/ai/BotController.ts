@@ -2,7 +2,7 @@ import { probeWall } from '../core/Physics';
 import { clamp, emptyCommand, rand, type PlayerCommand, type Vec2 } from '../core/types';
 import type { World } from '../core/World';
 import type { Stickman } from '../entities/Stickman';
-import type { CoverSpot, GameMap, NavEdge } from '../maps/MapBase';
+import { CROUCH_COVER_HEIGHT, type CoverSpot, type GameMap, type NavEdge } from '../maps/MapBase';
 
 type BotState = 'roam' | 'engage' | 'cover' | 'pursue';
 
@@ -442,6 +442,7 @@ export class BotController {
     let best: CoverSpot | null = null;
     let bestScore = Infinity;
     for (const c of map.cover) {
+      if ((c.height ?? CROUCH_COVER_HEIGHT) > CROUCH_COVER_HEIGHT + 2) continue;
       if (Math.abs(c.y - bot.y) > 28) continue;
       if (!map.sameSurface(bot.x, c.x, c.y)) continue;
       // Crate must be on the side facing the threat

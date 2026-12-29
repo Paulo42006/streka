@@ -20,7 +20,7 @@ import {
   drawWorldFlag,
 } from '../entities/WorldObjects';
 import { createMap } from '../maps/ExtraMaps';
-import { PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
+import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { EntityInterpBuffer } from '../network/EntityInterp';
 import {
   NetworkClient,
@@ -576,7 +576,10 @@ export class Game {
       // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [M] respawn bots ([N] is reserved for Tactical Nuke)
       if (this.state === 'playing' && this.map.id === 'sandbox') {
         if (e.code === 'KeyB' && local && local.alive) {
-          this.world.spawnCrate(local.x + local.facing * 64 - 22, local.y - 44);
+          this.world.spawnCrate(
+            local.x + local.facing * 64 - CROUCH_COVER_WIDTH / 2,
+            local.y - CROUCH_COVER_HEIGHT,
+          );
           this.audio.ui();
         } else if (e.code === 'KeyM') {
           this.world.respawnAllBots();
