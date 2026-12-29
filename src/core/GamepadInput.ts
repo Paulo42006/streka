@@ -26,6 +26,7 @@ export interface GamepadGlyphs {
 
 export interface GamepadMetaActions {
   pausePressed: boolean;
+  skipPressed: boolean;
   scoreboardHeld: boolean;
   spectateDelta: number;
   sandboxCrate: boolean;
@@ -281,6 +282,7 @@ export class GamepadManager {
     this.edgesCommittedThisFrame = false;
     const out: GamepadMetaActions = {
       pausePressed: false,
+      skipPressed: false,
       scoreboardHeld: false,
       spectateDelta: 0,
       sandboxCrate: false,
@@ -317,6 +319,8 @@ export class GamepadManager {
 
     // Start / Options (btn 9) toggles pause cleanly even when paused
     if (hit(9)) out.pausePressed = true;
+    // A / Cross (btn 0) or Start / Options (btn 9) skips POTG replay cleanly
+    if (hit(0) || hit(9)) out.skipPressed = true;
     // View / Share (btn 8) holds scoreboard
     out.scoreboardHeld = btns[8];
     // Spectate cycling & Sandbox shortcuts via D-Pad Left (14) / Right (15)

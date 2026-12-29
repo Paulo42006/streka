@@ -27,6 +27,7 @@ export type AnnouncerClip =
   | 'fight'
   | 'thirty_seconds'
   | 'ten_seconds'
+  | 'play_of_the_game'
   | 'victory'
   | 'defeat'
   | 'draw';
@@ -53,6 +54,7 @@ export const ANNOUNCER_CLIPS: readonly AnnouncerClip[] = [
   'fight',
   'thirty_seconds',
   'ten_seconds',
+  'play_of_the_game',
   'victory',
   'defeat',
   'draw',
@@ -62,6 +64,7 @@ type AnnouncerPriority = 1 | 2 | 3; // 1 = normal, 2 = medium, 3 = high
 
 const CLIP_PRIORITY: Record<AnnouncerClip, AnnouncerPriority> = {
   // High priority: interrupts lower-priority callouts
+  play_of_the_game: 3,
   victory: 3,
   defeat: 3,
   draw: 3,
