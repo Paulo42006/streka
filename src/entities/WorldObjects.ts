@@ -109,6 +109,7 @@ export interface Grenade {
   team: TeamId;
   fuse: number;
   age: number;
+  bounces: number;
 }
 
 export interface SmokeCloud {

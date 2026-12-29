@@ -124,22 +124,22 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
   },
   // ---- Map-Loot Power Weapons (non-kit, finite non-reloadable ammo, excluded from Gun Game) ----
   gl: {
-    ...base, id: 'gl', name: 'Grenade Launcher', kind: 'launcher', damage: 82, headMult: 1, interval: 0.95,
-    mag: 5, reserve: 0, reload: 0, draw: 0.44, spread: 0.022, moveSpread: 0.028, bloom: 0.02, maxBloom: 0.05,
-    speed: 960, range: 1650, falloffStart: 1650, falloffEnd: 1650, falloffMin: 1, knockback: 380, killForce: 1550,
-    grip: 10, fore: 13, muzzle: 29, moveMult: 0.85, shake: 0.36, powerWeapon: true, splashRadius: 132, selfDamageMult: 0.45,
+    ...base, id: 'gl', name: 'Grenade Launcher', kind: 'launcher', damage: 145, headMult: 1, interval: 0.85,
+    mag: 5, reserve: 0, reload: 0, draw: 0.42, spread: 0.018, moveSpread: 0.024, bloom: 0.018, maxBloom: 0.045,
+    speed: 1080, range: 1750, falloffStart: 1750, falloffEnd: 1750, falloffMin: 1, knockback: 500, killForce: 1800,
+    grip: 10, fore: 13, muzzle: 29, moveMult: 0.88, shake: 0.38, powerWeapon: true, splashRadius: 195, selfDamageMult: 0.38,
   },
   flamer: {
-    ...base, id: 'flamer', name: 'Flamethrower', kind: 'flamer', damage: 14, headMult: 1, interval: 0.055, auto: true,
-    mag: 100, reserve: 0, reload: 0, draw: 0.42, spread: 0.16, moveSpread: 0.04, bloom: 0, maxBloom: 0,
-    speed: 960, range: 440, falloffStart: 260, falloffEnd: 440, falloffMin: 0.72, knockback: 22, killForce: 620,
-    grip: 10, fore: 14, muzzle: 34, moveMult: 1.04, shake: 0.07, powerWeapon: true, selfDamageMult: 0,
+    ...base, id: 'flamer', name: 'Flamethrower', kind: 'flamer', damage: 19, headMult: 1, interval: 0.055, auto: true,
+    mag: 100, reserve: 0, reload: 0, draw: 0.4, spread: 0.185, moveSpread: 0.04, bloom: 0, maxBloom: 0,
+    speed: 1140, range: 540, falloffStart: 320, falloffEnd: 540, falloffMin: 0.78, knockback: 26, killForce: 720,
+    grip: 10, fore: 14, muzzle: 34, moveMult: 1.06, shake: 0.07, powerWeapon: true, selfDamageMult: 0,
   },
   rpg: {
-    ...base, id: 'rpg', name: 'Rocket Launcher', kind: 'launcher', damage: 105, headMult: 1, interval: 1.25,
-    mag: 3, reserve: 0, reload: 0, draw: 0.52, spread: 0.008, moveSpread: 0.02, bloom: 0.02, maxBloom: 0.04,
-    speed: 1180, range: 2050, falloffStart: 2050, falloffEnd: 2050, falloffMin: 1, knockback: 520, killForce: 1850,
-    grip: 8, fore: 14, muzzle: 39, moveMult: 0.78, shake: 0.55, powerWeapon: true, splashRadius: 175, selfDamageMult: 0.45,
+    ...base, id: 'rpg', name: 'Rocket Launcher', kind: 'launcher', damage: 165, headMult: 1, interval: 1.05,
+    mag: 4, reserve: 0, reload: 0, draw: 0.48, spread: 0.006, moveSpread: 0.016, bloom: 0.018, maxBloom: 0.036,
+    speed: 1480, range: 2350, falloffStart: 2350, falloffEnd: 2350, falloffMin: 1, knockback: 680, killForce: 2150,
+    grip: 8, fore: 14, muzzle: 39, moveMult: 0.86, shake: 0.62, powerWeapon: true, splashRadius: 245, selfDamageMult: 0.36,
   },
 };
 

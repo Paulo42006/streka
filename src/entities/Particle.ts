@@ -442,35 +442,35 @@ export class ParticleSystem {
     }
   }
 
-  /** Mid-range pressurized flame cone puffs aligned to the Flamethrower's 440 px reach. */
+  /** Mid-to-long range pressurized flame cone puffs aligned to the Flamethrower's 540 px reach. */
   flameStream(x: number, y: number, angle: number): void {
-    this.add({ kind: 'glow', x, y, life: 0.07, size: 62, color: '255,120,40' });
-    for (let i = 0; i < 3; i++) {
-      const a = angle + rand(-0.22, 0.22);
-      const sp = rand(820, 1180);
+    this.add({ kind: 'glow', x, y, life: 0.08, size: 70, color: '255,120,40' });
+    for (let i = 0; i < 4; i++) {
+      const a = angle + rand(-0.24, 0.24);
+      const sp = rand(980, 1420);
       this.add({
         kind: 'ember',
         x,
         y,
         vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp - rand(10, 42),
-        life: rand(0.38, 0.54),
-        size: rand(4.0, 8.2),
-        color: i === 0 ? '#fef08a' : i === 1 ? '#fb923c' : '#ef4444',
-        grav: -160,
-        drag: 0.95,
+        vy: Math.sin(a) * sp - rand(10, 44),
+        life: rand(0.4, 0.56),
+        size: rand(4.4, 9.2),
+        color: i === 0 ? '#fef08a' : i <= 2 ? '#fb923c' : '#ef4444',
+        grav: -165,
+        drag: 0.9,
       });
     }
-    if (Math.random() < 0.45) {
+    if (Math.random() < 0.5) {
       this.add({
         kind: 'smoke',
-        x: x + Math.cos(angle) * 22,
-        y: y + Math.sin(angle) * 22,
-        vx: Math.cos(angle) * rand(180, 320),
-        vy: Math.sin(angle) * rand(180, 320) - 45,
-        life: rand(0.32, 0.52),
-        size: rand(6, 11),
-        drag: 2.0,
+        x: x + Math.cos(angle) * 26,
+        y: y + Math.sin(angle) * 26,
+        vx: Math.cos(angle) * rand(210, 360),
+        vy: Math.sin(angle) * rand(210, 360) - 48,
+        life: rand(0.34, 0.56),
+        size: rand(6, 12),
+        drag: 1.9,
         color: '120,115,110',
       });
     }

@@ -74,6 +74,17 @@ const REMOTE_INTERP_DELAY_SEC = 0.085;
 /** Strict upper bound on lag-compensation rewind (180 ms) to prevent high-ping behind-cover hits. */
 const MAX_LAG_COMP_SEC = 0.18;
 const NOOP_EMIT = (_e: GameEvent): void => {};
+/** Shared ballistic physics & bounce rules for hand-thrown Frag grenades and `gl` 40mm grenades. */
+const GRENADE_GRAVITY = 920;
+const GRENADE_BOUNCE_VX = 0.56;
+const GRENADE_BOUNCE_VY = 0.48;
+const GRENADE_MAX_BOUNCES = 1;
+const GRENADE_FUSE_SEC = 1.85;
+const FRAG_BLAST_RADIUS = 220;
+const FRAG_CENTER_DAMAGE = 215;
+const FRAG_SELF_DAMAGE_MULT = 0.42;
+const FRAG_KNOCKBACK = 540;
+const FRAG_KILL_FORCE = 1950;
 
 /** Plain-data snapshot of the authoritative state (for Phase 2 netcode). */
 export interface WorldSnapshot {
@@ -418,14 +429,14 @@ export class World {
       p.updateWeapons(dt, this.emit);
       if (live) {
         this.handleCombat(p, cmd);
-        // Flamethrower burn DoT tick (8 dmg every 0.30s over 2.4s = ~64 total burn damage)
+        // Flamethrower burn DoT tick (11 dmg every 0.28s over 3.0s = ~118 total burn damage)
         if (p.burnT > 0 && p.alive) {
           p.burnT = Math.max(0, p.burnT - dt);
           p.burnTickT -= dt;
           if (p.burnTickT <= 0) {
-            p.burnTickT = 0.3;
+            p.burnTickT = 0.28;
             if (p.spawnProtect <= 0) {
-              this.damage(p, 8, p.burnAttackerId, 'flamer', false, 0, -0.5, p.x, p.y - 26, p.x, p.y - 18);
+              this.damage(p, 11, p.burnAttackerId, 'flamer', false, 0, -0.5, p.x, p.y - 26, p.x, p.y - 18);
             }
           }
         }
@@ -743,7 +754,7 @@ export class World {
     const solids = this.activeSolids;
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
-      if (pr.weaponId === 'gl') pr.vy += 920 * dt;
+      if (pr.weaponId === 'gl') pr.vy += GRENADE_GRAVITY * dt;
       else if (pr.weaponId === 'flamer') pr.vy -= 140 * dt;
       const rem = pr.def.range - pr.traveled;
       if (rem <= 0) {
@@ -784,15 +795,33 @@ export class World {
       }
       const segLen = rawLen * cap;
       if (wall) {
-        if (pr.weaponId === 'gl' && pr.bounces < 1) {
+        if (pr.weaponId === 'gl' && pr.bounces < GRENADE_MAX_BOUNCES) {
           pr.bounces++;
           const hx = x0 + (x1 - x0) * wall.t;
           const hy = y0 + (y1 - y0) * wall.t;
           const dot = pr.vx * wall.nx + pr.vy * wall.ny;
-          pr.vx = (pr.vx - 2 * dot * wall.nx) * 0.56;
-          pr.vy = (pr.vy - 2 * dot * wall.ny) * 0.48;
+          pr.vx = (pr.vx - 2 * dot * wall.nx) * GRENADE_BOUNCE_VX;
+          pr.vy = (pr.vy - 2 * dot * wall.ny) * GRENADE_BOUNCE_VY;
           pr.x = hx + wall.nx * 3;
           pr.y = hy + wall.ny * 3;
+          pr.px = pr.x;
+          pr.py = pr.y;
+          continue;
+        }
+        if (pr.weaponId === 'flamer' && pr.bounces < 1) {
+          // Mild tangential flame wrap along crate/platform/wall edges (purely cosmetic on client)
+          pr.bounces++;
+          const hx = x0 + (x1 - x0) * wall.t;
+          const hy = y0 + (y1 - y0) * wall.t;
+          const tx = -wall.ny;
+          const ty = wall.nx;
+          const align = pr.vx * tx + pr.vy * ty;
+          const sign = align >= 0 ? 1 : -1;
+          const sp = Math.hypot(pr.vx, pr.vy) * 0.62;
+          pr.vx = tx * sign * sp + wall.nx * 45;
+          pr.vy = ty * sign * sp + wall.ny * 45 - 65;
+          pr.x = hx + wall.nx * 4;
+          pr.y = hy + wall.ny * 4;
           pr.px = pr.x;
           pr.py = pr.y;
           continue;
@@ -1056,8 +1085,9 @@ export class World {
       rot: 0,
       ownerId: p.id,
       team: p.team,
-      fuse: kind === 'smoke' ? 1.15 : 1.55,
+      fuse: kind === 'smoke' ? 1.15 : GRENADE_FUSE_SEC,
       age: 0,
+      bounces: 0,
     });
     this.emit({ type: 'knifethrow', id: p.id });
   }
@@ -1394,35 +1424,59 @@ export class World {
       const g = this.grenades[i];
       g.age += dt;
       g.fuse -= dt;
-      g.vy = Math.min(g.vy + GRAVITY * 0.72 * dt, 850);
-      const nx = g.x + g.vx * dt;
-      const ny = g.y + g.vy * dt;
-      if (pointInSolid(solids, nx, g.y, false)) {
-        g.vx = -g.vx * 0.52;
-      } else {
-        g.x = nx;
-      }
-      const fy = pointInSolid(solids, g.x, ny, true);
-      if (fy) {
-        g.vy = -g.vy * (g.kind === 'smoke' ? 0.32 : 0.45);
-        g.vx *= g.kind === 'smoke' ? 0.62 : 0.78;
-        if (g.kind === 'smoke') g.fuse = Math.min(g.fuse, 0.25);
-      } else {
-        g.y = ny;
-      }
-      g.rot += g.vx * dt * 0.05;
+      g.vy = Math.min(g.vy + GRENADE_GRAVITY * dt, 1100);
+      const x0 = g.x;
+      const y0 = g.y;
+      const x1 = x0 + g.vx * dt;
+      const y1 = y0 + g.vy * dt;
 
       let explode = g.fuse <= 0;
+      const wall = raycast(solids, x0, y0, x1, y1);
       if (!explode && g.kind === 'frag' && g.age > 0.14) {
         for (const s of this.players) {
           if (!s.alive || s.id === g.ownerId) continue;
-          if (this.mode === 'tdm' && s.team === g.team) continue;
-          if (Math.hypot(s.x - g.x, s.y - 28 - g.y) < 24) {
+          if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === g.team) continue;
+          if (Math.hypot(s.x - x1, s.y - 28 - y1) < 26) {
+            g.x = x1;
+            g.y = y1;
             explode = true;
             break;
           }
         }
       }
+
+      if (!explode && wall) {
+        const hx = x0 + (x1 - x0) * wall.t;
+        const hy = y0 + (y1 - y0) * wall.t;
+        if (g.kind === 'smoke') {
+          const dot = g.vx * wall.nx + g.vy * wall.ny;
+          g.vx = (g.vx - 2 * dot * wall.nx) * 0.42;
+          g.vy = (g.vy - 2 * dot * wall.ny) * 0.32;
+          g.x = hx + wall.nx * 3;
+          g.y = hy + wall.ny * 3;
+          g.fuse = Math.min(g.fuse, 0.25);
+        } else if (g.bounces < GRENADE_MAX_BOUNCES) {
+          // Shared rule with `gl`: ALWAYS bounce exactly once on first surface contact
+          g.bounces++;
+          const dot = g.vx * wall.nx + g.vy * wall.ny;
+          g.vx = (g.vx - 2 * dot * wall.nx) * GRENADE_BOUNCE_VX;
+          g.vy = (g.vy - 2 * dot * wall.ny) * GRENADE_BOUNCE_VY;
+          g.x = hx + wall.nx * 3;
+          g.y = hy + wall.ny * 3;
+          this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX: hx, fromY: hy, weaponId: 'gl', shooterId: g.ownerId });
+        } else {
+          // Second contact detonates immediately
+          g.x = hx + wall.nx * 4;
+          g.y = hy + wall.ny * 4;
+          explode = true;
+        }
+      } else if (!explode) {
+        g.x = x1;
+        g.y = y1;
+      }
+
+      g.rot += g.vx * dt * 0.05;
+
       if (explode) {
         this.detonateGrenade(g);
         this.grenades.splice(i, 1);
@@ -1558,30 +1612,36 @@ export class World {
       return;
     }
 
-    // High-lethality Frag Grenade blast
-    const r = 185;
+    // High-lethality Frag Grenade blast (unified with GL bounce rules, moderate self-damage)
+    const r = FRAG_BLAST_RADIUS;
     this.emit({ type: 'explosion', x: g.x, y: g.y, r });
     for (const c of this.crates) {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - g.x, c.y + c.h / 2 - g.y) < r) {
-        this.damageCrate(c, 110);
+        this.damageCrate(c, 160);
       }
     }
     for (let i = this.airdrops.length - 1; i >= 0; i--) {
       const a = this.airdrops[i];
+      if (a.balloonAlive) {
+        const bp = getAirdropBalloonPos(a, this.time);
+        if (Math.hypot(bp.x - g.x, bp.y - g.y) < r + bp.r) this.popAirdropBalloon(a);
+      }
       if (Math.hypot(a.x - g.x, a.y - a.h / 2 - g.y) < r) {
-        this.damageAirdropCrate(a, 110);
+        this.damageAirdropCrate(a, 160);
       }
     }
     for (const s of this.players) {
       if (!s.alive || s.spawnProtect > 0) continue;
-      if ((this.mode === 'tdm' || this.mode === 'ctf') && s.id !== g.ownerId && s.team === g.team) continue;
+      const isSelf = s.id === g.ownerId;
+      if (!isSelf && (this.mode === 'tdm' || this.mode === 'ctf') && s.team === g.team) continue;
       const dx = s.x - g.x;
       const dy = s.y - 28 - g.y;
       const d = Math.hypot(dx, dy);
       if (d > r) continue;
-      const falloff = 1 - (d / r) * 0.62;
-      const dmg = Math.round(185 * falloff);
+      const falloff = clamp(1 - (d / r) * 0.52, 0.48, 1);
+      const rawDmg = FRAG_CENTER_DAMAGE * falloff;
+      const dmg = Math.max(1, Math.round(isSelf ? rawDmg * FRAG_SELF_DAMAGE_MULT : rawDmg));
       const nx = d > 1 ? dx / d : 0;
       const ny = d > 1 ? dy / d - 0.35 : -1;
       const absorbed = Math.min(s.shield, dmg);
@@ -1589,13 +1649,18 @@ export class World {
       s.hp -= dmg - absorbed;
       s.lastHitTime = s.time;
       s.flash = 0.16;
-      s.vx += nx * 460 * falloff;
-      s.vy += ny * 440 * falloff;
+      const kb = FRAG_KNOCKBACK * falloff * (isSelf ? 0.72 : 1);
+      s.vx += nx * kb;
+      s.vy += ny * kb * 0.92;
+      if (!isSelf) {
+        s.lastAttacker = g.ownerId;
+        s.lastAttackerTime = this.time;
+      }
       this.emit({
         type: 'hit',
         victimId: s.id,
         attackerId: g.ownerId,
-        weaponId: 'shotgun',
+        weaponId: 'gl',
         headshot: false,
         damage: dmg,
         shieldHit: absorbed > 0,
@@ -1607,7 +1672,7 @@ export class World {
         fromY: g.y,
       });
       if (s.hp <= 0) {
-        this.kill(s, g.ownerId, 'grenade', false, nx, ny, 1650 * falloff);
+        this.kill(s, isSelf ? -1 : g.ownerId, 'grenade', false, nx, ny, FRAG_KILL_FORCE * falloff);
       }
     }
   }
@@ -1615,20 +1680,25 @@ export class World {
   /** Splash detonation for explosive Power Weapons (`gl` 40mm grenade and `rpg` rocket) with calibrated self-damage. */
   private detonatePowerExplosive(x: number, y: number, ownerId: number, team: TeamId, weaponId: 'gl' | 'rpg'): void {
     const def = WEAPONS[weaponId];
-    const r = def.splashRadius ?? (weaponId === 'rpg' ? 175 : 132);
-    const selfMult = def.selfDamageMult ?? 0.45;
+    const r = def.splashRadius ?? (weaponId === 'rpg' ? 245 : 195);
+    const selfMult = def.selfDamageMult ?? 0.38;
     this.emit({ type: 'explosion', x, y, r });
 
+    const structDmg = def.damage * 1.25;
     for (const c of this.crates) {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - x, c.y + c.h / 2 - y) < r) {
-        this.damageCrate(c, def.damage * 1.15);
+        this.damageCrate(c, structDmg);
       }
     }
     for (let i = this.airdrops.length - 1; i >= 0; i--) {
       const a = this.airdrops[i];
+      if (a.balloonAlive) {
+        const bp = getAirdropBalloonPos(a, this.time);
+        if (Math.hypot(bp.x - x, bp.y - y) < r + bp.r) this.popAirdropBalloon(a);
+      }
       if (Math.hypot(a.x - x, a.y - a.h / 2 - y) < r) {
-        this.damageAirdropCrate(a, def.damage * 1.15);
+        this.damageAirdropCrate(a, structDmg);
       }
     }
 
@@ -1640,7 +1710,7 @@ export class World {
       const dy = s.y - 28 - y;
       const d = Math.hypot(dx, dy);
       if (d > r) continue;
-      const falloff = clamp(1 - (d / r) * 0.68, 0.28, 1);
+      const falloff = weaponId === 'rpg' ? clamp(1 - (d / r) * 0.5, 0.5, 1) : clamp(1 - (d / r) * 0.52, 0.48, 1);
       const rawDmg = def.damage * falloff;
       const dmg = Math.max(1, Math.round(isSelf ? rawDmg * selfMult : rawDmg));
       const nx = d > 1 ? dx / d : 0;
@@ -1688,8 +1758,8 @@ export class World {
       const isFlamer = pr.weaponId === 'flamer';
 
       if (isGl) {
-        pr.vy += 920 * dt;
-        if (pr.age >= 1.85) {
+        pr.vy += GRENADE_GRAVITY * dt;
+        if (pr.age >= GRENADE_FUSE_SEC) {
           this.detonatePowerExplosive(pr.x, pr.y, pr.ownerId, pr.team, 'gl');
           pr.alive = false;
           continue;
@@ -1788,8 +1858,8 @@ export class World {
         } else if (isFlamer) {
           if (!pr.hitIds) pr.hitIds = new Set();
           pr.hitIds.add(hitVictim.id);
-          hitVictim.burnT = 2.4;
-          if (hitVictim.burnTickT <= 0) hitVictim.burnTickT = 0.3;
+          hitVictim.burnT = 3.0;
+          if (hitVictim.burnTickT <= 0) hitVictim.burnTickT = 0.28;
           hitVictim.burnAttackerId = pr.ownerId;
           this.damage(hitVictim, pr.damage(), pr.ownerId, 'flamer', false, dirX, dirY, hx, hy, fromX, fromY);
           pr.px = x0;
@@ -1820,11 +1890,11 @@ export class World {
         pr.alive = false;
       } else if (wall) {
         if (isGl) {
-          if (pr.bounces < 1) {
+          if (pr.bounces < GRENADE_MAX_BOUNCES) {
             pr.bounces++;
             const dot = pr.vx * wall.nx + pr.vy * wall.ny;
-            pr.vx = (pr.vx - 2 * dot * wall.nx) * 0.56;
-            pr.vy = (pr.vy - 2 * dot * wall.ny) * 0.48;
+            pr.vx = (pr.vx - 2 * dot * wall.nx) * GRENADE_BOUNCE_VX;
+            pr.vy = (pr.vy - 2 * dot * wall.ny) * GRENADE_BOUNCE_VY;
             pr.x = hx + wall.nx * 3;
             pr.y = hy + wall.ny * 3;
             pr.px = pr.x;
@@ -1837,6 +1907,30 @@ export class World {
         } else if (isRpg) {
           this.detonatePowerExplosive(hx + wall.nx * 4, hy + wall.ny * 4, pr.ownerId, pr.team, 'rpg');
           pr.alive = false;
+        } else if (isFlamer) {
+          // Damage crate if clipped, then let flames gently wrap around edges/corners once
+          for (const c of this.crates) {
+            if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
+              this.damageCrate(c, pr.damage());
+              break;
+            }
+          }
+          if (pr.bounces < 1) {
+            pr.bounces++;
+            const tx = -wall.ny;
+            const ty = wall.nx;
+            const align = pr.vx * tx + pr.vy * ty;
+            const sign = align >= 0 ? 1 : -1;
+            const sp = Math.hypot(pr.vx, pr.vy) * 0.62;
+            pr.vx = tx * sign * sp + wall.nx * 45;
+            pr.vy = ty * sign * sp + wall.ny * 45 - 65;
+            pr.x = hx + wall.nx * 4;
+            pr.y = hy + wall.ny * 4;
+            pr.px = pr.x;
+            pr.py = pr.y;
+          } else {
+            pr.alive = false;
+          }
         } else {
           for (const c of this.crates) {
             if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
@@ -1844,9 +1938,7 @@ export class World {
               break;
             }
           }
-          if (!isFlamer) {
-            this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
-          }
+          this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
           pr.alive = false;
         }
       } else {
@@ -2424,6 +2516,7 @@ export class World {
       ownerId: -1,
       team: 0,
       age: 0.2,
+      bounces: 0,
     }));
     this.smokes = snap.smokes.map((sc) => ({ ...sc }));
     this.nukeBombs = snap.nukeBombs.map((b) => ({

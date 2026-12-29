@@ -349,9 +349,9 @@ export class BotController {
 
   // ============================================================ combat move
   private preferredRange(bot: Stickman): [number, number] {
-    if (bot.weapon.def.id === 'flamer') return [70, 390];
-    if (bot.weapon.def.id === 'gl') return [200, 520];
-    if (bot.weapon.def.id === 'rpg') return [260, 680];
+    if (bot.weapon.def.id === 'flamer') return [80, 480];
+    if (bot.weapon.def.id === 'gl') return [220, 560];
+    if (bot.weapon.def.id === 'rpg') return [280, 740];
     if (bot.gunGame) {
       const k = bot.weapon.def.kind;
       if (k === 'knife') return [0, 42];
@@ -419,9 +419,9 @@ export class BotController {
     }
 
     // Don't strafe off a ledge into the lava pit
-    if (desiredX !== 0 && bot.grounded && !this.isSafeStep(map, bot.x + desiredX * 36, bot.y)) {
+    if (desiredX !== 0 && bot.grounded && !this.isSafeStep(map, bot.x + desiredX * 48, bot.y)) {
       this.strafeDir = -desiredX;
-      desiredX = this.isSafeStep(map, bot.x + this.strafeDir * 36, bot.y) ? this.strafeDir : 0;
+      desiredX = this.isSafeStep(map, bot.x + this.strafeDir * 48, bot.y) ? this.strafeDir : 0;
     }
     cmd.moveX = desiredX;
 
@@ -460,13 +460,18 @@ export class BotController {
   private moveCover(bot: Stickman, map: GameMap, spot: CoverSpot, threat: Stickman, dt: number, cmd: PlayerCommand): void {
     const dx = spot.x - bot.x;
     if (Math.abs(dx) > 12) {
-      cmd.moveX = Math.sign(dx);
-      // Roll into cover if hurt and far enough
-      if (this.hurtTimer > 0.8 && Math.abs(dx) > 75 && bot.rollCd <= 0 && bot.grounded) {
+      const dir = Math.sign(dx);
+      if (bot.grounded && !this.isSafeStep(map, bot.x + dir * 36, bot.y)) {
+        cmd.moveX = 0;
+        return;
+      }
+      cmd.moveX = dir;
+      // Roll into cover if hurt and far enough (only if full roll destination stays on safe ground)
+      if (this.hurtTimer > 0.8 && Math.abs(dx) > 75 && bot.rollCd <= 0 && bot.grounded && this.isSafeStep(map, bot.x + dir * 120, bot.y)) {
         cmd.roll = true;
       }
       // Jump over intermediate crate if needed
-      const blocked = probeWall(bot, Math.sign(dx), map.solids, false, 8, 2);
+      const blocked = probeWall(bot, dir, map.solids, false, 8, 2);
       if (blocked && blocked.kind === 'crate' && bot.grounded) {
         cmd.jump = true;
         cmd.jumpHeld = true;
@@ -564,8 +569,13 @@ export class BotController {
     }
 
     if (this.path.length === 0) {
-      // Final nudge toward goal
-      if (Math.abs(tx - bot.x) > 16) cmd.moveX = Math.sign(tx - bot.x);
+      // Final nudge toward goal (never step off a ledge over lava)
+      if (Math.abs(tx - bot.x) > 16) {
+        const dir = Math.sign(tx - bot.x);
+        if (!bot.grounded || this.isSafeStep(map, bot.x + dir * 36, bot.y)) {
+          cmd.moveX = dir;
+        }
+      }
       return;
     }
 
@@ -617,12 +627,18 @@ export class BotController {
 
     if (type === 'drop') {
       if (Math.abs(dx) > 22) {
-        cmd.moveX = Math.sign(dx);
+        const dir = Math.sign(dx);
+        if (!bot.grounded || this.isSafeStep(map, bot.x + dir * 34, bot.y)) {
+          cmd.moveX = dir;
+        }
       } else if (bot.grounded && bot.ground?.oneWay) {
         cmd.down = true;
         cmd.jump = true;
       } else {
-        cmd.moveX = Math.sign(dx || (bot.x < map.width / 2 ? 1 : -1));
+        const dir = Math.sign(dx || (bot.x < map.width / 2 ? 1 : -1));
+        if (!bot.grounded || !this.isAboveLavaGap(map, bot.x + dir * 32, bot.y)) {
+          cmd.moveX = dir;
+        }
       }
       return;
     }
@@ -631,9 +647,9 @@ export class BotController {
       const dir = Math.sign(dx || 1);
       cmd.moveX = dir;
       if (bot.grounded && this.jumpLockT <= 0) {
-        // Jump when approaching the gap or when target is significantly higher
-        const nearGap = !this.isSafeStep(map, bot.x + dir * 28, bot.y);
-        if (nearGap || dy < -40 || Math.abs(dx) < 260) {
+        // Take off right near the lip (NOT 260 px back, which drops short into the lava pit!)
+        const nearGap = !this.isSafeStep(map, bot.x + dir * 52, bot.y);
+        if (nearGap || dy < -36) {
           cmd.jump = true;
           cmd.jumpHeld = true;
           this.jumpLockT = 0.18;
@@ -649,9 +665,13 @@ export class BotController {
       return;
     }
 
-    // Default: walk
+    // Default: walk (never casually step off a ledge over lava)
     if (Math.abs(dx) > 10) {
       const dir = Math.sign(dx);
+      if (bot.grounded && this.isAboveLavaGap(map, bot.x + dir * 38, bot.y)) {
+        cmd.moveX = 0;
+        return;
+      }
       cmd.moveX = dir;
       if (bot.grounded) {
         const blocked = probeWall(bot, dir, map.solids, false, 8, 2);
@@ -668,25 +688,90 @@ export class BotController {
     return map.sameSurface(x - 4, x + 4, y);
   }
 
+  /** True when `(x, y)` sits horizontally inside the lava hazard band with no ground surface immediately underneath. */
+  private isAboveLavaGap(map: GameMap, x: number, y: number): boolean {
+    if (!map.hasLava) return false;
+    const lv = map.lava;
+    if (x <= lv.x - 16 || x >= lv.x + lv.w + 16) return false;
+    return !map.sameSurface(x - 4, x + 4, y);
+  }
+
+  /** True when there is any walkable solid platform/ground directly below `(x, y)` above the lava surface. */
+  private hasSurfaceBelow(map: GameMap, x: number, y: number): boolean {
+    const lavaY = map.hasLava ? map.lava.y : map.height;
+    for (const s of map.solids) {
+      if (s.kind === 'crate' || s.kind === 'pillar' || s.kind === 'wall' || s.kind === 'ceiling') continue;
+      if (s.y >= y - 6 && s.y < lavaY - 20 && x >= s.x + 6 && x <= s.x + s.w - 6) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Returns the nearest safe platform/ground edge X coordinate derived directly from `map.solids` (zero hardcoded coords). */
+  private nearestSafeLedgeX(map: GameMap, x: number, y: number): number {
+    const lavaY = map.hasLava ? map.lava.y : map.height;
+    let bestX = x < map.width / 2 ? 120 : map.width - 120;
+    let bestScore = Infinity;
+    for (const s of map.solids) {
+      if (s.kind === 'crate' || s.kind === 'pillar' || s.kind === 'wall' || s.kind === 'ceiling') continue;
+      if (s.y >= lavaY - 40) continue;
+      // Only consider surfaces reachable vertically (above or slightly below the bot)
+      if (s.y < y - 220) continue;
+      const clampedX = clamp(x, s.x + 28, s.x + s.w - 28);
+      const dx = Math.abs(clampedX - x);
+      const dyPenalty = Math.max(0, y - s.y) * 1.4;
+      const score = dx + dyPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = clampedX;
+      }
+    }
+    return bestX;
+  }
+
   private avoidLava(bot: Stickman, map: GameMap, cmd: PlayerCommand): void {
     if (!map.hasLava) return;
     const lv = map.lava;
-    const overPit = bot.x > lv.x - 10 && bot.x < lv.x + lv.w + 10;
+    const overLavaX = bot.x > lv.x - 16 && bot.x < lv.x + lv.w + 16;
 
-    // Airborne and dropping toward the molten pit -> emergency double-jump + steer to safety
-    if (!bot.grounded && overPit && bot.y > 1005) {
-      if (bot.jumpsUsed < 2) {
+    // 1. Forward lava-gap protection while grounded:
+    //    Prevent accidental walks, strafes, momentum overshoots, or dodge rolls into the pit.
+    //    Allow an intentional jump takeoff right at the lip (`cmd.jump === true`).
+    if (bot.grounded) {
+      const moveDir = cmd.moveX !== 0 ? Math.sign(cmd.moveX) : Math.abs(bot.vx) > 90 ? Math.sign(bot.vx) : 0;
+      if (moveDir !== 0) {
+        const aheadX = bot.x + moveDir * (cmd.roll ? 120 : 44);
+        if (this.isAboveLavaGap(map, aheadX, bot.y)) {
+          if (cmd.roll) {
+            cmd.roll = false;
+            cmd.moveX = 0;
+          } else if (!cmd.jump) {
+            // Gently step back away from the lip if right on top of it
+            cmd.moveX = Math.abs(bot.vx) > 120 || this.isAboveLavaGap(map, bot.x + moveDir * 22, bot.y) ? -moveDir : 0;
+          }
+        }
+      }
+      return;
+    }
+
+    // 2. Airborne over the lava gap with no safe floor directly below (works from ANY height, not just y > 1005!)
+    if (!bot.onLadder && overLavaX && !this.hasSurfaceBelow(map, bot.x, bot.y)) {
+      const safeX = this.nearestSafeLedgeX(map, bot.x, bot.y);
+      const steer = Math.sign(safeX - bot.x);
+      if (steer !== 0) cmd.moveX = steer;
+
+      // Cancel drop-through if falling toward lava
+      if (cmd.down && bot.y > 720) cmd.down = false;
+
+      // Fire upward jump / double-jump proactively when descending toward pit level or already below deck
+      const fallingTowardPit = bot.y > 900 && bot.vy > 40;
+      const belowDeck = bot.y > 985;
+      if ((fallingTowardPit || belowDeck) && bot.jumpsUsed < 2) {
         cmd.jump = true;
         cmd.jumpHeld = true;
-      }
-      // Steer toward catwalk if close, otherwise nearest ledge
-      const catDist = Math.abs(bot.x - 1200);
-      const leftDist = Math.abs(bot.x - 820);
-      const rightDist = Math.abs(bot.x - 1580);
-      if (catDist < leftDist && catDist < rightDist && bot.y < 1090) {
-        cmd.moveX = Math.sign(1200 - bot.x);
-      } else {
-        cmd.moveX = leftDist <= rightDist ? -1 : 1;
+      } else if (bot.vy < 0) {
+        cmd.jumpHeld = true;
       }
     }
   }
@@ -694,10 +779,15 @@ export class BotController {
   private unstuck(bot: Stickman, map: GameMap, cmd: PlayerCommand): void {
     this.stuckT = 0;
     if (bot.onWall !== 0) {
-      cmd.jump = true;
-      cmd.jumpHeld = true;
-      cmd.moveX = -bot.onWall;
-    } else if (bot.grounded) {
+      const away = -bot.onWall;
+      if (!this.isAboveLavaGap(map, bot.x + away * 60, bot.y)) {
+        cmd.jump = true;
+        cmd.jumpHeld = true;
+        cmd.moveX = away;
+      } else {
+        cmd.up = true;
+      }
+    } else if (bot.grounded && !this.isAboveLavaGap(map, bot.x + bot.facing * 44, bot.y)) {
       cmd.jump = true;
       cmd.jumpHeld = true;
     }

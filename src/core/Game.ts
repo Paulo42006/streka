@@ -38,7 +38,7 @@ import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
 import { Camera } from './Camera';
 import { Input, isEditableTarget } from './Input';
-import { GRAVITY, pointInSolid, raycast } from './Physics';
+import { pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type GameEvent, type KitId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
 
@@ -2650,7 +2650,7 @@ export class Game {
     let landed = false;
 
     for (let i = 0; i < 34; i++) {
-      gvy = Math.min(gvy + GRAVITY * 0.72 * stepDt, 850);
+      gvy = Math.min(gvy + 920 * stepDt, 1100);
       const nx = gx + gvx * stepDt;
       const ny = gy + gvy * stepDt;
       const wallHit = raycast(solids, gx, gy, nx, ny);
@@ -2788,8 +2788,8 @@ export class Game {
       }
       if (pr.weaponId === 'flamer') {
         const lifeN = Math.min(1, pr.traveled / Math.max(1, pr.def.range));
-        const r = 7 + lifeN * 18;
-        ctx.globalAlpha = Math.max(0.22, 0.88 * (1 - lifeN * 0.66));
+        const r = 8 + lifeN * 21;
+        ctx.globalAlpha = Math.max(0.24, 0.9 * (1 - lifeN * 0.62));
         ctx.fillStyle = lifeN > 0.55 ? '#ef4444' : '#f97316';
         ctx.beginPath();
         ctx.arc(pr.x, pr.y, r, 0, Math.PI * 2);
