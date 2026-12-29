@@ -142,12 +142,12 @@ export class IndustrialMap implements GameMap {
       { x: 1840, y: 760 },
     ];
 
-    // Destructible loot crates placed as extra tactical crouch-peek cover
+    // Destructible loot crates placed as extra tactical crouch-peek cover (kept clear of all ladder tops & bases)
     this.breakableSpawns = [
       { x: 520, y: 1000 - CH },
       { x: W - 520 - CW, y: 1000 - CH },
-      { x: 1178, y: 1000 - CH },
-      { x: 1178, y: 740 - CH },
+      { x: 1068, y: 1000 - CH },
+      { x: 1020, y: 360 - CH },
       { x: 1178, y: 360 - CH },
       { x: 150, y: 760 - CH },
       { x: W - 150 - CW, y: 760 - CH },

@@ -164,7 +164,8 @@ export class VillaMap extends NewPrebakedMap {
       [W - 784, 780 - CH], // Right balcony crouch-peek parapet
       [604, 540 - CH], // Left roof parapet
       [W - 648, 540 - CH], // Right roof parapet
-      [1178, 590 - CH], // Center pergola parapet
+      [1060, 590 - CH], // Center pergola left parapet (clear of ladder)
+      [1296, 590 - CH], // Center pergola right parapet (clear of ladder)
     ]) {
       this.add(x, y, CW, CH, 'crate');
     }
@@ -195,11 +196,11 @@ export class VillaMap extends NewPrebakedMap {
 
     this.breakableSpawns = [
       { x: 250, y: F - CH },
-      { x: 1178, y: F - CH },
+      { x: 1086, y: F - CH },
       { x: W - 294, y: F - CH },
       { x: 480, y: 780 - CH },
       { x: W - 524, y: 780 - CH },
-      { x: 1120, y: 850 - CH },
+      { x: 1096, y: 850 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 590, kind: 'jetpack' }];
@@ -465,14 +466,15 @@ export class TownMap extends NewPrebakedMap {
       [980, ALLEY_Y - CH],
       [1376, ALLEY_Y - CH],
       [340, STREET_Y - CH],
-      [600, STREET_Y - CH],
-      [W - 644, STREET_Y - CH],
+      [584, STREET_Y - CH],
+      [W - 628, STREET_Y - CH],
       [W - 384, STREET_Y - CH],
       [1040, 890 - CH],
       [1316, 890 - CH],
       [460, 710 - CH],
       [W - 504, 730 - CH],
-      [1178, 630 - CH],
+      [1048, 630 - CH],
+      [1308, 630 - CH],
       [390, 490 - CH],
       [W - 434, 500 - CH],
     ]) {
@@ -506,10 +508,10 @@ export class TownMap extends NewPrebakedMap {
     ];
 
     this.breakableSpawns = [
-      { x: 1178, y: ALLEY_Y - CH },
+      { x: 1094, y: ALLEY_Y - CH },
       { x: 470, y: STREET_Y - CH },
       { x: W - 514, y: STREET_Y - CH },
-      { x: 1178, y: 890 - CH },
+      { x: 920, y: 890 - CH },
       { x: 570, y: 710 - CH },
       { x: W - 614, y: 730 - CH },
     ];
@@ -736,7 +738,8 @@ export class DocksMap extends NewPrebakedMap {
       [1316, 760 - CH],
       [460, 560 - CH],
       [W - 504, 560 - CH],
-      [1178, 480 - CH],
+      [1060, 480 - CH],
+      [1296, 480 - CH],
     ]) {
       this.add(x, y, CW, CH, 'crate');
     }
@@ -766,11 +769,11 @@ export class DocksMap extends NewPrebakedMap {
 
     this.breakableSpawns = [
       { x: 700, y: F - CH },
-      { x: 1178, y: F - CH },
+      { x: 1084, y: F - CH },
       { x: W - 744, y: F - CH },
       { x: 340, y: 820 - CH },
       { x: W - 384, y: 820 - CH },
-      { x: 1020, y: 480 - CH },
+      { x: 960, y: 480 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 480, kind: 'jetpack' }];
@@ -992,7 +995,8 @@ export class RooftopsMap extends NewPrebakedMap {
     // Standardized 36px AC units & rooftop vent parapets (CROUCH_COVER_HEIGHT)
     for (const [x, y] of [
       [560, DECK_Y - CH],
-      [1178, DECK_Y - CH],
+      [1080, DECK_Y - CH],
+      [1276, DECK_Y - CH],
       [W - 604, DECK_Y - CH],
       [320, 800 - CH],
       [610, 800 - CH],
@@ -1002,7 +1006,8 @@ export class RooftopsMap extends NewPrebakedMap {
       [1396, 760 - CH],
       [430, 540 - CH],
       [W - 474, 540 - CH],
-      [1178, 500 - CH],
+      [1086, 500 - CH],
+      [1270, 500 - CH],
     ]) {
       this.add(x, y, CW, CH, 'crate');
     }
@@ -1035,9 +1040,9 @@ export class RooftopsMap extends NewPrebakedMap {
     this.breakableSpawns = [
       { x: 440, y: 800 - CH },
       { x: W - 484, y: 800 - CH },
-      { x: 1178, y: 760 - CH },
-      { x: 1040, y: 500 - CH },
-      { x: 1316, y: 500 - CH },
+      { x: 1066, y: 760 - CH },
+      { x: 990, y: 500 - CH },
+      { x: 1366, y: 500 - CH },
       { x: 920, y: DECK_Y - CH },
       { x: W - 964, y: DECK_Y - CH },
     ];

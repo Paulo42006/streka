@@ -218,10 +218,10 @@ export class World {
   private countActivePowerWeapon(wid: WeaponId): number {
     let n = 0;
     for (const p of this.players) {
-      if (p.alive && p.hasPrimary && p.weapons[0].def.id === wid) n++;
+      if (p.alive && p.hasPrimary && p.weapons[0].def.id === wid && p.weapons[0].ammo > 0) n++;
     }
     for (const pk of this.pickups) {
-      if (pk.kind === 'rare_weapon' && pk.weaponId === wid) n++;
+      if (pk.kind === 'rare_weapon' && pk.weaponId === wid && (pk.weaponAmmo === undefined || pk.weaponAmmo > 0)) n++;
     }
     for (const a of this.airdrops) {
       if (a.lootKind === 'rare_weapon' && a.lootWeaponId === wid) n++;
@@ -306,6 +306,8 @@ export class World {
     weaponAmmo?: number,
   ): Pickup {
     const fallbackPower = this.pickUncappedPowerWeapon() ?? 'sniper';
+    const resolvedWid = kind === 'rare_weapon' ? (weaponId ?? fallbackPower) : undefined;
+    const isPower = Boolean(resolvedWid && isPowerWeapon(resolvedWid));
     const p: Pickup = {
       id: this.nextObjId++,
       x,
@@ -313,9 +315,10 @@ export class World {
       vx: tossVx ?? (damaged ? rand(-90, 90) : rand(-40, 40)),
       vy: parachute ? 65 : damaged ? -180 : -160,
       kind,
-      weaponId: kind === 'rare_weapon' ? (weaponId ?? fallbackPower) : undefined,
+      weaponId: resolvedWid,
       weaponAmmo,
-      life: damaged ? 3.5 : 18, // Ground loot despawns after 18s (damaged jetpacks after 3.5s)
+      // Power Weapons persist longer on the ground (28s) so players/bots can recover them; empty Power Weapons despawn immediately
+      life: damaged ? 3.5 : isPower ? 28 : 18,
       bob: rand(0, Math.PI * 2),
       grounded: false,
       damaged,
@@ -324,7 +327,8 @@ export class World {
       pickupCd: dropOwnerId >= 0 ? 0.8 : 0,
       dropOwnerId,
     };
-    if (this.mode !== 'gungame') this.pickups.push(p);
+    const emptyPowerDrop = isPower && typeof weaponAmmo === 'number' && weaponAmmo <= 0;
+    if (this.mode !== 'gungame' && !emptyPowerDrop) this.pickups.push(p);
     return p;
   }
 
@@ -905,11 +909,13 @@ export class World {
       return;
     }
 
-    // Manual weapon drop (X): disabled in Gun Game; preserves remaining ammo/fuel
+    // Manual weapon drop (X): disabled in Gun Game; preserves remaining ammo/fuel (empty Power Weapons despawn cleanly)
     if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       const oldWid = p.weapons[0].def.id;
       const oldAmmo = p.weapons[0].ammo;
-      this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165, oldAmmo);
+      if (!isPowerWeapon(oldWid) || oldAmmo > 0) {
+        this.spawnPickup(p.x + p.facing * 14, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, p.facing * 165, oldAmmo);
+      }
       p.hasPrimary = false;
       p.switchTo(1, this.emit);
       this.emit({ type: 'pickup', id: p.id, label: `DROPPED ${WEAPONS[oldWid].name.toUpperCase()}`, color: '#cbd5e1', x: p.x, y: p.y - 52 });
@@ -1259,7 +1265,13 @@ export class World {
       const pk = this.pickups[i];
       pk.life -= dt;
       if (pk.pickupCd > 0) pk.pickupCd = Math.max(0, pk.pickupCd - dt);
-      if (pk.life <= 0) {
+      // Despawn ground pickups when their floor timer expires, if a Power Weapon has 0 ammo/fuel, or if lost in lava
+      const emptyGroundPower =
+        pk.kind === 'rare_weapon' &&
+        Boolean(pk.weaponId && isPowerWeapon(pk.weaponId)) &&
+        typeof pk.weaponAmmo === 'number' &&
+        pk.weaponAmmo <= 0;
+      if (pk.life <= 0 || emptyGroundPower || this.map.isInLava(pk.x, pk.y)) {
         this.pickups.splice(i, 1);
         continue;
       }
@@ -1576,11 +1588,26 @@ export class World {
         return true;
       case 'rare_weapon': {
         const wid = pk.weaponId ?? 'sniper';
-        // Primary-slot swap drops the player's previous primary onto the ground (preserving remaining ammo/fuel)
+        const isPower = isPowerWeapon(wid);
+        // Never pick up a depleted (0 ammo/fuel) Power Weapon
+        if (isPower && typeof pk.weaponAmmo === 'number' && pk.weaponAmmo <= 0) return false;
+
+        const curPrimary = p.weapons[0];
+        const holdingLoadedPower = p.hasPrimary && isPowerWeapon(curPrimary.def.id) && curPrimary.ammo > 0;
+        // Bots holding a loaded Power Weapon keep it instead of accidentally swapping back to dropped standard kit rifles
+        if (p.isBot && holdingLoadedPower && !isPower) return false;
+        // Avoid redundant drop-swap loops on the exact same weapon
+        if (p.hasPrimary && curPrimary.def.id === wid && (!isPower || curPrimary.ammo >= (pk.weaponAmmo ?? WEAPONS[wid].mag))) {
+          return false;
+        }
+
+        // Primary-slot swap drops the previous primary onto the ground (preserving remaining ammo/fuel; empty Power Weapons despawn)
         if (p.hasPrimary) {
-          const oldWid = p.weapons[0].def.id;
-          const oldAmmo = p.weapons[0].ammo;
-          this.spawnPickup(p.x - p.facing * 12, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, -p.facing * 125, oldAmmo);
+          const oldWid = curPrimary.def.id;
+          const oldAmmo = curPrimary.ammo;
+          if (!isPowerWeapon(oldWid) || oldAmmo > 0) {
+            this.spawnPickup(p.x - p.facing * 12, p.y - 26, 'rare_weapon', false, false, oldWid, p.id, -p.facing * 125, oldAmmo);
+          }
         }
         const nextW = new WeaponState(wid);
         if (typeof pk.weaponAmmo === 'number') {
@@ -1590,7 +1617,7 @@ export class World {
         p.hasPrimary = true;
         p.slot = 0;
         p.switchT = 0.2;
-        const labelCol = isPowerWeapon(wid) ? '#fb923c' : '#ffd166';
+        const labelCol = isPower ? '#fb923c' : '#ffd166';
         this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: labelCol, x: p.x, y: p.y - 56 });
         return true;
       }
@@ -2018,6 +2045,18 @@ export class World {
       victim.hasJetpack = false;
       victim.jetpacking = false;
       this.spawnPickup(victim.x, victim.y - 16, 'jetpack', true, false);
+    }
+    // Drop loaded Power Weapons on death (preserving exact remaining ammo/fuel); 0-ammo Power Weapons despawn cleanly
+    if (
+      this.mode !== 'gungame' &&
+      victim.hasPrimary &&
+      isPowerWeapon(victim.weapons[0].def.id) &&
+      victim.weapons[0].ammo > 0
+    ) {
+      const dropWid = victim.weapons[0].def.id;
+      const dropAmmo = victim.weapons[0].ammo;
+      victim.hasPrimary = false;
+      this.spawnPickup(victim.x, victim.y - 24, 'rare_weapon', false, false, dropWid, -1, rand(-95, 95), dropAmmo);
     }
     if (victim.carryingFlag !== 0) {
       const fl = this.flags.find((f) => f.carrierId === victim.id);

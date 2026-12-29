@@ -162,7 +162,8 @@ export class DesertMap extends PrebakedMap {
       [W - 384, 800 - CH],
       [450, 560 - CH],
       [W - 494, 560 - CH],
-      [1178, 740 - CH],
+      [1040, 740 - CH],
+      [1316, 740 - CH],
       [1092, 480 - CH],
       [1264, 480 - CH],
     ]) {
@@ -192,12 +193,12 @@ export class DesertMap extends PrebakedMap {
     ];
 
     this.breakableSpawns = [
-      { x: 680, y: F - CH },
-      { x: 1178, y: F - CH },
-      { x: 1676, y: F - CH },
+      { x: 720, y: F - CH },
+      { x: 1090, y: F - CH },
+      { x: 1266, y: F - CH },
+      { x: 1636, y: F - CH },
       { x: 500, y: 800 - CH },
       { x: W - 544, y: 800 - CH },
-      { x: 1178, y: 480 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 480, kind: 'jetpack' }];
@@ -506,7 +507,8 @@ export class MeadowMap extends PrebakedMap {
       [880, F - CH],
       [1476, F - CH],
       [2016, F - CH],
-      [1178, 770 - CH],
+      [1060, 770 - CH],
+      [1296, 770 - CH],
       [460, 810 - CH],
       [W - 504, 810 - CH],
       [560, 550 - CH],
@@ -538,12 +540,12 @@ export class MeadowMap extends PrebakedMap {
     ];
 
     this.breakableSpawns = [
-      { x: 520, y: F - CH },
-      { x: 1178, y: F - CH },
-      { x: 1836, y: F - CH },
+      { x: 468, y: F - CH },
+      { x: 1086, y: F - CH },
+      { x: 1888, y: F - CH },
       { x: 940, y: 770 - CH },
       { x: 1416, y: 770 - CH },
-      { x: 1178, y: 490 - CH },
+      { x: 1060, y: 490 - CH },
     ];
 
     this.pickupSpawns = [{ x: 1200, y: 490, kind: 'jetpack' }];
@@ -801,7 +803,7 @@ export class SandboxMap extends PrebakedMap {
       { x: 1030, y: F - CH },
       { x: 1326, y: F - CH },
       { x: 1376, y: F - CH },
-      { x: 1178, y: 820 - CH },
+      { x: 1094, y: 580 - CH },
       { x: 960, y: 580 - CH },
       { x: 1400, y: 580 - CH },
       { x: 440, y: 860 - CH },
