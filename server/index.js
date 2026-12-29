@@ -1658,8 +1658,10 @@ io.on('connection', (socket) => {
     const message = String(p.message || '').trim().slice(0, 160);
     if (!message) throw new Error('Message is empty.');
     const code = String(p.roomCode || 'ALL').trim().toUpperCase();
-    if (code === 'ALL') io.emit('admin_announce', { message });
-    else if (rooms.has(code)) io.to(code).emit('admin_announce', { message });
+    // Strictly anonymized payload — never expose personal admin username in public broadcasts
+    const payload = { message, from: 'MESSAGE FROM ADMIN', at: Date.now() };
+    if (code === 'ALL') io.emit('admin_announce', payload);
+    else if (rooms.has(code)) io.to(code).emit('admin_announce', payload);
     else throw new Error('Room not found.');
     return { ok: true };
   });

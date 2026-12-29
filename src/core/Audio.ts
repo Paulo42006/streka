@@ -511,4 +511,12 @@ export class AudioSys {
     this.tone(d, 220, 52, 0.22, 0.68, 'sawtooth', 0);
     this.tone(d, 860, 260, 0.14, 0.28, 'square', 0.04);
   }
+
+  /** Clean, subtle two-note chime for incoming Admin Broadcast banners (respects Master/SFX sliders). */
+  broadcastChime(): void {
+    const d = this.out(0.24, 0);
+    if (!d) return;
+    this.tone(d, 659.25, 659.25, 0.11, 0.28, 'triangle', 0);
+    this.tone(d, 987.77, 987.77, 0.2, 0.26, 'sine', 0.085);
+  }
 }

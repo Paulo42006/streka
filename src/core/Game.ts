@@ -36,6 +36,7 @@ import {
 import { SessionTracker } from '../services/analytics';
 import { flushCloudProfileSync, syncCareerStatsToCloud } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
+import { AdminBroadcastBanner } from '../ui/BroadcastBanner';
 import { Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown, type HudPlayerClickInfo } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
@@ -170,6 +171,7 @@ export class Game {
   private menu: Menu;
   private profileModal: ProfileModal;
   private adminPanel: AdminPanel;
+  private broadcastBanner: AdminBroadcastBanner;
   private tracker: SessionTracker;
   private telemetryTimer = 0;
   private soloBridged = false;
@@ -318,6 +320,7 @@ export class Game {
 
     this.hud = new HUD(overlay);
     this.potg = new BestKillReplay(overlay);
+    this.broadcastBanner = new AdminBroadcastBanner();
     this.hud.onNukeClick = () => {
       this.audio.unlock();
       this.input.requestHudNuke();
@@ -577,12 +580,16 @@ export class Game {
         this.returnToLobbyWithMsg('Disconnected from server. Switched to offline lobby.');
       },
       onAdminAnnounce: (message) => {
-        this.audio.unlock();
-        this.audio.nukeReady();
-        this.hud.announceNuke(`⚡ ADMIN: ${message}`, true);
-        this.chat.push({ level: 0, author: 'ADMIN', text: message, color: '#f5b942', system: true });
-        if (this.state === 'menu') {
-          this.menu.setRoomMessage(`⚡ ADMIN: ${message}`);
+        this.broadcastBanner.show(message);
+        this.audio.broadcastChime();
+        if (this.state === 'playing' || this.state === 'paused') {
+          this.chat.push({
+            level: 0,
+            author: 'MESSAGE FROM ADMIN',
+            text: `MESSAGE FROM ADMIN: ${message}`,
+            color: '#f5b942',
+            system: true,
+          });
         }
       },
       onAdminKicked: (reason) => {
@@ -875,6 +882,7 @@ export class Game {
     this.bgWorker = null;
     this.adminPanel.close();
     this.profileModal.close();
+    this.broadcastBanner.destroy();
     this.resetMatchAnnouncerState();
     this.tracker.destroy();
     this.net.destroy();
