@@ -39,6 +39,9 @@ export interface CoinBreakdown {
   xpEarned?: number;
   newLevel?: number;
   levelsGained?: number;
+  levelUpStrekas?: number;
+  levelUpFreeCrates?: number;
+  multiKills?: number;
 }
 
 export interface EndOverlayCallbacks {
@@ -1421,10 +1424,18 @@ export class HUD {
           ${coins.xpEarned ? `<span>XP <b style="color:#60a5fa">+${coins.xpEarned}${coins.levelsGained ? ` (LV. ${coins.newLevel}!)` : ''}</b></span>` : ''}
           <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
         </div>${
+          coins.levelsGained && coins.levelsGained > 0
+            ? `<div class="end-levelup-banner">★ LEVEL UP! LV. ${coins.newLevel} &nbsp;•&nbsp; +${coins.levelUpStrekas ?? 0} STREKAS${
+                coins.levelUpFreeCrates && coins.levelUpFreeCrates > 0
+                  ? ` &nbsp;•&nbsp; +${coins.levelUpFreeCrates} FREE CRATE${coins.levelUpFreeCrates > 1 ? 'S' : ''} 🎁`
+                  : ''
+              }</div>`
+            : ''
+        }${
           coins.invalidReason
             ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11.5px;color:#fbbf24;text-align:center;">${escapeHtml(coins.invalidReason)}</div>`
             : coins.isBotOnly
-              ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% combat rate • Play online PvP for full Strekas &amp; Win Bonus)</div>`
+              ? `<div style="margin-top:-6px;margin-bottom:8px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (50% Strekas • Full XP &amp; Daily Mission progress • Play PvP for full Strekas &amp; Win Bonus)</div>`
               : ''
         }`;
 

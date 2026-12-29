@@ -1048,7 +1048,7 @@ export class World {
       const cx = Math.max(c.x, Math.min(sh.x, c.x + c.w));
       const cy = Math.max(c.y, Math.min(sh.y, c.y + c.h));
       if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 8) {
-        this.damageCrate(c, 35);
+        this.damageCrate(c, 35, p.id);
       }
     }
     for (let i = this.airdrops.length - 1; i >= 0; i--) {
@@ -1154,14 +1154,14 @@ export class World {
     }
   }
 
-  private damageCrate(c: BreakableCrate, amount: number): void {
+  private damageCrate(c: BreakableCrate, amount: number, byPlayerId?: number): void {
     if (!c.alive) return;
     c.hp -= amount;
     c.flash = 0.08;
     if (c.hp <= 0) {
       c.alive = false;
       this.rebuildSolids();
-      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2 });
+      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2, byPlayerId });
       for (const k of this.knives) {
         if (k.state === 'stuck_world' && k.stuckCrateId === c.id) {
           k.state = 'dropped';
@@ -1176,12 +1176,12 @@ export class World {
     }
   }
 
-  private popAirdropBalloon(a: AirdropCrate): void {
+  private popAirdropBalloon(a: AirdropCrate, byPlayerId?: number): void {
     if (!a.balloonAlive) return;
     const bp = getAirdropBalloonPos(a, this.time);
     a.balloonAlive = false;
     a.vy = Math.max(a.vy, 130);
-    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y });
+    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, byPlayerId });
   }
 
   private damageAirdropCrate(a: AirdropCrate, amount: number): void {
@@ -1398,7 +1398,7 @@ export class World {
           for (const c of this.crates) {
             if (c.alive && hx >= c.x - 2 && hx <= c.x + c.w + 2 && hy >= c.y - 2 && hy <= c.y + c.h + 2) {
               k.stuckCrateId = c.id;
-              this.damageCrate(c, 35);
+              this.damageCrate(c, 35, k.ownerId);
               break;
             }
           }
@@ -1658,14 +1658,14 @@ export class World {
     for (const c of this.crates) {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - g.x, c.y + c.h / 2 - g.y) < r) {
-        this.damageCrate(c, 160);
+        this.damageCrate(c, 160, g.ownerId);
       }
     }
     for (let i = this.airdrops.length - 1; i >= 0; i--) {
       const a = this.airdrops[i];
       if (a.balloonAlive) {
         const bp = getAirdropBalloonPos(a, this.time);
-        if (Math.hypot(bp.x - g.x, bp.y - g.y) < r + bp.r) this.popAirdropBalloon(a);
+        if (Math.hypot(bp.x - g.x, bp.y - g.y) < r + bp.r) this.popAirdropBalloon(a, g.ownerId);
       }
       if (Math.hypot(a.x - g.x, a.y - a.h / 2 - g.y) < r) {
         this.damageAirdropCrate(a, 160);
@@ -1728,14 +1728,14 @@ export class World {
     for (const c of this.crates) {
       if (!c.alive) continue;
       if (Math.hypot(c.x + c.w / 2 - x, c.y + c.h / 2 - y) < r) {
-        this.damageCrate(c, structDmg);
+        this.damageCrate(c, structDmg, ownerId);
       }
     }
     for (let i = this.airdrops.length - 1; i >= 0; i--) {
       const a = this.airdrops[i];
       if (a.balloonAlive) {
         const bp = getAirdropBalloonPos(a, this.time);
-        if (Math.hypot(bp.x - x, bp.y - y) < r + bp.r) this.popAirdropBalloon(a);
+        if (Math.hypot(bp.x - x, bp.y - y) < r + bp.r) this.popAirdropBalloon(a, ownerId);
       }
       if (Math.hypot(a.x - x, a.y - a.h / 2 - y) < r) {
         this.damageAirdropCrate(a, structDmg);
@@ -1922,7 +1922,7 @@ export class World {
           pr.alive = false;
         }
       } else if (hitBalloon) {
-        this.popAirdropBalloon(hitBalloon);
+        this.popAirdropBalloon(hitBalloon, pr.ownerId);
         if (isGl || isRpg) {
           this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
         }
@@ -1960,7 +1960,7 @@ export class World {
           // Damage crate if clipped, then let flames gently wrap around edges/corners once
           for (const c of this.crates) {
             if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
-              this.damageCrate(c, pr.damage());
+              this.damageCrate(c, pr.damage(), pr.ownerId);
               break;
             }
           }
@@ -1983,7 +1983,7 @@ export class World {
         } else {
           for (const c of this.crates) {
             if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
-              this.damageCrate(c, pr.damage());
+              this.damageCrate(c, pr.damage(), pr.ownerId);
               break;
             }
           }

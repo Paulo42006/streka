@@ -1,12 +1,31 @@
 import type { AimAssistMode } from '../core/GamepadInput';
 import type { BotDifficulty, GameMode, KitId, MapId, MatchDuration } from '../core/types';
 import { KITS, normalizeKitId } from './kits';
+import {
+  advanceDailyMissions,
+  getLocalDayKey,
+  getMissionDef,
+  normalizeDailyMissions,
+  rollDailyMissions,
+  type DailyMissionDef,
+  type DailyMissionsState,
+  type MissionMetric,
+} from './missions';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadout } from './skins';
 
 const KEY = 'streka.save.v1';
+const GUEST_PROG_KEY = 'streka.guest.prog.v1';
 
 export const STARTING_STREKAS = 500;
 export const CONTRABAND_CRATE_PRICE = 150;
+
+export interface LevelUpResult {
+  levelsGained: number;
+  newLevel: number;
+  strekasAwarded: number;
+  freeCratesAwarded: number;
+  reachedLevels: number[];
+}
 
 export interface MarketListing {
   id: string;
@@ -45,6 +64,8 @@ export interface SaveData {
   coins: number;
   xp: number;
   level: number;
+  freeCrates: number;
+  dailyMissions: DailyMissionsState;
   unlockedKits: KitId[];
   unlockedSkins: string[];
   skinCounts: Record<string, number>;
@@ -84,8 +105,26 @@ const parseBotDifficulty = (v: unknown): BotDifficulty => {
   return 'normal';
 };
 
+/** Steadily increasing XP curve with no artificial max cap (Lv 1->2: 450, Lv 5->6: 1666, Lv 10->11: 3517). */
 export function xpForLevel(level: number): number {
-  return Math.round(120 + (level - 1) * 55);
+  const lv = Math.max(1, Math.floor(level));
+  return Math.round(450 + (lv - 1) * 220 + Math.pow(lv - 1, 1.45) * 45);
+}
+
+/** Strekas granted automatically on reaching `newLevel`. */
+export function levelUpStrekasReward(newLevel: number): number {
+  return 120 + Math.max(1, Math.floor(newLevel)) * 20;
+}
+
+/** Free Contraband Crate milestone every 3 levels (Lv 3, 6, 9, 12, ...). */
+export function isFreeCrateMilestone(newLevel: number): boolean {
+  return newLevel >= 3 && newLevel % 3 === 0;
+}
+
+/** Next level >= currentLevel + 1 that awards a Free Crate. */
+export function nextFreeCrateLevel(currentLevel: number): number {
+  const lv = Math.max(1, Math.floor(currentLevel));
+  return Math.ceil((lv + 1) / 3) * 3;
 }
 
 export function defaultKitUsage(): Record<KitId, number> {
@@ -128,6 +167,8 @@ export function createGuestSaveData(): SaveData {
     coins: STARTING_STREKAS,
     xp: 0,
     level: 1,
+    freeCrates: 0,
+    dailyMissions: rollDailyMissions(getLocalDayKey(), 'guest'),
     unlockedKits: KITS.filter((k) => k.price === 0).map((k) => k.id),
     unlockedSkins: [...FREE_SKIN_IDS],
     skinCounts,
@@ -230,6 +271,8 @@ export class Profile {
       }
       if (!merged.level || merged.level < 1) merged.level = 1;
       if (typeof merged.xp !== 'number' || merged.xp < 0) merged.xp = 0;
+      merged.freeCrates = Math.max(0, Math.floor(Number(parsed.freeCrates ?? 0) || 0));
+      merged.dailyMissions = normalizeDailyMissions(parsed.dailyMissions, merged.ownerUserId || merged.name || 'local');
       if (!Array.isArray(merged.marketListings)) merged.marketListings = [];
       if (!Array.isArray(merged.playerListings)) merged.playerListings = [];
       if (!Array.isArray(merged.marketHistory)) merged.marketHistory = [];
@@ -247,7 +290,7 @@ export class Profile {
     }
   }
 
-  /** Switch into ephemeral Guest mode ("Play as Guest" skips saving progress). */
+  /** Switch into ephemeral Guest mode (persists local Guest XP, Level, Free Crates & Daily Missions). */
   enterGuestMode(): void {
     const muted = this.data.muted;
     const masterVolume = this.data.masterVolume;
@@ -266,11 +309,51 @@ export class Profile {
     this.data.announcerVolume = announcerVolume;
     this.data.aimAssist = aimAssist;
     this.data.botDifficulty = botDifficulty;
+    // Restore local Guest XP, Level, Free Crates & Daily Missions across reloads
+    try {
+      const rawGp = localStorage.getItem(GUEST_PROG_KEY);
+      if (rawGp) {
+        const gp = JSON.parse(rawGp) as Partial<{
+          level: number;
+          xp: number;
+          freeCrates: number;
+          coins: number;
+          dailyMissions: DailyMissionsState;
+        }>;
+        if (typeof gp.level === 'number' && gp.level >= 1) this.data.level = Math.floor(gp.level);
+        if (typeof gp.xp === 'number' && gp.xp >= 0) this.data.xp = Math.floor(gp.xp);
+        if (typeof gp.freeCrates === 'number' && gp.freeCrates >= 0) this.data.freeCrates = Math.floor(gp.freeCrates);
+        if (typeof gp.coins === 'number' && gp.coins >= 0) this.data.coins = Math.floor(gp.coins);
+        this.data.dailyMissions = normalizeDailyMissions(gp.dailyMissions, 'guest');
+      } else {
+        this.data.dailyMissions = rollDailyMissions(getLocalDayKey(), 'guest');
+      }
+    } catch {
+      this.data.dailyMissions = rollDailyMissions(getLocalDayKey(), 'guest');
+    }
     // Keep timed market state intact so switching to Guest cannot bypass shop cooldowns
     this.data.marketListings = cached.marketListings;
     this.data.marketRefreshedAt = cached.marketRefreshedAt;
     this.data.marketFullResetAt = cached.marketFullResetAt;
     this.data.lastBuyerCheckAt = cached.lastBuyerCheckAt;
+  }
+
+  private saveGuestProgression(): void {
+    if (!this.isGuest) return;
+    try {
+      localStorage.setItem(
+        GUEST_PROG_KEY,
+        JSON.stringify({
+          level: this.data.level,
+          xp: this.data.xp,
+          freeCrates: this.data.freeCrates,
+          coins: this.data.coins,
+          dailyMissions: this.data.dailyMissions,
+        }),
+      );
+    } catch {
+      /* storage unavailable */
+    }
   }
 
   /** Hydrate profile from an authenticated Supabase account. */
@@ -281,6 +364,8 @@ export class Profile {
     level: number;
     xp: number;
     coins: number;
+    freeCrates?: number;
+    dailyMissions?: DailyMissionsState;
     inventoryHydrated?: boolean;
     forceCloudOverride?: boolean;
     equipped?: Partial<SkinLoadout>;
@@ -406,6 +491,16 @@ export class Profile {
     const keepMarketFullResetAt = Math.max(this.data.marketFullResetAt || 0, cached.marketFullResetAt || 0);
     const keepLastBuyerCheckAt = Math.max(this.data.lastBuyerCheckAt || 0, cached.lastBuyerCheckAt || 0);
 
+    const keepFreeCrates =
+      typeof payload.freeCrates === 'number'
+        ? Math.max(0, Math.floor(payload.freeCrates))
+        : sameUserCache
+          ? Math.max(0, Math.floor(cached.freeCrates ?? 0))
+          : 0;
+    const rawMissions =
+      payload.dailyMissions ?? (sameUserCache ? cached.dailyMissions : undefined);
+    const syncedMissions = normalizeDailyMissions(rawMissions, payload.userId);
+
     this.data = {
       ...d,
       ownerUserId: payload.userId,
@@ -414,6 +509,8 @@ export class Profile {
       level: Math.max(1, payload.level || 1),
       xp: Math.max(0, payload.xp || 0),
       coins: Math.max(0, payload.coins ?? STARTING_STREKAS),
+      freeCrates: keepFreeCrates,
+      dailyMissions: syncedMissions,
       equipped: safeEquipped,
       kit: validKit,
       mode,
@@ -557,21 +654,90 @@ export class Profile {
     return xpForLevel(this.data.level);
   }
 
-  addCoins(n: number): void {
-    this.data.coins = Math.max(0, Math.round(this.data.coins + n));
-    this.save();
+  get freeCrates(): number {
+    return Math.max(0, Math.floor(this.data.freeCrates || 0));
   }
 
-  addXp(n: number): { levelsGained: number; newLevel: number } {
+  consumeFreeCrate(): boolean {
+    if (this.freeCrates <= 0) return false;
+    this.data.freeCrates = this.freeCrates - 1;
+    if (this.isGuest) this.saveGuestProgression();
+    else this.save();
+    return true;
+  }
+
+  ensureDailyMissions(): DailyMissionsState {
+    const seed = this.userId || (this.isGuest ? 'guest' : this.data.name || 'local');
+    const prevKey = this.data.dailyMissions?.dayKey;
+    this.data.dailyMissions = normalizeDailyMissions(this.data.dailyMissions, seed);
+    if (prevKey !== this.data.dailyMissions.dayKey) {
+      if (this.isGuest) this.saveGuestProgression();
+      else this.save();
+    }
+    return this.data.dailyMissions;
+  }
+
+  recordMissionProgress(metric: MissionMetric, delta: number): DailyMissionDef[] {
+    const st = this.ensureDailyMissions();
+    const res = advanceDailyMissions(st, metric, delta);
+    if (res.changed) {
+      if (this.isGuest) this.saveGuestProgression();
+      else this.save();
+    }
+    return res.newlyCompleted;
+  }
+
+  claimDailyMission(
+    missionId: string,
+  ): { ok: boolean; def?: DailyMissionDef; xpEarned: number; strekasEarned: number; levelUp?: LevelUpResult } {
+    const st = this.ensureDailyMissions();
+    const entry = st.missions.find((m) => m.id === missionId);
+    const def = getMissionDef(missionId);
+    if (!entry || !def || entry.claimed || entry.progress < def.target) {
+      return { ok: false, xpEarned: 0, strekasEarned: 0 };
+    }
+    entry.claimed = true;
+    if (def.strekasReward > 0) {
+      this.data.coins = Math.max(0, Math.round(this.data.coins + def.strekasReward));
+    }
+    const levelUp = this.addXp(def.xpReward);
+    return { ok: true, def, xpEarned: def.xpReward, strekasEarned: def.strekasReward, levelUp };
+  }
+
+  addCoins(n: number): void {
+    this.data.coins = Math.max(0, Math.round(this.data.coins + n));
+    if (this.isGuest) this.saveGuestProgression();
+    else this.save();
+  }
+
+  addXp(n: number): LevelUpResult {
     let levelsGained = 0;
+    let strekasAwarded = 0;
+    let freeCratesAwarded = 0;
+    const reachedLevels: number[] = [];
     this.data.xp = Math.max(0, Math.round(this.data.xp + n));
     while (this.data.xp >= xpForLevel(this.data.level)) {
       this.data.xp -= xpForLevel(this.data.level);
       this.data.level++;
       levelsGained++;
+      reachedLevels.push(this.data.level);
+      const rewardCoins = levelUpStrekasReward(this.data.level);
+      this.data.coins += rewardCoins;
+      strekasAwarded += rewardCoins;
+      if (isFreeCrateMilestone(this.data.level)) {
+        this.data.freeCrates = (this.data.freeCrates || 0) + 1;
+        freeCratesAwarded++;
+      }
     }
-    this.save();
-    return { levelsGained, newLevel: this.data.level };
+    if (this.isGuest) this.saveGuestProgression();
+    else this.save();
+    return {
+      levelsGained,
+      newLevel: this.data.level,
+      strekasAwarded,
+      freeCratesAwarded,
+      reachedLevels,
+    };
   }
 
   hasKit(id: KitId): boolean {

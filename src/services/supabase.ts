@@ -1,6 +1,7 @@
 import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
 import type { KitId } from '../core/types';
 import { KITS, normalizeKitId } from '../data/kits';
+import type { DailyMissionsState } from '../data/missions';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, type SkinLoadout } from '../data/skins';
 import {
   STARTING_STREKAS,
@@ -250,6 +251,25 @@ async function loadAndHydrateAccount(
     );
   }
 
+  // Extract reserved progression metadata stored inside `player_inventory.skin_counts` JSONB without polluting skins
+  const rawInvCounts = (invRow.skin_counts as Record<string, unknown> | null) ?? null;
+  let cloudFreeCrates: number | undefined;
+  let cloudDailyMissions: DailyMissionsState | undefined;
+  let cleanSkinCounts: Record<string, number> | undefined;
+  if (rawInvCounts && typeof rawInvCounts === 'object') {
+    cleanSkinCounts = {};
+    for (const [k, v] of Object.entries(rawInvCounts)) {
+      if (k === '__free_crates') {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) cloudFreeCrates = Math.floor(n);
+      } else if (k === '__daily_missions' && v && typeof v === 'object') {
+        cloudDailyMissions = v as DailyMissionsState;
+      } else if (typeof v === 'number' && Number.isFinite(v)) {
+        cleanSkinCounts[k] = v;
+      }
+    }
+  }
+
   profile.hydrateFromAccount({
     userId,
     username,
@@ -257,13 +277,15 @@ async function loadAndHydrateAccount(
     level: Number(prof.level ?? 1),
     xp: Number(prof.xp ?? 0),
     coins: Number(coinsVal),
+    freeCrates: cloudFreeCrates,
+    dailyMissions: cloudDailyMissions,
     inventoryHydrated,
     forceCloudOverride,
     equipped: (prof.equipped as Partial<SkinLoadout> | null) ?? DEFAULT_SKIN,
     selectedKit: String(prof.selected_kit || 'assault'),
     unlockedKits: Array.isArray(invRow.unlocked_kits) ? (invRow.unlocked_kits as string[]) : undefined,
     unlockedSkins: Array.isArray(invRow.unlocked_skins) ? (invRow.unlocked_skins as string[]) : undefined,
-    skinCounts: (invRow.skin_counts as Record<string, number> | null) ?? undefined,
+    skinCounts: cleanSkinCounts,
     playerListings: Array.isArray(invRow.player_listings) ? (invRow.player_listings as MarketListing[]) : [],
     marketHistory: Array.isArray(invRow.market_history) ? (invRow.market_history as MarketHistoryEntry[]) : [],
     stats: {
@@ -438,6 +460,11 @@ async function performCloudProfileSync(profile: Profile): Promise<boolean> {
   }
 
   const d = profile.data;
+  const serializedCounts: Record<string, unknown> = {
+    ...d.skinCounts,
+    __free_crates: d.freeCrates,
+    __daily_missions: d.dailyMissions,
+  };
   const invOp = profile.cloudInventoryHydrated
     ? sb.from('player_inventory').upsert(
         {
@@ -445,7 +472,7 @@ async function performCloudProfileSync(profile: Profile): Promise<boolean> {
           strekas: d.coins,
           unlocked_kits: d.unlockedKits,
           unlocked_skins: d.unlockedSkins,
-          skin_counts: d.skinCounts,
+          skin_counts: serializedCounts,
           player_listings: d.playerListings,
           market_history: d.marketHistory.slice(0, 40),
         },
@@ -457,7 +484,7 @@ async function performCloudProfileSync(profile: Profile): Promise<boolean> {
           strekas: d.coins,
           unlocked_kits: d.unlockedKits,
           unlocked_skins: d.unlockedSkins,
-          skin_counts: d.skinCounts,
+          skin_counts: serializedCounts,
           player_listings: d.playerListings,
           market_history: d.marketHistory.slice(0, 40),
         },

@@ -83,8 +83,12 @@ export function rollRouletteDecoyDrop(profile: Profile): CrateDrop {
  * Deducts Strekas and persists the EXACT awarded reward immediately (verified in inventory).
  */
 export function openContrabandCrate(profile: Profile): CrateDrop | null {
-  if (profile.coins < CONTRABAND_CRATE_PRICE) return null;
-  profile.addCoins(-CONTRABAND_CRATE_PRICE);
+  if (profile.freeCrates > 0) {
+    profile.consumeFreeCrate();
+  } else {
+    if (profile.coins < CONTRABAND_CRATE_PRICE) return null;
+    profile.addCoins(-CONTRABAND_CRATE_PRICE);
+  }
 
   const rarity = rollCrateRarity();
   const sub = Math.random();

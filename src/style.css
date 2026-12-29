@@ -4784,3 +4784,361 @@ body.mobile-device .potg-eyebrow {
 body.mobile-device .potg-killer-row {
   font-size: 13.5px;
 }
+
+/* ==================== LOBBY PROGRESSION, DAILY MISSIONS & LEVEL-UP TOAST ==================== */
+.panel-right-clean {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  gap: 8px;
+  padding: 11px 12px;
+}
+
+.prog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  background: linear-gradient(155deg, rgba(245, 185, 66, 0.09), rgba(20, 26, 38, 0.72) 60%);
+  border: 1px solid rgba(245, 185, 66, 0.28);
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.prog-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.prog-id-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.prog-lv-badge {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #f5b942, #d48c16);
+  color: #141008;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  flex-shrink: 0;
+}
+
+.prog-name {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prog-role-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #94a3b8;
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+
+.prog-xp-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.prog-xp-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.prog-xp-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #60a5fa 60%, #f5b942);
+  transition: width 0.25s ease-out;
+}
+
+.prog-milestone-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 10.5px;
+}
+
+.prog-milestone-hint {
+  color: #cbd5e1;
+}
+
+.prog-milestone-hint b {
+  color: #fde68a;
+}
+
+.prog-next-rew {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.prog-free-crate-btn {
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: rgba(245, 185, 66, 0.2);
+  border: 1px solid rgba(245, 185, 66, 0.65);
+  color: #fde68a;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: background 0.14s, transform 0.1s;
+}
+
+.prog-free-crate-btn:hover {
+  background: rgba(245, 185, 66, 0.34);
+  transform: translateY(-1px);
+}
+
+.missions-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.missions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+
+.missions-badge {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+}
+
+.missions-badge.ready {
+  background: rgba(74, 222, 128, 0.2);
+  border: 1px solid rgba(74, 222, 128, 0.55);
+  color: #86efac;
+}
+
+.missions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mission-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border-radius: 5px;
+  background: rgba(14, 18, 26, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.mission-row.ready {
+  border-color: rgba(74, 222, 128, 0.5);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.mission-row.claimed {
+  opacity: 0.58;
+}
+
+.mission-row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mission-tier {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.mission-tier.easy {
+  background: rgba(74, 222, 128, 0.18);
+  color: #4ade80;
+}
+
+.mission-tier.medium {
+  background: rgba(56, 189, 248, 0.18);
+  color: #38bdf8;
+}
+
+.mission-tier.hard {
+  background: rgba(168, 85, 247, 0.22);
+  color: #c084fc;
+}
+
+.mission-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f1f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mission-frac {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+.mission-claim-btn {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #4ade80, #16a34a);
+  border: 1px solid #86efac;
+  color: #052e16;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.1s, filter 0.12s;
+}
+
+.mission-claim-btn:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.08);
+}
+
+.mission-claimed-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #4ade80;
+  flex-shrink: 0;
+}
+
+.mission-row-bot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mission-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.mission-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #4ade80);
+  transition: width 0.2s ease-out;
+}
+
+.mission-rew {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.mission-rew-xp {
+  color: #60a5fa;
+}
+
+.mission-rew-s {
+  color: #f5b942;
+}
+
+.levelup-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px 0 6px;
+  padding: 8px 14px;
+  border-radius: 7px;
+  background: linear-gradient(90deg, rgba(245, 185, 66, 0.22), rgba(56, 189, 248, 0.16));
+  border: 1px solid rgba(245, 185, 66, 0.68);
+  color: #fef08a;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.free-crate-tab-badge {
+  background: #f5b942 !important;
+  color: #141008 !important;
+  padding: 1px 5px !important;
+}
+
+.crate-spin-btn.free-crate-ready {
+  background: linear-gradient(180deg, #4ade80, #16a34a) !important;
+  color: #052e16 !important;
+  border-color: #86efac !important;
+}
+
+.end-levelup-banner {
+  margin: -4px 0 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(245, 185, 66, 0.2), rgba(74, 222, 128, 0.14));
+  border: 1px solid rgba(245, 185, 66, 0.62);
+  color: #fef08a;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-align: center;
+}

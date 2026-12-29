@@ -2,6 +2,7 @@ import { BotChatManager } from '../ai/BotChat';
 import { BotController, createShuffledPersonalities } from '../ai/BotController';
 import { Announcer } from '../audio/Announcer';
 import { KITS, getKit } from '../data/kits';
+import { type MissionMetric } from '../data/missions';
 import { BOT_NAMES, randomSkin } from '../data/skins';
 import { Profile } from '../data/storage';
 import { ParticleSystem } from '../entities/Particle';
@@ -68,12 +69,13 @@ const COIN_TIME_MAX = 4;
 const BOT_ONLY_MULT = 0.5;
 const MIN_VALID_MATCH_SEC = 15;
 
-const XP_KILL = 55;
-const XP_HS = 35;
+const XP_MATCH_COMPLETE = 80;
+const XP_KILL = 35;
+const XP_HS = 25;
+const XP_MULTIKILL = 40;
 const XP_PICKUP = 15;
-const XP_WIN_PVP = 75;
-const XP_WIN_BOT = 25;
-const XP_TIME_PER_30S = 5;
+const XP_WIN = 120;
+const XP_TIME_PER_30S = 10;
 
 const ONLINE_NEXT_MATCH_SEC = 10;
 
@@ -169,6 +171,7 @@ export class Game {
   private pendingMovedBanner = '';
   private chat: Chat;
   private pickupXp = 0;
+  private matchMultiKills = 0;
   private activePlaySec = 0;
   private matchNukes = 0;
   private flushedKills = 0;
@@ -855,6 +858,7 @@ export class Game {
     this.localMultiKillCount = 0;
     this.localMultiKillAt = -99;
     this.localKillStreak = 0;
+    this.matchMultiKills = 0;
     this.playerStreaks.clear();
     this.lastFlagCueKey = '';
     this.lastFlagCueAt = -99;
@@ -2146,6 +2150,7 @@ export class Game {
 
   private resetMatchStatFlushes(): void {
     this.matchNukes = 0;
+    this.matchMultiKills = 0;
     this.flushedKills = 0;
     this.flushedDeaths = 0;
     this.flushedHeadshots = 0;
@@ -2228,6 +2233,16 @@ export class Game {
     return !this.world.players.some((p) => !p.isBot && p.id !== this.localId);
   }
 
+  /** Records live Daily Mission progress for the local active player (bot kills & solo matches count). */
+  private advanceMission(metric: MissionMetric, delta = 1): void {
+    if (delta <= 0) return;
+    const newlyCompleted = this.profile.recordMissionProgress(metric, delta);
+    for (const def of newlyCompleted) {
+      this.hud.pushCallout('MISSION COMPLETE', def.title.toUpperCase(), '#4ade80');
+      this.audio.coin();
+    }
+  }
+
   private awardMatchRewards(local: Stickman | undefined, res: NonNullable<World['match']['result']>): CoinBreakdown {
     // Pure spectators (including Ghost Spectators) earn 0 Strekas/XP/stats for the match
     if (!local || this.isSpectating || this.isGhostSpectating) {
@@ -2290,30 +2305,54 @@ export class Game {
       }
     }
     const kdBonus = Math.round(baseKdCoins * combatMult);
-    const kdXp = Math.round(baseKdXp * combatMult);
 
-    // 4. Modest conditional win bonus (online human matches only; 0 Strekas in bot-only matches)
+    // 4. Modest conditional win Strekas (online PvP only), while XP counts FULL in both PvP & bot matches
     const winBonus = won && !isBotOnly ? COIN_WIN_PVP : 0;
-    const winXp = won ? (isBotOnly ? XP_WIN_BOT : XP_WIN_PVP) : 0;
+    const baseMatchXp = isValidMatch ? XP_MATCH_COMPLETE : 0;
+    const winXp = won ? XP_WIN : 0;
+    const multiKillXp = this.matchMultiKills * XP_MULTIKILL;
 
     const total = tooFewFighters ? 0 : timeCoins + killCoins + headshotCoins + kdBonus + winBonus;
     const xpEarned = tooFewFighters
       ? 0
-      : Math.round((kills * XP_KILL + headshots * XP_HS) * combatMult) +
-        kdXp +
+      : baseMatchXp +
+        kills * XP_KILL +
+        headshots * XP_HS +
+        multiKillXp +
+        baseKdXp +
         winXp +
         timeBlocks * XP_TIME_PER_30S +
         this.pickupXp;
 
     let newLevel = this.profile.level;
     let levelsGained = 0;
+    let levelUpStrekas = 0;
+    let levelUpFreeCrates = 0;
     if (xpEarned > 0) {
       const xpRes = this.profile.addXp(xpEarned);
       newLevel = xpRes.newLevel;
       levelsGained = xpRes.levelsGained;
+      levelUpStrekas = xpRes.strekasAwarded;
+      levelUpFreeCrates = xpRes.freeCratesAwarded;
+      if (xpRes.levelsGained > 0) {
+        this.menu.showLevelUpToast(xpRes);
+        const crateTag = xpRes.freeCratesAwarded > 0 ? ` • +${xpRes.freeCratesAwarded} FREE CRATE` : '';
+        this.hud.pushCallout(
+          `LEVEL UP! LV. ${xpRes.newLevel}`,
+          `+${xpRes.strekasAwarded} STREKAS${crateTag}`,
+          '#f5b942',
+        );
+      }
     }
     if (total > 0) {
       this.profile.addCoins(total);
+    }
+
+    // Advance end-of-match Daily Missions (bot matches & online matches both count)
+    if (!tooFewFighters) {
+      if (isValidMatch) this.advanceMission('matches_played', 1);
+      if (won) this.advanceMission('matches_won', 1);
+      if (won && res.mode === 'gungame') this.advanceMission('gungame_wins', 1);
     }
 
     // Persist all remaining career stats (online AND solo/bot matches) using monotonic delta tracking
@@ -2323,6 +2362,9 @@ export class Game {
       isValidMatch,
       tooFewFighters,
     });
+    if (!this.profile.isGuest && this.profile.userId) {
+      void flushCloudProfileSync(this.profile);
+    }
 
     // Dynamic end-of-round bot GG reactions (rate-limited, cleanly tagged as BOT)
     if (this.netRole !== 'client') {
@@ -2351,6 +2393,9 @@ export class Game {
       xpEarned,
       newLevel,
       levelsGained,
+      levelUpStrekas,
+      levelUpFreeCrates,
+      multiKills: this.matchMultiKills,
     };
   }
 
@@ -2427,6 +2472,20 @@ export class Game {
             this.particles.text(e.x, e.y - 26, `HEADSHOT! -${e.damage}`, '#ffd166', true);
           } else {
             this.particles.text(e.x, e.y - 18, `-${e.damage}`, e.shieldHit ? '#7dd3fc' : '#f8fafc', false);
+          }
+          if (
+            this.state === 'playing' &&
+            this.isActiveLocalPlayer &&
+            !this.endedHandled &&
+            this.world.match.phase === 'live' &&
+            e.victimId !== this.localId &&
+            e.damage > 0
+          ) {
+            const dmg = Math.round(e.damage);
+            this.advanceMission('damage_total', dmg);
+            if (e.weaponId === 'ar' || e.weaponId === 'smg' || e.weaponId === 'dmr' || e.weaponId === 'lmg') {
+              this.advanceMission('damage_rifle_smg', dmg);
+            }
           }
         }
         if (e.victimId === this.localId) {
@@ -2551,9 +2610,11 @@ export class Game {
           if (nowSec - this.localMultiKillAt <= 1.0) this.localMultiKillCount++;
           else this.localMultiKillCount = 1;
           this.localMultiKillAt = nowSec;
+          if (this.localMultiKillCount >= 2) this.matchMultiKills++;
           if (this.localMultiKillCount === 2) {
             this.announcer.play('double_kill');
             this.hud.pushCallout('DOUBLE KILL', '2× MULTI-KILL', '#f5b942');
+            this.advanceMission('double_kills', 1);
           } else if (this.localMultiKillCount === 3) {
             this.announcer.play('triple_kill');
             this.hud.pushCallout('TRIPLE KILL', '3× MULTI-KILL', '#fb923c');
@@ -2573,9 +2634,54 @@ export class Game {
           } else if (this.localKillStreak === 5) {
             this.announcer.play('unstoppable');
             this.hud.pushCallout('UNSTOPPABLE', '5 KILL STREAK', '#22d3ee');
+            this.advanceMission('streak_5', 1);
           } else if (this.localKillStreak === 8) {
             this.announcer.play('godlike');
             this.hud.pushCallout('GODLIKE', '8 KILL STREAK', '#facc15');
+          }
+
+          // Daily Mission live combat progress (bot & human kills both count)
+          const killDist = killer ? Math.hypot(victim.x - killer.x, victim.y - killer.y) : 0;
+          this.advanceMission('kills', 1);
+          if (e.headshot) {
+            this.advanceMission('headshots', 1);
+            if (e.cause === 'sniper') this.advanceMission('sniper_headshots', 1);
+          }
+          if (killer) {
+            const airborne = !killer.grounded && killer.onWall === 0 && !killer.onLadder;
+            if (airborne) this.advanceMission('airborne_kills', 1);
+            if (killer.jetpacking || (killer.hasJetpack && !killer.grounded)) {
+              this.advanceMission('jetpack_kills', 1);
+            }
+            if (killer.crouching) this.advanceMission('crouch_kills', 1);
+            if (killer.aiming) this.advanceMission('ads_kills', 1);
+            if (killer.crouching && killer.aiming && killer.grounded) {
+              this.advanceMission('crouch_ads_kills', 1);
+            }
+          }
+          if (e.cause === 'knife') {
+            this.advanceMission('melee_kills', 1);
+            if (killDist > 72 || (killer && !killer.hasKnife)) {
+              this.advanceMission('knife_throw_kills', 1);
+            }
+          } else if (e.cause === 'shotgun' && killDist <= 280) {
+            this.advanceMission('shotgun_close_kills', 1);
+          } else if (e.cause === 'grenade') {
+            this.advanceMission('frag_kills', 1);
+          } else if (e.cause === 'gl' || e.cause === 'rpg' || e.cause === 'flamer') {
+            this.advanceMission('power_weapon_kills', 1);
+          } else if (
+            e.cause === 'pistol' ||
+            e.cause === 'lpistol' ||
+            e.cause === 'mpistol' ||
+            e.cause === 'revolver' ||
+            e.cause === 'deagle'
+          ) {
+            this.advanceMission('pistol_kills', 1);
+          } else if (e.cause === 'dmr') {
+            this.advanceMission('dmr_kills', 1);
+          } else if (e.cause === 'lmg') {
+            this.advanceMission('lmg_kills', 1);
           }
 
           // Visual-only special badges (no .mp3 required)
@@ -2681,6 +2787,15 @@ export class Game {
         } else {
           this.particles.woodSplinters(e.x, e.y);
           this.audio.woodBreak(vol, pan);
+          if (
+            this.state === 'playing' &&
+            this.isActiveLocalPlayer &&
+            !this.endedHandled &&
+            this.world.match.phase === 'live' &&
+            e.byPlayerId === this.localId
+          ) {
+            this.advanceMission('crates_broken', 1);
+          }
         }
         break;
       }
@@ -2688,6 +2803,15 @@ export class Game {
         this.particles.balloonPop(e.x, e.y);
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.balloonPop(vol, pan);
+        if (
+          this.state === 'playing' &&
+          this.isActiveLocalPlayer &&
+          !this.endedHandled &&
+          this.world.match.phase === 'live' &&
+          e.byPlayerId === this.localId
+        ) {
+          this.advanceMission('balloons_popped', 1);
+        }
         break;
       }
       case 'pickup': {
@@ -2695,6 +2819,15 @@ export class Game {
           this.pickupXp += XP_PICKUP;
           this.particles.text(e.x, e.y, e.label, e.color, true);
           this.audio.coin();
+          if (
+            this.state === 'playing' &&
+            this.isActiveLocalPlayer &&
+            !this.endedHandled &&
+            this.world.match.phase === 'live' &&
+            (e.label.includes('HP') || e.label.includes('SHIELD'))
+          ) {
+            this.advanceMission('pickups_heal_shield', 1);
+          }
         }
         break;
       }
@@ -2767,6 +2900,9 @@ export class Game {
           this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} CAPTURED THE ${flagName}! (+1)`, false);
           this.particles.text(e.x, e.y - 60, 'FLAG CAPTURED! +1', '#ffd166', true);
           this.camera.shake(0.24);
+          if (this.isActiveLocalPlayer && e.playerId === this.localId) {
+            this.advanceMission('ctf_captures', 1);
+          }
           if (this.netRole !== 'client') {
             this.botChat.onFlagCapture(this.world, e.playerId, (id) => this.getBotLevel(id));
           }

@@ -26,7 +26,13 @@ import {
   type SkinCategory,
   type VisorGear,
 } from '../data/skins';
-import { CONTRABAND_CRATE_PRICE, type Profile } from '../data/storage';
+import { getMissionDef } from '../data/missions';
+import {
+  CONTRABAND_CRATE_PRICE,
+  nextFreeCrateLevel,
+  type LevelUpResult,
+  type Profile,
+} from '../data/storage';
 import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from '../entities/Stickman';
 import { WEAPONS, drawWeaponIcon } from '../entities/Weapon';
 import { CTF_MAPS, MAP_LIST, PLAYABLE_MAPS } from '../maps/MapBase';
@@ -108,6 +114,8 @@ export class Menu {
   private marketSubTab: MarketSubTab = 'market';
   private marketMsg = '';
   private marketSaleToast = '';
+  private levelUpToast = '';
+  private levelUpToastTimer = 0;
   private marketTimer = 0;
   private sellPriceDraft: Record<string, string> = {};
   private social: SocialPanel;
@@ -209,6 +217,23 @@ export class Menu {
     if (this.visible) this.render();
   }
 
+  /** Displays a crisp celebratory Level-Up notification banner in the Lobby. */
+  showLevelUpToast(res: LevelUpResult): void {
+    if (!res || res.levelsGained <= 0) return;
+    const parts = [`LV. ${res.newLevel}`, `+${res.strekasAwarded} STREKAS`];
+    if (res.freeCratesAwarded > 0) {
+      parts.push(`+${res.freeCratesAwarded} FREE CRATE${res.freeCratesAwarded > 1 ? 'S' : ''} 🎁`);
+    }
+    this.levelUpToast = parts.join('  •  ');
+    if (this.levelUpToastTimer) window.clearTimeout(this.levelUpToastTimer);
+    this.levelUpToastTimer = window.setTimeout(() => {
+      this.levelUpToast = '';
+      this.levelUpToastTimer = 0;
+      if (this.visible && !this.openingCrate) this.render();
+    }, 7500);
+    if (this.visible && !this.openingCrate) this.render();
+  }
+
   get visible(): boolean {
     return this.root !== null;
   }
@@ -227,6 +252,10 @@ export class Menu {
     cancelAnimationFrame(this.previewRaf);
     this.previewRaf = 0;
     this.stopMarketTimer();
+    if (this.levelUpToastTimer) {
+      window.clearTimeout(this.levelUpToastTimer);
+      this.levelUpToastTimer = 0;
+    }
     if (this.rouletteRaf) {
       cancelAnimationFrame(this.rouletteRaf);
       this.rouletteRaf = 0;
@@ -294,8 +323,9 @@ export class Menu {
   private render(allowDuringSpin = false): void {
     // NEVER tear down the active roulette DOM mid-spin on background presence/room updates!
     if (this.openingCrate && !allowDuringSpin) return;
-    // Save scroll positions across re-renders so equipping skins never jumps to the top
+    // Save scroll positions across re-renders so equipping skins or claiming missions never jumps to the top
     const prevLeftScroll = this.root?.querySelector<HTMLElement>('.panel')?.scrollTop ?? 0;
+    const prevRightScroll = this.root?.querySelector<HTMLElement>('.panel-right-clean')?.scrollTop ?? 0;
     const prevSkinScroll = this.root?.querySelector<HTMLElement>('.skin-lists')?.scrollTop ?? 0;
     const prevMarketScroll = this.root?.querySelector<HTMLElement>('.market-wrap')?.scrollTop ?? 0;
     const prevKitScroll = this.root?.querySelector<HTMLElement>('.kits-grid')?.scrollTop ?? 0;
@@ -414,6 +444,14 @@ export class Menu {
 
       ${this.renderFloatingRoomBarHtml()}
       ${
+        this.levelUpToast
+          ? `<div class="levelup-toast">
+              <span>★ LEVEL UP! ${escapeAttr(this.levelUpToast)}</span>
+              <button type="button" class="mkt-btn" data-act="dismiss-lvl-toast" style="padding:2px 8px;">✕</button>
+            </div>`
+          : ''
+      }
+      ${
         this.marketSaleToast
           ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:4px 0 6px;padding:7px 14px;border-radius:7px;background:rgba(16,185,129,0.16);border:1px solid rgba(74,222,128,0.55);color:#bbf7d0;font-size:12.5px;font-weight:700;">
               <span>💰 BLACK MARKET: ${escapeAttr(this.marketSaleToast)}</span>
@@ -433,7 +471,7 @@ export class Menu {
         <div class="panel">
           <div class="center-tabs">
             <button class="tab-btn ${this.tab === 'kits' ? 'active' : ''}" data-tab="kits">Kits</button>
-            <button class="tab-btn ${this.tab === 'crates' ? 'active' : ''}" data-tab="crates">Crates</button>
+            <button class="tab-btn ${this.tab === 'crates' ? 'active' : ''}" data-tab="crates">Crates${p.freeCrates > 0 ? `<span class="tab-badge free-crate-tab-badge">🎁 ${p.freeCrates}</span>` : ''}</button>
             <button class="tab-btn ${this.tab === 'collection' ? 'active' : ''}" data-tab="collection">Collection</button>
             <button class="tab-btn ${this.tab === 'market' ? 'active' : ''}" data-tab="market">Market</button>
             <button class="tab-btn ${this.tab === 'profile' ? 'active' : ''}" data-tab="profile">Profile</button>
@@ -443,11 +481,7 @@ export class Menu {
         </div>
 
         <div class="panel panel-right-clean">
-          <div class="panel-title"><span>Operator</span><span>${p.isGuest ? 'GUEST' : `Lv. ${p.level}`}</span></div>
-          <div>
-            <label class="field-label" for="callsign">${p.isGuest ? 'Guest Callsign' : 'Account Username'}</label>
-            <input id="callsign" class="text-input" maxlength="16" value="${escapeAttr(p.data.name)}" placeholder="Player_1" ${!p.isGuest && this.social.account ? 'readonly title="Signed-in account username"' : ''} />
-          </div>
+          ${this.buildRightProgressionAndMissionsHtml(xpPct)}
 
           <div class="bot-diff-row">
             <span class="field-label" style="margin:0;">Bot Difficulty</span>
@@ -501,6 +535,7 @@ export class Menu {
 
     // Restore scroll positions
     const leftEl = this.root.querySelector<HTMLElement>('.panel');
+    const rightEl = this.root.querySelector<HTMLElement>('.panel-right-clean');
     const skinEl = this.root.querySelector<HTMLElement>('.skin-lists');
     const marketEl = this.root.querySelector<HTMLElement>('.market-wrap');
     const kitEl = this.root.querySelector<HTMLElement>('.kits-grid');
@@ -508,6 +543,7 @@ export class Menu {
     const friendsEl = this.root.querySelector<HTMLElement>('.friends-list-scroll');
     const dmEl = this.root.querySelector<HTMLElement>('.dm-messages');
     if (leftEl) leftEl.scrollTop = prevLeftScroll;
+    if (rightEl) rightEl.scrollTop = prevRightScroll;
     if (skinEl) skinEl.scrollTop = prevSkinScroll;
     if (marketEl) marketEl.scrollTop = prevMarketScroll;
     if (kitEl) kitEl.scrollTop = prevKitScroll;
@@ -517,6 +553,79 @@ export class Menu {
 
     cancelAnimationFrame(this.previewRaf);
     if (this.tab === 'collection' || this.tab === 'profile') this.startSkinPreview();
+  }
+
+  private buildRightProgressionAndMissionsHtml(xpPct: number): string {
+    const p = this.profile;
+    const dm = p.ensureDailyMissions();
+    const nextCrateLv = nextFreeCrateLevel(p.level);
+    let readyCount = 0;
+    let claimedCount = 0;
+
+    const missionRows = dm.missions
+      .map((m) => {
+        const def = getMissionDef(m.id);
+        if (!def) return '';
+        const done = m.progress >= def.target;
+        if (m.claimed) claimedCount++;
+        else if (done) readyCount++;
+        const pct = Math.min(100, Math.round((m.progress / Math.max(1, def.target)) * 100));
+        const tierLabel = def.tier === 'easy' ? 'EASY' : def.tier === 'medium' ? 'MED' : 'HARD';
+        const rewardHtml = `<span class="mission-rew-xp">+${def.xpReward} XP</span>${
+          def.strekasReward > 0 ? `<span class="mission-rew-s">+${def.strekasReward} S</span>` : ''
+        }`;
+        const actionHtml = m.claimed
+          ? `<span class="mission-claimed-tag">✓ CLAIMED</span>`
+          : done
+            ? `<button type="button" class="mission-claim-btn" data-claim-mission="${def.id}">CLAIM</button>`
+            : `<span class="mission-frac">${m.progress}/${def.target}</span>`;
+        return `<div class="mission-row ${m.claimed ? 'claimed' : done ? 'ready' : ''}" title="${escapeAttr(def.desc)}">
+          <div class="mission-row-top">
+            <span class="mission-tier ${def.tier}">${tierLabel}</span>
+            <span class="mission-title">${escapeAttr(def.title)}</span>
+            ${actionHtml}
+          </div>
+          <div class="mission-row-bot">
+            <div class="mission-bar"><i style="width:${pct}%"></i></div>
+            <div class="mission-rew">${rewardHtml}</div>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    const badgeText = readyCount > 0 ? `${readyCount} READY` : `${claimedCount}/${dm.missions.length}`;
+    return `
+      <div class="prog-card">
+        <div class="prog-card-head">
+          <div class="prog-id-wrap">
+            <span class="prog-lv-badge">LV. ${p.level}</span>
+            <span class="prog-name">${renderStyledNameHtml(p.data.name, this.isAdmin())}</span>
+          </div>
+          <span class="prog-role-tag">${p.isGuest ? 'GUEST' : 'RANKED'}</span>
+        </div>
+        <div class="prog-xp-meta">
+          <span>${p.xp.toLocaleString()} / ${p.xpNeeded.toLocaleString()} XP</span>
+          <span>${xpPct}%</span>
+        </div>
+        <div class="prog-xp-bar"><i style="width:${xpPct}%"></i></div>
+        <div class="prog-milestone-row">
+          ${
+            p.freeCrates > 0
+              ? `<button type="button" class="prog-free-crate-btn" data-act="goto-crates">🎁 ${p.freeCrates} Free Crate${p.freeCrates > 1 ? 's' : ''} Ready →</button>`
+              : `<span class="prog-milestone-hint">🎁 Free Crate at <b>Lv. ${nextCrateLv}</b></span>`
+          }
+          <span class="prog-next-rew">+${120 + (p.level + 1) * 20} S on Lv.${p.level + 1}</span>
+        </div>
+      </div>
+
+      <div class="missions-card">
+        <div class="missions-head">
+          <span>DAILY MISSIONS</span>
+          <span class="missions-badge ${readyCount > 0 ? 'ready' : ''}">${badgeText}</span>
+        </div>
+        <div class="missions-list">${missionRows}</div>
+      </div>
+    `;
   }
 
   private buildKitsHtml(): string {
@@ -587,7 +696,9 @@ export class Menu {
 
   private buildCratesHtml(): string {
     this.ensureIdleRouletteItems();
-    const canAfford = this.profile.coins >= CONTRABAND_CRATE_PRICE;
+    const freeCount = this.profile.freeCrates;
+    const hasFree = freeCount > 0;
+    const canAfford = hasFree || this.profile.coins >= CONTRABAND_CRATE_PRICE;
     const settledWinner = !this.openingCrate && this.lastDrop !== null;
 
     const cardsHtml = this.rouletteItems
@@ -672,13 +783,15 @@ export class Menu {
       </div>
 
       <div class="crate-action-row">
-        <button class="play-btn crate-spin-btn" data-act="open-crate" ${spinBlocked ? 'disabled' : ''}>
+        <button class="play-btn crate-spin-btn ${hasFree ? 'free-crate-ready' : ''}" data-act="open-crate" ${spinBlocked ? 'disabled' : ''}>
           ${
             !this.social.sessionReady
               ? 'SYNCING ACCOUNT...'
               : this.openingCrate
                 ? 'ROLLING CONTRABAND...'
-                : `OPEN CRATE • ${strekasIconSvg(16)} ${CONTRABAND_CRATE_PRICE} STREKAS`
+                : hasFree
+                  ? `🎁 OPEN FREE CRATE (${freeCount} AVAILABLE)`
+                  : `OPEN CRATE • ${strekasIconSvg(16)} ${CONTRABAND_CRATE_PRICE} STREKAS`
           }
         </button>
         ${this.social.sessionReady && !canAfford && !this.openingCrate ? `<div style="font-size:11.5px;color:#f87171;font-weight:600;">Need ${CONTRABAND_CRATE_PRICE - this.profile.coins} more Strekas</div>` : ''}
@@ -944,9 +1057,20 @@ export class Menu {
 
     // CS-style Contraband Crate horizontal roulette spin (~4.05s easing deceleration)
     r.querySelector('[data-act="open-crate"]')?.addEventListener('click', () => {
-      if (!this.social.sessionReady || this.openingCrate || this.profile.coins < CONTRABAND_CRATE_PRICE) return;
+      if (
+        !this.social.sessionReady ||
+        this.openingCrate ||
+        (this.profile.freeCrates <= 0 && this.profile.coins < CONTRABAND_CRATE_PRICE)
+      ) {
+        return;
+      }
+      const prevLevel = this.profile.level;
       const drop = openContrabandCrate(this.profile);
       if (!drop) return;
+      if (this.profile.level > prevLevel) {
+        this.syncLobbyPresence();
+        if (this.net.inRoom) this.net.updateMember({ level: this.profile.level });
+      }
 
       // Defensive verification: guarantee the exact rolled skin is present in local inventory before animating
       if (drop.kind === 'skin' && !this.profile.hasSkin(drop.item.id)) {
@@ -1021,6 +1145,41 @@ export class Menu {
       this.render();
     });
 
+    r.querySelector('[data-act="dismiss-lvl-toast"]')?.addEventListener('click', () => {
+      this.levelUpToast = '';
+      if (this.levelUpToastTimer) {
+        window.clearTimeout(this.levelUpToastTimer);
+        this.levelUpToastTimer = 0;
+      }
+      this.render();
+    });
+
+    r.querySelector('[data-act="goto-crates"]')?.addEventListener('click', () => {
+      this.tab = 'crates';
+      this.cb.onUiSound();
+      this.render();
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-claim-mission]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.claimMission;
+        if (!id) return;
+        const res = this.profile.claimDailyMission(id);
+        if (!res.ok) return;
+        if (!this.profile.isGuest && this.profile.userId) {
+          void flushCloudProfileSync(this.profile);
+        }
+        this.cb.onCoinSound();
+        this.syncLobbyPresence();
+        if (this.net.inRoom) this.net.updateMember({ level: this.profile.level });
+        if (res.levelUp && res.levelUp.levelsGained > 0) {
+          this.showLevelUpToast(res.levelUp);
+        } else {
+          this.render();
+        }
+      });
+    });
+
     r.querySelector('[data-act="refresh-market"]')?.addEventListener('click', () => {
       const res = syncMarketListings(this.profile);
       if (res.rotated === 'full') {
@@ -1091,16 +1250,6 @@ export class Menu {
         }
         this.render();
       });
-    });
-
-    const nameInput = r.querySelector<HTMLInputElement>('#callsign');
-    nameInput?.addEventListener('input', () => {
-      if (!this.profile.isGuest && this.social.account) return;
-      const cleaned = nameInput.value.trim().slice(0, 16);
-      this.profile.data.name = cleaned || 'Player_1';
-      this.profile.save();
-      this.syncLobbyPresence();
-      if (this.net.inRoom) this.net.updateMember({ name: this.profile.data.name });
     });
 
     const roomInput = r.querySelector<HTMLInputElement>('#roomCode');
