@@ -1,5 +1,11 @@
 import { Projectile } from '../entities/Projectile';
-import { RUN_SPEED, Stickman, type CollisionMap } from '../entities/Stickman';
+import {
+  Stickman,
+  computeShotBloomStep,
+  computeShotRecoil,
+  computeWeaponSpread,
+  type CollisionMap,
+} from '../entities/Stickman';
 import { GUN_GAME_LADDER, POWER_WEAPONS, WEAPONS, WeaponState, isPowerWeapon } from '../entities/Weapon';
 import {
   AIRDROP_CRATE_H,
@@ -740,16 +746,13 @@ export class World {
       w.cooldown = d.interval;
       p.spawnProtect = 0;
       const sh = p.shoulder();
-      const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
-      let spread = d.spread + p.bloom + d.moveSpread * speedN;
-      if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-      if (p.crouching) spread *= 0.27;
+      const spread = computeWeaponSpread(p);
       for (let i = 0; i < d.pellets; i++) {
         const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
         this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
       }
-      p.bloom = Math.min(d.maxBloom, p.bloom + (p.crouching ? d.bloom * 0.5 : d.bloom));
-      p.recoil = p.crouching ? 0.6 : 1;
+      p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
+      p.recoil = computeShotRecoil(p);
       if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
       const m = p.muzzle();
       this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
@@ -988,17 +991,14 @@ export class World {
     w.cooldown = d.interval;
     p.spawnProtect = 0;
     const sh = p.shoulder();
-    const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
-    let spread = d.spread + p.bloom + d.moveSpread * speedN;
-    if (!p.grounded && p.onWall === 0 && !p.onLadder) spread += d.moveSpread * 0.8 + 0.012;
-    if (p.crouching) spread *= 0.27;
+    const spread = computeWeaponSpread(p);
     const rewindSec = this.playerRewindSec.get(p.id) ?? 0;
     for (let i = 0; i < d.pellets; i++) {
       const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
       this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d, rewindSec));
     }
-    p.bloom = Math.min(d.maxBloom, p.bloom + (p.crouching ? d.bloom * 0.5 : d.bloom));
-    p.recoil = p.crouching ? 0.6 : 1;
+    p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
+    p.recoil = computeShotRecoil(p);
     if (p.onWall !== 0 || p.onLadder) p.wallAnchorT = 0.45;
     const m = p.muzzle();
     if (d.id === 'rpg') {

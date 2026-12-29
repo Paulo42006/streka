@@ -4619,3 +4619,29 @@ body.mobile-device .settings-card {
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+
+/* ==================== SOFT ADS & CROUCH+ADS PEAK CROSSHAIR ==================== */
+.dom-crosshair .ch-dot {
+  opacity: 0.45;
+  transition: opacity 0.1s ease-out, transform 0.1s ease-out, background-color 0.1s ease-out;
+}
+.dom-crosshair.is-ads .ch-dot {
+  opacity: 0.82;
+  transform: scale(1.05);
+}
+.dom-crosshair.peak-focus .ch-dot {
+  opacity: 1;
+  background: #fde68a;
+  transform: scale(1.25);
+  outline: 1px solid rgba(0, 0, 0, 0.9);
+}
+.dom-crosshair.assist-lock .ch-dot {
+  opacity: 0.95;
+  background: #38bdf8;
+}
+.dom-crosshair.peak-focus.assist-lock .ch-dot {
+  opacity: 1;
+  background: #7dd3fc;
+  transform: scale(1.25);
+}

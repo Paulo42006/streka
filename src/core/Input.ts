@@ -38,8 +38,10 @@ export class Input {
   mouseX = 0; // CSS px relative to canvas
   mouseY = 0;
   mouseDown = false;
+  rightDown = false;
   private mousePressed = false;
   private rightPressed = false;
+  private suppressAdsUntilRelease = false;
   private wheel = 0;
   private lastDownTapAt = -99;
   private hudNukeRequested = false;
@@ -71,6 +73,8 @@ export class Input {
     window.addEventListener('blur', () => {
       this.keys.clear();
       this.mouseDown = false;
+      this.rightDown = false;
+      this.suppressAdsUntilRelease = false;
     });
     window.addEventListener('mousemove', (e) => {
       const r = target.getBoundingClientRect();
@@ -88,11 +92,16 @@ export class Input {
         this.mouseDown = true;
         this.mousePressed = true;
       } else if (e.button === 2) {
+        this.rightDown = true;
         this.rightPressed = true;
       }
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseDown = false;
+      else if (e.button === 2) {
+        this.rightDown = false;
+        this.suppressAdsUntilRelease = false;
+      }
     });
     target.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('contextmenu', (e) => {
@@ -161,11 +170,16 @@ export class Input {
 
     const holdingGrenade = currentSlot === 3 || currentSlot === 4;
     if (holdingGrenade && this.rightPressed) {
-      // Right Click while holding a grenade cancels and returns to Primary weapon
+      // Right Click while holding a grenade cancels cleanly without throwing and returns to Primary weapon
       c.cancelGadget = true;
+      this.suppressAdsUntilRelease = true;
+    } else if (this.rightPressed && currentSlot === 2) {
+      c.throwKnife = true;
+      this.suppressAdsUntilRelease = true;
     } else {
-      c.throwKnife = (this.rightPressed && currentSlot === 2) || this.hit('KeyG');
+      c.throwKnife = this.hit('KeyG');
     }
+    c.ads = !holdingGrenade && currentSlot !== 2 && this.rightDown && !this.suppressAdsUntilRelease;
 
     c.throwGrenade = this.hit('KeyC');
     c.dropWeapon = this.hit('KeyX');

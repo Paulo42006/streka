@@ -389,6 +389,8 @@ export class GamepadManager {
     const l2Crouch = btns[6];
     const l3Crouch = btns[10];
     c.down = l2Crouch || l3Crouch || stickDown;
+    // Holding L2 / LT simultaneously activates Crouch + Soft ADS for crisp 36px crouch-peek duels
+    c.ads = l2Crouch;
 
     // Double-flick Left Stick Down drops through one-way platforms (alongside L2 + A)
     if (stickDown && !this.prevStickDown) {

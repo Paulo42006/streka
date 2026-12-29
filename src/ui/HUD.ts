@@ -3,7 +3,7 @@ import type { MatchResult } from '../core/Match';
 import { TEAM_COLORS, clamp, type GameMode, type KillCause, type KitId, type TeamId } from '../core/types';
 import type { World } from '../core/World';
 import { KITS } from '../data/kits';
-import { ROLL_CD, RUN_SPEED, type Stickman } from '../entities/Stickman';
+import { ROLL_CD, computeWeaponSpread, type Stickman } from '../entities/Stickman';
 import { GUN_GAME_LADDER, drawWeaponIcon } from '../entities/Weapon';
 import type { TransportMode } from '../network/NetworkClient';
 import { renderStyledNameHtml } from '../services/admin';
@@ -398,13 +398,12 @@ export class HUD {
     }
 
     if (local && local.alive) {
-      const w = local.weapon;
-      const moveN = Math.min(1, Math.abs(local.vx) / RUN_SPEED);
-      const standSpread = w.def.spread + local.bloom + w.def.moveSpread * moveN;
-      const rawSpread =
-        (standSpread * 290 + (local.grounded ? 0 : 12)) * (local.crouching ? 0.32 : 1) + (local.crouching ? 0 : 1.5);
-      const k = 1 - Math.exp(-dt * 14);
-      this.crosshairSpread += (Math.max(3.2, Math.min(40, rawSpread)) - this.crosshairSpread) * k;
+      const spread = computeWeaponSpread(local);
+      const peakFocus = local.crouching && local.aiming && local.grounded;
+      const baseGap = peakFocus ? 1.8 : local.aiming ? 2.6 : local.crouching ? 3.2 : 4.2;
+      const rawSpread = spread * 310 + baseGap;
+      const k = 1 - Math.exp(-dt * 12);
+      this.crosshairSpread += (Math.max(2.6, Math.min(40, rawSpread)) - this.crosshairSpread) * k;
     }
   }
 
@@ -613,7 +612,7 @@ export class HUD {
       if (spectateName) {
         ctx.font = '600 12px "JetBrains Mono", monospace';
         ctx.fillStyle = '#e5e7eb';
-        ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 42);
+        ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : 'A / D or ← →'})`, cssW / 2, cssH - 42);
       }
       ctx.restore();
     } else if (!local && spectateName) {
@@ -626,7 +625,7 @@ export class HUD {
       ctx.strokeRect(cssW / 2 - 190, cssH - 96, 380, 32);
       ctx.font = '700 12.5px "JetBrains Mono", monospace';
       ctx.fillStyle = '#fde68a';
-      ctx.fillText(`SPECTATING: ${spectateName} (Click / ← →)`, cssW / 2, cssH - 80);
+      ctx.fillText(`SPECTATING: ${spectateName} (${isGp ? 'D-Pad ◀ ▶' : 'A / D or ← →'})`, cssW / 2, cssH - 80);
       ctx.restore();
     }
 

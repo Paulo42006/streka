@@ -12,6 +12,8 @@ export class Camera {
   private kickY = 0;
   private kvx = 0;
   private kvy = 0;
+  private adsOffX = 0;
+  private adsOffY = 0;
   private t = 0;
   offX = 0;
   offY = 0;
@@ -25,22 +27,47 @@ export class Camera {
     this.viewH = pxH / this.zoom;
   }
 
-  update(dt: number, tx: number, ty: number, ax: number, ay: number, mapW: number, mapH: number, lookAhead = true): void {
+  update(
+    dt: number,
+    tx: number,
+    ty: number,
+    ax: number,
+    ay: number,
+    mapW: number,
+    mapH: number,
+    lookAhead = true,
+    adsLookAheadPx = 0,
+  ): void {
     this.t += dt;
     let lx = 0;
     let ly = 0;
+    let targetAdsX = 0;
+    let targetAdsY = 0;
     if (lookAhead) {
-      lx = (ax - tx) * 0.22;
-      ly = (ay - ty) * 0.22;
+      const adx = ax - tx;
+      const ady = ay - ty;
+      lx = adx * 0.22;
+      ly = ady * 0.22;
       const len = Math.hypot(lx, ly);
       const max = 170;
       if (len > max) {
         lx *= max / len;
         ly *= max / len;
       }
+      if (adsLookAheadPx > 0) {
+        const aimLen = Math.hypot(adx, ady);
+        if (aimLen > 1) {
+          targetAdsX = (adx / aimLen) * adsLookAheadPx;
+          targetAdsY = (ady / aimLen) * adsLookAheadPx * 0.72;
+        }
+      }
     }
-    const gx = tx + lx;
-    const gy = ty - 40 + ly;
+    const kAds = 1 - Math.exp(-dt * 6.5);
+    this.adsOffX += (targetAdsX - this.adsOffX) * kAds;
+    this.adsOffY += (targetAdsY - this.adsOffY) * kAds;
+
+    const gx = tx + lx + this.adsOffX;
+    const gy = ty - 40 + ly + this.adsOffY;
     const k = 1 - Math.exp(-dt * 8);
     this.x += (gx - this.x) * k;
     this.y += (gy - this.y) * k;

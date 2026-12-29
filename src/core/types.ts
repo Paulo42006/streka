@@ -60,6 +60,7 @@ export interface PlayerCommand {
   roll: boolean; // edge
   fire: boolean; // held
   firePressed: boolean; // edge
+  ads?: boolean; // held (Right-Click on KBM, L2/LT on Gamepad for Soft ADS)
   cancelGadget: boolean; // edge (Right-Click cancels held grenade and returns to primary)
   throwKnife: boolean; // edge (Right-Click or G, when knife equipped)
   throwGrenade: boolean; // edge (C quick-throw)
@@ -84,6 +85,7 @@ export function emptyCommand(): PlayerCommand {
     roll: false,
     fire: false,
     firePressed: false,
+    ads: false,
     cancelGadget: false,
     throwKnife: false,
     throwGrenade: false,

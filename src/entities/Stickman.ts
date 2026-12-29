@@ -37,6 +37,46 @@ const ROLL_TIME = 0.38;
 const ROLL_RECOVER_TIME = 0.1;
 const ROLL_SPEED = 590;
 export const ROLL_CD = 1.0;
+export const ADS_MOVE_MULT = 0.88;
+export const CROUCH_SPREAD_MULT = 0.72;
+export const ADS_SPREAD_MULT = 0.6;
+export const CROUCH_ADS_SPREAD_MULT = 0.34;
+export const AIR_ADS_SPREAD_MULT = 0.84;
+
+/** Shared WYSIWYG weapon spread calculation (Normal > Crouch > ADS > Crouch + ADS; airborne stays looser). */
+export function computeWeaponSpread(p: Stickman): number {
+  const d = p.weapon.def;
+  const speedN = Math.min(1, Math.abs(p.vx) / RUN_SPEED);
+  let spread = d.spread + p.bloom + d.moveSpread * speedN;
+  const airborne = !p.grounded && p.onWall === 0 && !p.onLadder;
+  if (airborne) {
+    spread += d.moveSpread * 0.8 + 0.014;
+    if (p.aiming) spread *= AIR_ADS_SPREAD_MULT;
+    return spread;
+  }
+  if (p.crouching && p.aiming) return spread * CROUCH_ADS_SPREAD_MULT;
+  if (p.aiming) return spread * ADS_SPREAD_MULT;
+  if (p.crouching) return spread * CROUCH_SPREAD_MULT;
+  return spread;
+}
+
+/** Per-shot bloom buildup multiplier (lowest when Crouch + ADS grounded for crisp tap-fire & peek bursts). */
+export function computeShotBloomStep(p: Stickman): number {
+  const d = p.weapon.def;
+  const groundedAds = p.aiming && p.grounded;
+  if (p.crouching && groundedAds) return d.bloom * 0.45;
+  if (groundedAds) return d.bloom * 0.74;
+  if (p.crouching) return d.bloom * 0.78;
+  return d.bloom;
+}
+
+/** Visual recoil kick factor scaled by stance. */
+export function computeShotRecoil(p: Stickman): number {
+  const groundedAds = p.aiming && p.grounded;
+  if (p.crouching && groundedAds) return 0.5;
+  if (p.crouching || groundedAds) return 0.72;
+  return 1;
+}
 const WALL_COYOTE = 0.12;
 const WALL_JUMP_LOCK = 0.15;
 const WALL_DETACH_JUMP_TIME = 0.22;
@@ -90,6 +130,7 @@ export class Stickman implements Body {
   jumpsUsed = 0;
   jumpCut = true;
   crouching = false;
+  aiming = false;
   rolling = false;
   rollT = 0;
   rollDir = 1;
@@ -220,6 +261,7 @@ export class Stickman implements Body {
     this.spawnProtect = 1.5;
     this.h = STAND_H;
     this.crouching = false;
+    this.aiming = false;
     this.rolling = false;
     this.rollRecoverT = 0;
     this.rollGhosts.length = 0;
@@ -292,6 +334,11 @@ export class Stickman implements Body {
     return this.alive && !this.rolling && this.switchT <= 0 && !this.holstered;
   }
 
+  /** Soft ADS is eligible for ranged firearms/launchers, never Knife, Flamethrower, Grenades, or during Dodge Rolls. */
+  canAds(): boolean {
+    return !this.rolling && !this.isHoldingGrenade && !this.weapon.isMelee && this.weapon.def.id !== 'flamer';
+  }
+
   private canStand(solids: Solid[]): boolean {
     return rectFree({ x: this.x - this.w / 2, y: this.y - STAND_H, w: this.w, h: STAND_H }, solids);
   }
@@ -338,6 +385,8 @@ export class Stickman implements Body {
     const sh = this.shoulder();
     this.aim = Math.atan2(cmd.aimY - sh.y, cmd.aimX - sh.x);
     if (!this.rolling) this.facing = cmd.aimX >= this.x ? 1 : -1;
+    // Soft ADS stays active through hops/falls (no jarring snap) but pauses during rolls, knife, flamer, or held grenades
+    this.aiming = Boolean(cmd.ads) && this.canAds();
 
     const ladder = this.findLadder(map.ladders);
     const moveDir = Math.sign(cmd.moveX);
@@ -352,6 +401,7 @@ export class Stickman implements Body {
     // dodge roll
     if (cmd.roll && this.rollCd <= 0 && !this.rolling && !this.onLadder) {
       this.rolling = true;
+      this.aiming = false;
       this.rollT = ROLL_TIME;
       this.rollDir = moveDir || this.facing;
       this.facing = this.rollDir;
@@ -509,7 +559,8 @@ export class Stickman implements Body {
         }
 
         const crouchMult = this.kit.crouchSpeedBonus ?? 1;
-        const speed = (this.crouching ? CROUCH_SPEED * crouchMult : RUN_SPEED) * this.moveSpeedMult;
+        const adsMove = this.aiming && this.grounded && !this.crouching ? ADS_MOVE_MULT : 1;
+        const speed = (this.crouching ? CROUCH_SPEED * crouchMult : RUN_SPEED * adsMove) * this.moveSpeedMult;
         // Briefly dampen air-control BACK toward the kicked wall so the wall-jump arc clears cleanly
         const pushingBackToWall = this.wallJumpLock > 0 && moveDir === this.wallJumpLockDir;
         const target = pushingBackToWall ? this.vx : cmd.moveX * speed;
@@ -626,8 +677,11 @@ export class Stickman implements Body {
       this.slashT += dt / SLASH_TIME;
       if (this.slashT >= 1) this.slashT = -1;
     }
-    this.recoil = Math.max(0, this.recoil - dt * (this.crouching ? 12 : 9));
-    this.bloom = Math.max(0, this.bloom - dt * (this.crouching ? 0.25 : 0.14));
+    const groundedAds = this.aiming && this.grounded;
+    const recoilRec = this.crouching && groundedAds ? 14 : this.crouching || groundedAds ? 11.5 : 9;
+    const bloomRec = this.crouching && groundedAds ? 0.3 : this.crouching ? 0.21 : groundedAds ? 0.2 : 0.14;
+    this.recoil = Math.max(0, this.recoil - dt * recoilRec);
+    this.bloom = Math.max(0, this.bloom - dt * bloomRec);
     if (this.isHoldingGrenade) return;
     const w = this.weapon;
     if (w.reloading) {

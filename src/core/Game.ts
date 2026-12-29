@@ -240,6 +240,8 @@ export class Game {
   private lastChGap = -1;
   private lastChLocked = false;
   private lastChAssist = false;
+  private lastChAds = false;
+  private lastChPeak = false;
   private lastChHitAlpha = -1;
   private lastChHitRed = false;
 
@@ -567,14 +569,8 @@ export class Game {
       this.resize();
     });
 
-    this.canvas.addEventListener('mousedown', (e) => {
+    this.canvas.addEventListener('mousedown', () => {
       this.audio.unlock();
-      // Left-click cycles spectated player while dead or in pure online spectator mode
-      const local = this.world.get(this.localId);
-      const canSpectate = (!local && this.netRole !== 'offline') || (!!local && !local.alive && this.world.match.phase === 'live');
-      if (e.button === 0 && this.state === 'playing' && canSpectate) {
-        this.cycleSpectate(1);
-      }
     }, { passive: true });
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Tab') {
@@ -620,12 +616,12 @@ export class Game {
         this.chat.openInput();
         return;
       }
-      // Left/Right arrows cycle spectated player while dead or in pure spectator mode
+      // A/D and Left/Right arrows cycle spectated player while dead or in pure spectator mode (no left/right-click cycling)
       const local = this.world.get(this.localId);
       const canSpectate = (!local && this.netRole !== 'offline') || (!!local && !local.alive && this.world.match.phase === 'live');
       if (this.state === 'playing' && canSpectate) {
-        if (e.code === 'ArrowRight') this.cycleSpectate(1);
-        else if (e.code === 'ArrowLeft') this.cycleSpectate(-1);
+        if (e.code === 'ArrowRight' || e.code === 'KeyD') this.cycleSpectate(1);
+        else if (e.code === 'ArrowLeft' || e.code === 'KeyA') this.cycleSpectate(-1);
       }
       // Open Sandbox convenience hotkeys: [B] spawn breakable crate, [M] respawn bots ([N] is reserved for Tactical Nuke)
       if (this.state === 'playing' && this.map.id === 'sandbox') {
@@ -1590,9 +1586,19 @@ export class Game {
       this.lastChAssist = assistOn;
       this.chEl.classList.toggle('assist-lock', assistOn);
     }
+    const adsOn = local.aiming;
+    if (adsOn !== this.lastChAds) {
+      this.lastChAds = adsOn;
+      this.chEl.classList.toggle('is-ads', adsOn);
+    }
+    const peakOn = local.aiming && local.crouching && local.grounded;
+    if (peakOn !== this.lastChPeak) {
+      this.lastChPeak = peakOn;
+      this.chEl.classList.toggle('peak-focus', peakOn);
+    }
 
     const r = this.hud.reticleState;
-    const gap = Math.round(r.spread);
+    const gap = Math.round(r.spread * 2) / 2;
     if (gap !== this.lastChGap) {
       this.lastChGap = gap;
       this.chEl.style.setProperty('--ch-gap', `${gap}px`);
@@ -1899,8 +1905,8 @@ export class Game {
       let focus: Stickman | undefined = local;
       if (isDead || isPureSpectator) {
         let spec = this.world.get(this.spectateId);
-        if (!spec || !spec.alive || spec.id === this.localId) {
-          const alive = this.world.players.filter((p) => p.alive && p.id !== this.localId);
+        if (!spec || !spec.alive || spec.disconnected || spec.id === this.localId) {
+          const alive = this.world.players.filter((p) => p.alive && !p.disconnected && p.id !== this.localId);
           spec = alive.length > 0 ? pick(alive) : undefined;
           this.spectateId = spec ? spec.id : -1;
         }
@@ -1914,7 +1920,22 @@ export class Game {
         const oy = isLocalFocus && this.netRole === 'client' ? this.world.localVisualOffY : 0;
         const aim = this.getLocalAimWorld();
         const lookAhead = isLocalFocus && focus.alive && this.world.match.phase !== 'ended';
-        this.camera.update(dt, focus.x + ox, focus.y + oy - 24, aim.x, aim.y, this.map.width, this.map.height, lookAhead);
+        let adsLookAheadPx = 0;
+        if (lookAhead && focus.aiming) {
+          const wid = focus.weapon.def.id;
+          adsLookAheadPx = wid === 'sniper' ? 110 : wid === 'dmr' ? 95 : 58;
+        }
+        this.camera.update(
+          dt,
+          focus.x + ox,
+          focus.y + oy - 24,
+          aim.x,
+          aim.y,
+          this.map.width,
+          this.map.height,
+          lookAhead,
+          adsLookAheadPx,
+        );
       }
     }
 
