@@ -11,6 +11,7 @@ import { computePose, drawNameTag, drawStickman, drawStickmanGhost, type Stickma
 import { WEAPONS } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
+  TURRET_HEAD_Y_OFF,
   drawAirdropCrate,
   drawBreakableCrate,
   drawFlagBase,
@@ -445,6 +446,9 @@ export class Game {
           else this.world.adminForceEndRound();
           this.consumeEvents();
         }
+      },
+      onOpenPlayerProfile: (target) => {
+        this.profileModal.open(target);
       },
     });
 
@@ -2160,12 +2164,12 @@ export class Game {
         tr.smokeT -= dt;
         if (tr.smokeT <= 0) {
           tr.smokeT = tr.hp < tr.maxHp * 0.22 ? 0.14 : 0.28;
-          this.particles.dust(tr.x + (Math.random() * 14 - 7), tr.y - 24, 1, 0);
+          this.particles.dust(tr.x + (Math.random() * 14 - 7), tr.y - TURRET_HEAD_Y_OFF - 2, 1, 0);
           if (Math.random() < 0.55) {
             this.particles.add({
               kind: 'ember',
               x: tr.x + (Math.random() * 12 - 6),
-              y: tr.y - 22,
+              y: tr.y - TURRET_HEAD_Y_OFF,
               vx: Math.random() * 110 - 55,
               vy: -60 - Math.random() * 80,
               life: 0.24,

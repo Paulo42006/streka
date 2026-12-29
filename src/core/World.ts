@@ -18,6 +18,9 @@ import {
   TURRET_BURST_PAUSE,
   TURRET_DAMAGE,
   TURRET_DECAY_PER_SEC,
+  TURRET_HEAD_Y_OFF,
+  TURRET_HITBOX_H,
+  TURRET_HITBOX_W,
   TURRET_LIFETIME,
   TURRET_LOCK_DELAY,
   TURRET_MAX_HP,
@@ -257,48 +260,31 @@ export class World {
     return pick(uncapped);
   }
 
-  /** Counts active/carried/ground/airborne Sentry Turrets to keep arena clean (max 2 world-wide). */
-  private countActiveTurrets(): number {
-    let n = this.turrets.length;
-    for (const p of this.players) {
-      if (p.alive && p.hasTurret) n++;
-    }
-    for (const pk of this.pickups) {
-      if (pk.kind === 'turret') n++;
-    }
-    for (const a of this.airdrops) {
-      if (a.lootKind === 'turret') n++;
-    }
-    return n;
-  }
-
-  /** Crate table: 18% Shield, 32% Grenades, 32% Medkit, 10% Power Weapon, 8% Sentry Turret (cap fallback -> Medkit/Shield). */
+  /** Crate table: 16% Shield, 26% Grenades, 26% Medkit, 14% Power Weapon, 18% Sentry Turret (no turret cap). */
   private rollCrateLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.18) return { kind: 'shield' };
-    if (r < 0.5) return { kind: 'grenade' };
-    if (r < 0.82) return { kind: 'medkit' };
-    if (r < 0.92) {
+    if (r < 0.16) return { kind: 'shield' };
+    if (r < 0.42) return { kind: 'grenade' };
+    if (r < 0.68) return { kind: 'medkit' };
+    if (r < 0.82) {
       const pw = this.pickUncappedPowerWeapon();
       if (pw) return { kind: 'rare_weapon', weaponId: pw };
-    } else if (this.countActiveTurrets() < 2) {
-      return { kind: 'turret' };
+      return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
     }
-    return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
+    return { kind: 'turret' };
   }
 
-  /** Airdrop table (no grenades): 30% Shield, 34% Medkit, 22% Power Weapon, 14% Sentry Turret (cap fallback -> Medkit/Shield). */
+  /** Airdrop table (no grenades): 22% Shield, 24% Medkit, 28% Power Weapon, 26% Sentry Turret (no turret cap). */
   private rollAirdropLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.3) return { kind: 'shield' };
-    if (r < 0.64) return { kind: 'medkit' };
-    if (r < 0.86) {
+    if (r < 0.22) return { kind: 'shield' };
+    if (r < 0.46) return { kind: 'medkit' };
+    if (r < 0.74) {
       const pw = this.pickUncappedPowerWeapon();
       if (pw) return { kind: 'rare_weapon', weaponId: pw };
-    } else if (this.countActiveTurrets() < 2) {
-      return { kind: 'turret' };
+      return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
     }
-    return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
+    return { kind: 'turret' };
   }
 
   spawnCrate(x: number, y: number): BreakableCrate {
@@ -1103,10 +1089,10 @@ export class World {
     }
     for (let i = this.turrets.length - 1; i >= 0; i--) {
       const tr = this.turrets[i];
-      const left = tr.x - 16;
-      const top = tr.y - 30;
-      const cx = Math.max(left, Math.min(sh.x, left + 32));
-      const cy = Math.max(top, Math.min(sh.y, top + 30));
+      const left = tr.x - TURRET_HITBOX_W / 2;
+      const top = tr.y - TURRET_HITBOX_H;
+      const cx = Math.max(left, Math.min(sh.x, left + TURRET_HITBOX_W));
+      const cy = Math.max(top, Math.min(sh.y, top + TURRET_HITBOX_H));
       if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 10) {
         this.damageTurret(tr, 45, p.id, p.team);
       }
@@ -1259,8 +1245,6 @@ export class World {
             kind = Math.random() < 0.5 ? 'medkit' : 'shield';
             wid = undefined;
           }
-        } else if (kind === 'turret' && this.countActiveTurrets() > 2) {
-          kind = Math.random() < 0.5 ? 'medkit' : 'shield';
         }
         this.spawnPickup(cx, cy, kind, false, false, wid);
       }
@@ -1421,7 +1405,12 @@ export class World {
         let hitTurretKnife: SentryTurret | null = null;
         for (const tr of this.turrets) {
           if (!this.isTurretHostileTo(tr, k.ownerId, k.team)) continue;
-          const th = segRect(x0, y0, x1, y1, { x: tr.x - 16, y: tr.y - 30, w: 32, h: 30 });
+          const th = segRect(x0, y0, x1, y1, {
+            x: tr.x - TURRET_HITBOX_W / 2,
+            y: tr.y - TURRET_HITBOX_H,
+            w: TURRET_HITBOX_W,
+            h: TURRET_HITBOX_H,
+          });
           if (th && th.t < bestT) {
             bestT = th.t;
             victim = null;
@@ -1749,7 +1738,7 @@ export class World {
     }
     for (let i = this.turrets.length - 1; i >= 0; i--) {
       const tr = this.turrets[i];
-      if (Math.hypot(tr.x - g.x, tr.y - 18 - g.y) < r) {
+      if (Math.hypot(tr.x - g.x, tr.y - TURRET_HITBOX_H * 0.5 - g.y) < r) {
         this.damageTurret(tr, 175, g.ownerId, g.team);
       }
     }
@@ -1825,7 +1814,7 @@ export class World {
     }
     for (let i = this.turrets.length - 1; i >= 0; i--) {
       const tr = this.turrets[i];
-      if (Math.hypot(tr.x - x, tr.y - 18 - y) < r) {
+      if (Math.hypot(tr.x - x, tr.y - TURRET_HITBOX_H * 0.5 - y) < r) {
         this.damageTurret(tr, structDmg, ownerId, team);
       }
     }
@@ -1942,7 +1931,12 @@ export class World {
       // Test enemy Sentry Turrets along the projectile segment (never takes friendly/owner fire)
       for (const tr of this.turrets) {
         if (!this.isTurretHostileTo(tr, pr.ownerId, pr.team)) continue;
-        const tt = segRect(x0, y0, x1, y1, { x: tr.x - 16, y: tr.y - 30, w: 32, h: 30 });
+        const tt = segRect(x0, y0, x1, y1, {
+          x: tr.x - TURRET_HITBOX_W / 2,
+          y: tr.y - TURRET_HITBOX_H,
+          w: TURRET_HITBOX_W,
+          h: TURRET_HITBOX_H,
+        });
         if (tt && tt.t < bestT) {
           bestT = tt.t;
           hitTurret = tr;
@@ -2151,15 +2145,7 @@ export class World {
     }
     if (floorY === null || this.map.isInLava(placeX, floorY)) return;
 
-    // Respect one active turret per owner (deploying a new one cleanly retires the old one)
-    for (let i = this.turrets.length - 1; i >= 0; i--) {
-      if (this.turrets[i].ownerId === p.id) {
-        const old = this.turrets[i];
-        this.emit({ type: 'turretdestroy', x: old.x, y: old.y - 18 });
-        this.turrets.splice(i, 1);
-      }
-    }
-
+    // No per-owner active turret cap: players & bots can deploy as many Sentry Turrets as they find
     p.hasTurret = false;
     const tr: SentryTurret = {
       id: this.nextObjId++,
@@ -2185,7 +2171,7 @@ export class World {
     };
     this.turrets.push(tr);
     this.emit({ type: 'turretdeploy', ownerId: p.id, x: placeX, y: floorY });
-    this.emit({ type: 'pickup', id: p.id, label: 'SENTRY DEPLOYED (15s)', color: '#4ade80', x: placeX, y: floorY - 48 });
+    this.emit({ type: 'pickup', id: p.id, label: `SENTRY DEPLOYED (${Math.round(TURRET_LIFETIME)}s)`, color: '#4ade80', x: placeX, y: floorY - 54 });
   }
 
   private damageTurret(t: SentryTurret, amount: number, attackerId: number, attackerTeam: TeamId): void {
@@ -2196,7 +2182,7 @@ export class World {
     if (t.hp <= 0) {
       const idx = this.turrets.indexOf(t);
       if (idx >= 0) this.turrets.splice(idx, 1);
-      this.emit({ type: 'turretdestroy', x: t.x, y: t.y - 18 });
+      this.emit({ type: 'turretdestroy', x: t.x, y: t.y - TURRET_HEAD_Y_OFF });
     }
   }
 
@@ -2204,20 +2190,20 @@ export class World {
     for (let i = this.turrets.length - 1; i >= 0; i--) {
       const t = this.turrets[i];
       t.life -= dt;
-      // HP decays proportionally as the 15s timer runs down (150 HP / 15s = 10 HP/s)
+      // HP decays proportionally as the 20s timer runs down (150 HP / 20s = 7.5 HP/s)
       t.hp -= TURRET_DECAY_PER_SEC * dt;
       if (t.flash > 0) t.flash = Math.max(0, t.flash - dt);
       if (t.muzzleT > 0) t.muzzleT = Math.max(0, t.muzzleT - dt);
       if (t.fireCd > 0) t.fireCd = Math.max(0, t.fireCd - dt);
 
       if (t.hp <= 0 || t.life <= 0 || this.map.isInLava(t.x, t.y)) {
-        this.emit({ type: 'turretdestroy', x: t.x, y: t.y - 18 });
+        this.emit({ type: 'turretdestroy', x: t.x, y: t.y - TURRET_HEAD_Y_OFF });
         this.turrets.splice(i, 1);
         continue;
       }
 
       const hx = t.x;
-      const hy = t.y - 22;
+      const hy = t.y - TURRET_HEAD_Y_OFF;
 
       if (!live) {
         t.locked = false;
@@ -2305,8 +2291,8 @@ export class World {
   private fireTurretRound(t: SentryTurret, hx: number, hy: number): void {
     const spread = (Math.random() + Math.random() - 1) * 0.045;
     const angle = t.aim + spread;
-    const mx = hx + Math.cos(angle) * 24;
-    const my = hy + Math.sin(angle) * 24;
+    const mx = hx + Math.cos(angle) * 26;
+    const my = hy + Math.sin(angle) * 26;
     const ex = mx + Math.cos(angle) * (TURRET_RANGE + 40);
     const ey = my + Math.sin(angle) * (TURRET_RANGE + 40);
 

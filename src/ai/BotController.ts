@@ -174,6 +174,8 @@ export class BotController {
   private pendingFragAim: Vec2 | null = null;
   private jetBurstT = 0;
   private jetBurstCd = rand(1.5, 4.0);
+  private turretHoldT = 0;
+  private turretDeployRetryCd = 0;
 
   // Navigation & anti-freeze watchdog
   private path: number[] = [];
@@ -415,6 +417,8 @@ export class BotController {
     this.pendingSmokeAim = null;
     this.pendingKnifeT = 0;
     this.pendingFragAim = null;
+    this.turretHoldT = 0;
+    this.turretDeployRetryCd = 0;
     this.delayedRollT = -1;
     this.worldShootTarget = null;
     this.overflickX = 0;
@@ -506,7 +510,7 @@ export class BotController {
       if (pk.damaged) continue;
       if (pk.pickupCd > 0 && pk.dropOwnerId === bot.id) continue;
       const d = Math.hypot(pk.x - bot.x, pk.y - bot.y);
-      const maxD = isScav ? 960 : 520;
+      const maxD = isScav ? 960 : pk.kind === 'turret' ? 640 : 520;
       if (d > maxD) continue;
 
       let priority = -1;
@@ -522,8 +526,8 @@ export class BotController {
         priority = d - (isScav ? 460 : 280);
         urgent = d < (isScav ? 560 : 280);
       } else if (pk.kind === 'turret' && !bot.hasTurret) {
-        priority = d - (isScav || this.personality === 'strategic' ? 380 : 220);
-        urgent = d < (isScav ? 440 : 260);
+        priority = d - (isScav || this.personality === 'strategic' ? 480 : 380);
+        urgent = d < (isScav ? 520 : 420);
       } else if (pk.kind === 'jetpack' && !bot.hasJetpack) {
         priority = d - (isScav || this.personality === 'crazy' ? 320 : 120);
         urgent = (isScav || this.personality === 'crazy') && d < 360;
@@ -615,16 +619,27 @@ export class BotController {
   ): void {
     const sh = bot.shoulder();
 
-    // Deploy carried Automatic Sentry Turret when grounded and engaging/pressured
-    if (
-      bot.hasTurret &&
-      bot.grounded &&
-      !bot.rolling &&
-      !bot.onLadder &&
-      bot.onWall === 0 &&
-      (visible || dist < 620 || this.hurtTimer > 0)
-    ) {
-      cmd.deployTurret = true;
+    // Deploy carried Automatic Sentry Turret reliably when grounded on solid floor:
+    // immediately when engaging/pressured, or after holding >= 2.8s so bots never hoard it indefinitely.
+    if (bot.hasTurret) {
+      this.turretHoldT += dt;
+      this.turretDeployRetryCd = Math.max(0, this.turretDeployRetryCd - dt);
+      if (
+        bot.grounded &&
+        bot.ground !== null &&
+        !bot.rolling &&
+        !bot.onLadder &&
+        bot.onWall === 0 &&
+        !world.map.isInLava(bot.x, bot.y + 4) &&
+        this.turretDeployRetryCd <= 0 &&
+        ((visible && dist < 680) || this.hurtTimer > 0 || this.turretHoldT >= 2.8)
+      ) {
+        cmd.deployTurret = true;
+        this.turretDeployRetryCd = 0.35;
+      }
+    } else {
+      this.turretHoldT = 0;
+      this.turretDeployRetryCd = 0;
     }
 
     // Complete queued tactical smoke throw

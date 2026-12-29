@@ -18,6 +18,7 @@ import {
   type LiveServerStats,
 } from '../services/admin';
 import type { AccountSummary } from '../services/supabase';
+import type { ProfileTarget } from './ProfileModal';
 import { strekasIconSvg } from './StrekasIcon';
 
 type DevTab = 'analytics' | 'rooms' | 'players';
@@ -29,6 +30,7 @@ export interface AdminPanelCallbacks {
   onUiSound: () => void;
   onOpenChange: (open: boolean) => void;
   onLocalMatchCmd: (cmd: 'nuke' | 'end_round') => void;
+  onOpenPlayerProfile?: (target: ProfileTarget) => void;
 }
 
 function esc(raw: string): string {
@@ -285,7 +287,7 @@ export class AdminPanel {
         : a.recentSessions
             .map(
               (r) => `<tr>
-                <td><b>${esc(r.callsign)}</b></td>
+                <td><b class="clickable-name" data-dev-prof-name="${esc(r.callsign)}" data-dev-prof-uid="${esc(r.userId ?? '')}" data-dev-prof-status="${r.isGuest ? 'GUEST' : ''}" title="View Profile">${esc(r.callsign)}</b></td>
                 <td><span class="dev-tag ${r.isGuest ? 'guest' : 'acct'}">${r.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
                 <td><span class="dev-tag">${r.source.toUpperCase()}</span></td>
                 <td class="mono">${esc((r.mode || '—').toUpperCase())} • ${esc(r.map || '—')} • ${esc(r.kit || '—')}</td>
@@ -377,7 +379,7 @@ export class AdminPanel {
                   const isSelf = pl.socketId === mySid;
                   return `<tr class="${pl.isAdmin ? 'dev-row-admin' : ''}">
                     <td>
-                      ${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}
+                      <span class="clickable-name" data-dev-prof-name="${esc(pl.callsign)}" data-dev-prof-uid="${esc(pl.userId ?? '')}" data-dev-prof-lv="${pl.level}" data-dev-prof-admin="${pl.isAdmin ? '1' : '0'}" data-dev-prof-status="${rm.inMatch ? `IN MATCH • ${rm.mode.toUpperCase()}` : 'IN ROOM'}" title="View Profile">${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}</span>
                       <span class="chat-lv">Lv.${pl.level}</span>
                       ${pl.isHost ? '<span class="dev-tag gold">HOST</span>' : ''}
                       ${pl.ghost ? '<span class="dev-tag purple">GHOST</span>' : pl.spectator ? '<span class="dev-tag">SPEC</span>' : ''}
@@ -415,9 +417,9 @@ export class AdminPanel {
                       .map((m) =>
                         m.system
                           ? `<div class="dev-rchat-line sys">${esc(m.text)}</div>`
-                          : `<div class="dev-rchat-line"><span class="chat-lv">[Lv.${m.level}]</span> ${
+                          : `<div class="dev-rchat-line"><span class="chat-lv">[Lv.${m.level}]</span> <span class="clickable-name" data-dev-prof-name="${esc(m.author)}" data-dev-prof-lv="${m.level}" data-dev-prof-admin="${m.isAdmin ? '1' : '0'}" title="View Profile">${
                               m.isAdmin ? renderStyledNameHtml(m.author, true) : `<b>${esc(m.author)}</b>`
-                            }: ${esc(m.text)}</div>`,
+                            }</span>: ${esc(m.text)}</div>`,
                       )
                       .join('');
 
@@ -490,7 +492,7 @@ export class AdminPanel {
 
               return `<tr class="${c.isAdmin ? 'dev-row-admin' : ''}">
                 <td>
-                  ${c.isAdmin ? renderStyledNameHtml(c.callsign, true) : `<b>${esc(c.callsign)}</b>`}
+                  <span class="clickable-name" data-dev-prof-name="${esc(c.callsign)}" data-dev-prof-uid="${esc(c.userId ?? '')}" data-dev-prof-admin="${c.isAdmin ? '1' : '0'}" data-dev-prof-status="${c.status === 'IN_ROOM' ? 'IN ROOM' : 'ONLINE'}" title="View Profile">${c.isAdmin ? renderStyledNameHtml(c.callsign, true) : `<b>${esc(c.callsign)}</b>`}</span>
                   ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
                 </td>
                 <td><span class="dev-tag ${c.isGuest ? 'guest' : 'acct'}">${c.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
@@ -565,7 +567,7 @@ export class AdminPanel {
               return `<div class="dev-player-card ${u.banned ? 'banned' : ''}" data-uid="${esc(u.userId)}">
                 <div class="dev-player-top">
                   <div>
-                    <span class="dev-player-name">${esc(u.username)}</span>
+                    <span class="dev-player-name clickable-name" data-dev-prof-name="${esc(u.username)}" data-dev-prof-uid="${esc(u.userId)}" data-dev-prof-lv="${u.level}" title="View Profile">${esc(u.username)}</span>
                     <span class="dev-tag acct">Lv. ${u.level} (${u.xp} XP)</span>
                     ${u.banned ? `<span class="dev-tag danger">BANNED${u.banReason ? `: ${esc(u.banReason)}` : ''}</span>` : ''}
                     <span class="dev-room-meta">Kills ${u.kills} • Wins ${u.wins} • Skins ${u.unlockedSkins.length}/${totalSkins} • Kits ${u.unlockedKits.length}/${totalKits} • Seen ${fmtAgo(u.lastSeen)}</span>
@@ -622,6 +624,21 @@ export class AdminPanel {
         this.cb.onUiSound();
         this.close();
       }
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-dev-prof-name]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const name = el.dataset.devProfName || '';
+        if (!name) return;
+        this.cb.onOpenPlayerProfile?.({
+          name,
+          userId: el.dataset.devProfUid || undefined,
+          level: el.dataset.devProfLv ? Number(el.dataset.devProfLv) : undefined,
+          isAdmin: el.dataset.devProfAdmin === '1',
+          statusLabel: el.dataset.devProfStatus || undefined,
+        });
+      });
     });
 
     r.querySelector('[data-dev-act="close"]')?.addEventListener('click', () => {
