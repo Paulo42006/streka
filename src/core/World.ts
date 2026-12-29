@@ -13,6 +13,15 @@ import {
   AIRDROP_CRATE_W,
   AIRDROP_FALL_IMPACT_DAMAGE,
   GRENADE_THROW_SPEED,
+  TURRET_BURST_COUNT,
+  TURRET_BURST_INTERVAL,
+  TURRET_BURST_PAUSE,
+  TURRET_DAMAGE,
+  TURRET_DECAY_PER_SEC,
+  TURRET_LIFETIME,
+  TURRET_LOCK_DELAY,
+  TURRET_MAX_HP,
+  TURRET_RANGE,
   getAirdropBalloonPos,
   type AirdropCrate,
   type BreakableCrate,
@@ -21,6 +30,7 @@ import {
   type NukeBomb,
   type Pickup,
   type PickupKind,
+  type SentryTurret,
   type SmokeCloud,
   type ThrownKnife,
 } from '../entities/WorldObjects';
@@ -139,6 +149,7 @@ export class World {
   smokes: SmokeCloud[] = [];
   nukeBombs: NukeBomb[] = [];
   flags: FlagState[] = [];
+  turrets: SentryTurret[] = [];
   events: GameEvent[] = [];
   time = 0;
   tick = 0;
@@ -198,6 +209,7 @@ export class World {
     this.smokes.length = 0;
     this.nukeBombs.length = 0;
     this.flags.length = 0;
+    this.turrets.length = 0;
     this.hitboxHead = 0;
     this.hitboxCount = 0;
     this.playerRewindSec.clear();
@@ -245,24 +257,47 @@ export class World {
     return pick(uncapped);
   }
 
-  /** Exact Crate / Loot Box table: 20% Shield, 35% Grenades, 35% Medkit, 10% Power Weapon (fallback -> Medkit/Shield). */
+  /** Counts active/carried/ground/airborne Sentry Turrets to keep arena clean (max 2 world-wide). */
+  private countActiveTurrets(): number {
+    let n = this.turrets.length;
+    for (const p of this.players) {
+      if (p.alive && p.hasTurret) n++;
+    }
+    for (const pk of this.pickups) {
+      if (pk.kind === 'turret') n++;
+    }
+    for (const a of this.airdrops) {
+      if (a.lootKind === 'turret') n++;
+    }
+    return n;
+  }
+
+  /** Crate table: 18% Shield, 32% Grenades, 32% Medkit, 10% Power Weapon, 8% Sentry Turret (cap fallback -> Medkit/Shield). */
   private rollCrateLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.2) return { kind: 'shield' };
-    if (r < 0.55) return { kind: 'grenade' };
-    if (r < 0.9) return { kind: 'medkit' };
-    const pw = this.pickUncappedPowerWeapon();
-    if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    if (r < 0.18) return { kind: 'shield' };
+    if (r < 0.5) return { kind: 'grenade' };
+    if (r < 0.82) return { kind: 'medkit' };
+    if (r < 0.92) {
+      const pw = this.pickUncappedPowerWeapon();
+      if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    } else if (this.countActiveTurrets() < 2) {
+      return { kind: 'turret' };
+    }
     return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
   }
 
-  /** Exact Airdrop table (no grenades): 35% Shield, 40% Medkit, 25% Power Weapon (fallback -> Medkit/Shield). */
+  /** Airdrop table (no grenades): 30% Shield, 34% Medkit, 22% Power Weapon, 14% Sentry Turret (cap fallback -> Medkit/Shield). */
   private rollAirdropLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.35) return { kind: 'shield' };
-    if (r < 0.75) return { kind: 'medkit' };
-    const pw = this.pickUncappedPowerWeapon();
-    if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    if (r < 0.3) return { kind: 'shield' };
+    if (r < 0.64) return { kind: 'medkit' };
+    if (r < 0.86) {
+      const pw = this.pickUncappedPowerWeapon();
+      if (pw) return { kind: 'rare_weapon', weaponId: pw };
+    } else if (this.countActiveTurrets() < 2) {
+      return { kind: 'turret' };
+    }
     return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
   }
 
@@ -895,6 +930,11 @@ export class World {
       this.triggerNuke(p);
     }
 
+    // Deployable Automatic Sentry Turret (E / Gamepad D-Pad Down) — disabled in Gun Game
+    if (!isGunGame && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
+      this.deploySentryTurret(p);
+    }
+
     if (cmd.switchSlot >= 0) {
       if (isGunGame) {
         if (cmd.switchSlot === 0 && p.hasPrimary) p.switchTo(0, this.emit);
@@ -1061,6 +1101,16 @@ export class World {
         this.damageAirdropCrate(a, 40);
       }
     }
+    for (let i = this.turrets.length - 1; i >= 0; i--) {
+      const tr = this.turrets[i];
+      const left = tr.x - 16;
+      const top = tr.y - 30;
+      const cx = Math.max(left, Math.min(sh.x, left + 32));
+      const cy = Math.max(top, Math.min(sh.y, top + 30));
+      if (Math.hypot(cx - sh.x, cy - sh.y) <= d.range + 10) {
+        this.damageTurret(tr, 45, p.id, p.team);
+      }
+    }
   }
 
   private throwKnife(p: Stickman): void {
@@ -1209,6 +1259,8 @@ export class World {
             kind = Math.random() < 0.5 ? 'medkit' : 'shield';
             wid = undefined;
           }
+        } else if (kind === 'turret' && this.countActiveTurrets() > 2) {
+          kind = Math.random() < 0.5 ? 'medkit' : 'shield';
         }
         this.spawnPickup(cx, cy, kind, false, false, wid);
       }
@@ -1219,6 +1271,7 @@ export class World {
     const solids = this.activeSolids;
 
     for (const c of this.crates) if (c.flash > 0) c.flash -= dt;
+    this.updateTurrets(dt, live);
 
     if (live && this.mode !== 'gungame') {
       this.airdropT -= dt;
@@ -1348,7 +1401,7 @@ export class World {
 
         for (const s of this.players) {
           if (!s.alive || s.id === k.ownerId) continue;
-          if (this.mode === 'tdm' && s.team === k.team) continue;
+          if ((this.mode === 'tdm' || this.mode === 'ctf') && s.team === k.team) continue;
           const hd = s.head();
           if (hd) {
             const t = segCircle(x0, y0, x1, y1, hd.x, hd.y, hd.r + 3);
@@ -1365,6 +1418,16 @@ export class World {
             head = false;
           }
         }
+        let hitTurretKnife: SentryTurret | null = null;
+        for (const tr of this.turrets) {
+          if (!this.isTurretHostileTo(tr, k.ownerId, k.team)) continue;
+          const th = segRect(x0, y0, x1, y1, { x: tr.x - 16, y: tr.y - 30, w: 32, h: 30 });
+          if (th && th.t < bestT) {
+            bestT = th.t;
+            victim = null;
+            hitTurretKnife = tr;
+          }
+        }
 
         const hx = x0 + (x1 - x0) * bestT;
         const hy = y0 + (y1 - y0) * bestT;
@@ -1372,7 +1435,15 @@ export class World {
         const dx = k.vx / sp;
         const dy = k.vy / sp;
 
-        if (victim) {
+        if (hitTurretKnife) {
+          k.x = hx;
+          k.y = hy;
+          k.rot = Math.atan2(dy, dx);
+          this.damageTurret(hitTurretKnife, 65, k.ownerId, k.team);
+          k.state = 'dropped';
+          k.vx = -dx * 90;
+          k.vy = -120;
+        } else if (victim) {
           const dmg = head ? 150 : 75;
           k.x = hx;
           k.y = hy;
@@ -1583,6 +1654,11 @@ export class World {
         p.shield = Math.min(p.maxShield, p.shield + 50);
         this.emit({ type: 'pickup', id: p.id, label: '+50 SHIELD', color: '#38bdf8', x: p.x, y: p.y - 56 });
         return true;
+      case 'turret':
+        if (this.mode === 'gungame' || p.hasTurret) return false;
+        p.hasTurret = true;
+        this.emit({ type: 'pickup', id: p.id, label: 'SENTRY TURRET READY [E]', color: '#f59e0b', x: p.x, y: p.y - 56 });
+        return true;
       case 'ammo':
         for (const w of p.weapons) {
           // Finite Power Weapons never refill from ammo packs
@@ -1671,6 +1747,12 @@ export class World {
         this.damageAirdropCrate(a, 160);
       }
     }
+    for (let i = this.turrets.length - 1; i >= 0; i--) {
+      const tr = this.turrets[i];
+      if (Math.hypot(tr.x - g.x, tr.y - 18 - g.y) < r) {
+        this.damageTurret(tr, 175, g.ownerId, g.team);
+      }
+    }
     for (const s of this.players) {
       if (!s.alive || s.spawnProtect > 0) continue;
       const isSelf = s.id === g.ownerId;
@@ -1739,6 +1821,12 @@ export class World {
       }
       if (Math.hypot(a.x - x, a.y - a.h / 2 - y) < r) {
         this.damageAirdropCrate(a, structDmg);
+      }
+    }
+    for (let i = this.turrets.length - 1; i >= 0; i--) {
+      const tr = this.turrets[i];
+      if (Math.hypot(tr.x - x, tr.y - 18 - y) < r) {
+        this.damageTurret(tr, structDmg, ownerId, team);
       }
     }
 
@@ -1828,6 +1916,7 @@ export class World {
       let head = false;
       let hitBalloon: AirdropCrate | null = null;
       let hitAirdrop: AirdropCrate | null = null;
+      let hitTurret: SentryTurret | null = null;
 
       // Test shootable airdrop balloons & blue supply crates along the projectile segment
       for (const a of this.airdrops) {
@@ -1838,6 +1927,7 @@ export class World {
             bestT = bt;
             hitBalloon = a;
             hitAirdrop = null;
+            hitTurret = null;
           }
         }
         const at = segRect(x0, y0, x1, y1, { x: a.x - a.w / 2, y: a.y - a.h, w: a.w, h: a.h });
@@ -1845,6 +1935,19 @@ export class World {
           bestT = at.t;
           hitAirdrop = a;
           hitBalloon = null;
+          hitTurret = null;
+        }
+      }
+
+      // Test enemy Sentry Turrets along the projectile segment (never takes friendly/owner fire)
+      for (const tr of this.turrets) {
+        if (!this.isTurretHostileTo(tr, pr.ownerId, pr.team)) continue;
+        const tt = segRect(x0, y0, x1, y1, { x: tr.x - 16, y: tr.y - 30, w: 32, h: 30 });
+        if (tt && tt.t < bestT) {
+          bestT = tt.t;
+          hitTurret = tr;
+          hitBalloon = null;
+          hitAirdrop = null;
         }
       }
 
@@ -1863,6 +1966,7 @@ export class World {
               head = true;
               hitBalloon = null;
               hitAirdrop = null;
+              hitTurret = null;
             }
           }
           const rawBody = s.bodyHit();
@@ -1883,6 +1987,7 @@ export class World {
             head = false;
             hitBalloon = null;
             hitAirdrop = null;
+            hitTurret = null;
           }
         }
       });
@@ -1925,6 +2030,16 @@ export class World {
         this.popAirdropBalloon(hitBalloon, pr.ownerId);
         if (isGl || isRpg) {
           this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
+        }
+        pr.alive = false;
+      } else if (hitTurret) {
+        if (isGl || isRpg) {
+          this.detonatePowerExplosive(hx, hy, pr.ownerId, pr.team, isRpg ? 'rpg' : 'gl');
+        } else {
+          this.damageTurret(hitTurret, pr.damage(), pr.ownerId, pr.team);
+          if (!isFlamer) {
+            this.emit({ type: 'impact', x: hx, y: hy, nx: -dirX, ny: -dirY, fromX, fromY, weaponId: pr.weaponId, shooterId: pr.ownerId });
+          }
         }
         pr.alive = false;
       } else if (hitAirdrop) {
@@ -2006,6 +2121,260 @@ export class World {
       if (this.projectiles[i].alive) this.projectiles[writeIdx++] = this.projectiles[i];
     }
     this.projectiles.length = writeIdx;
+  }
+
+  // ------------------------------------------------------------ sentry turrets
+  private isTurretHostileTo(t: SentryTurret, actorId: number, actorTeam: TeamId): boolean {
+    if (actorId === t.ownerId) return false;
+    if ((this.mode === 'tdm' || this.mode === 'ctf') && actorTeam !== 0 && actorTeam === t.team) return false;
+    return true;
+  }
+
+  private findFloorYBelow(x: number, fromY: number): number | null {
+    let bestY = Infinity;
+    for (const s of this.activeSolids) {
+      if (x < s.x + 2 || x > s.x + s.w - 2) continue;
+      if (s.y >= fromY - 2 && s.y < bestY && s.y <= fromY + 420) {
+        bestY = s.y;
+      }
+    }
+    return bestY < Infinity ? bestY : null;
+  }
+
+  private deploySentryTurret(p: Stickman): void {
+    const frontX = clamp(p.x + p.facing * 36, 48, this.map.width - 48);
+    let placeX = frontX;
+    let floorY = this.findFloorYBelow(frontX, p.y - 24);
+    if (floorY === null || this.map.isInLava(placeX, floorY)) {
+      placeX = clamp(p.x, 48, this.map.width - 48);
+      floorY = this.findFloorYBelow(placeX, p.y - 24);
+    }
+    if (floorY === null || this.map.isInLava(placeX, floorY)) return;
+
+    // Respect one active turret per owner (deploying a new one cleanly retires the old one)
+    for (let i = this.turrets.length - 1; i >= 0; i--) {
+      if (this.turrets[i].ownerId === p.id) {
+        const old = this.turrets[i];
+        this.emit({ type: 'turretdestroy', x: old.x, y: old.y - 18 });
+        this.turrets.splice(i, 1);
+      }
+    }
+
+    p.hasTurret = false;
+    const tr: SentryTurret = {
+      id: this.nextObjId++,
+      ownerId: p.id,
+      team: p.team,
+      x: placeX,
+      y: floorY,
+      aim: p.facing >= 0 ? 0 : Math.PI,
+      hp: TURRET_MAX_HP,
+      maxHp: TURRET_MAX_HP,
+      life: TURRET_LIFETIME,
+      maxLife: TURRET_LIFETIME,
+      targetId: -1,
+      lockT: 0,
+      burstLeft: TURRET_BURST_COUNT,
+      fireCd: 0.2,
+      muzzleT: 0,
+      flash: 0,
+      smokeT: 0,
+      laserEndX: 0,
+      laserEndY: 0,
+      locked: false,
+    };
+    this.turrets.push(tr);
+    this.emit({ type: 'turretdeploy', ownerId: p.id, x: placeX, y: floorY });
+    this.emit({ type: 'pickup', id: p.id, label: 'SENTRY DEPLOYED (15s)', color: '#4ade80', x: placeX, y: floorY - 48 });
+  }
+
+  private damageTurret(t: SentryTurret, amount: number, attackerId: number, attackerTeam: TeamId): void {
+    if (t.hp <= 0) return;
+    if (!this.isTurretHostileTo(t, attackerId, attackerTeam)) return;
+    t.hp -= amount;
+    t.flash = 0.09;
+    if (t.hp <= 0) {
+      const idx = this.turrets.indexOf(t);
+      if (idx >= 0) this.turrets.splice(idx, 1);
+      this.emit({ type: 'turretdestroy', x: t.x, y: t.y - 18 });
+    }
+  }
+
+  private updateTurrets(dt: number, live: boolean): void {
+    for (let i = this.turrets.length - 1; i >= 0; i--) {
+      const t = this.turrets[i];
+      t.life -= dt;
+      // HP decays proportionally as the 15s timer runs down (150 HP / 15s = 10 HP/s)
+      t.hp -= TURRET_DECAY_PER_SEC * dt;
+      if (t.flash > 0) t.flash = Math.max(0, t.flash - dt);
+      if (t.muzzleT > 0) t.muzzleT = Math.max(0, t.muzzleT - dt);
+      if (t.fireCd > 0) t.fireCd = Math.max(0, t.fireCd - dt);
+
+      if (t.hp <= 0 || t.life <= 0 || this.map.isInLava(t.x, t.y)) {
+        this.emit({ type: 'turretdestroy', x: t.x, y: t.y - 18 });
+        this.turrets.splice(i, 1);
+        continue;
+      }
+
+      const hx = t.x;
+      const hy = t.y - 22;
+
+      if (!live) {
+        t.locked = false;
+        t.targetId = -1;
+        t.lockT = 0;
+        continue;
+      }
+
+      // Scan for nearest living hostile player with clear line-of-sight (respects walls & smoke)
+      let bestTarget: Stickman | null = null;
+      let bestDist = TURRET_RANGE;
+      for (const s of this.players) {
+        if (!s.alive || s.spawnProtect > 0) continue;
+        if (!this.isTurretHostileTo(t, s.id, s.team)) continue;
+        const tx = s.x;
+        const ty = s.y - (s.crouching ? 18 : 30);
+        const d = Math.hypot(tx - hx, ty - hy);
+        if (d > bestDist) continue;
+        if (!this.lineOfSight(hx, hy, tx, ty)) continue;
+        bestDist = d;
+        bestTarget = s;
+      }
+
+      if (!bestTarget) {
+        t.targetId = -1;
+        t.lockT = 0;
+        t.locked = false;
+        t.laserEndX = 0;
+        t.laserEndY = 0;
+        t.burstLeft = TURRET_BURST_COUNT;
+        // Gentle idle patrol scan
+        const baseDir = Math.cos(t.aim) >= 0 ? 0 : Math.PI;
+        const desired = baseDir + Math.sin(this.time * 1.4 + t.id) * 0.24;
+        let diff = desired - t.aim;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        t.aim += clamp(diff, -1.6 * dt, 1.6 * dt);
+        continue;
+      }
+
+      const tx = bestTarget.x;
+      const ty = bestTarget.y - (bestTarget.crouching ? 18 : 30);
+      const desiredAim = Math.atan2(ty - hy, tx - hx);
+      let diff = desiredAim - t.aim;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      const maxTurn = 5.8 * dt;
+      t.aim += clamp(diff, -maxTurn, maxTurn);
+
+      if (t.targetId !== bestTarget.id) {
+        t.targetId = bestTarget.id;
+        t.lockT = 0;
+        t.burstLeft = TURRET_BURST_COUNT;
+      }
+
+      const aligned = Math.abs(diff) <= 0.26;
+      if (aligned) {
+        t.lockT += dt;
+        t.locked = true;
+        // Compute laser glint end point clipped by solids & target
+        const rayX = hx + Math.cos(t.aim) * bestDist;
+        const rayY = hy + Math.sin(t.aim) * bestDist;
+        const wall = raycast(this.activeSolids, hx, hy, rayX, rayY);
+        t.laserEndX = wall ? Math.round(hx + (rayX - hx) * wall.t) : Math.round(rayX);
+        t.laserEndY = wall ? Math.round(hy + (rayY - hy) * wall.t) : Math.round(rayY);
+
+        if (t.lockT >= TURRET_LOCK_DELAY && t.fireCd <= 0) {
+          this.fireTurretRound(t, hx, hy);
+          t.burstLeft--;
+          if (t.burstLeft <= 0) {
+            t.burstLeft = TURRET_BURST_COUNT;
+            t.fireCd = TURRET_BURST_PAUSE;
+          } else {
+            t.fireCd = TURRET_BURST_INTERVAL;
+          }
+        }
+      } else {
+        t.locked = false;
+        t.laserEndX = 0;
+        t.laserEndY = 0;
+      }
+    }
+  }
+
+  private fireTurretRound(t: SentryTurret, hx: number, hy: number): void {
+    const spread = (Math.random() + Math.random() - 1) * 0.045;
+    const angle = t.aim + spread;
+    const mx = hx + Math.cos(angle) * 24;
+    const my = hy + Math.sin(angle) * 24;
+    const ex = mx + Math.cos(angle) * (TURRET_RANGE + 40);
+    const ey = my + Math.sin(angle) * (TURRET_RANGE + 40);
+
+    const wall = raycast(this.activeSolids, mx, my, ex, ey);
+    let bestT = wall ? wall.t : 1;
+    let victim: Stickman | null = null;
+    for (const s of this.players) {
+      if (!s.alive || s.spawnProtect > 0) continue;
+      if (!this.isTurretHostileTo(t, s.id, s.team)) continue;
+      const hit = segRect(mx, my, ex, ey, s.bodyHit());
+      if (hit && hit.t < bestT) {
+        bestT = hit.t;
+        victim = s;
+      }
+    }
+
+    const hitX = mx + (ex - mx) * bestT;
+    const hitY = my + (ey - my) * bestT;
+    t.muzzleT = 0.07;
+    this.emit({ type: 'turretshot', ownerId: t.ownerId, x: mx, y: my, angle, toX: hitX, toY: hitY });
+
+    if (victim) {
+      const dirX = Math.cos(angle);
+      const dirY = Math.sin(angle);
+      const owner = this.get(t.ownerId);
+      const absorbed = Math.min(victim.shield, TURRET_DAMAGE);
+      victim.shield -= absorbed;
+      victim.hp -= TURRET_DAMAGE - absorbed;
+      victim.lastHitTime = victim.time;
+      victim.flash = 0.12;
+      victim.lastAttacker = t.ownerId;
+      victim.lastAttackerTime = this.time;
+      if (victim.onWall === 0 && !victim.onLadder) {
+        victim.vx += dirX * 95;
+        victim.vy += dirY * 35;
+      }
+      if (owner) owner.damageDealt += TURRET_DAMAGE;
+      this.emit({
+        type: 'hit',
+        victimId: victim.id,
+        attackerId: t.ownerId,
+        weaponId: 'smg',
+        headshot: false,
+        damage: TURRET_DAMAGE,
+        shieldHit: absorbed > 0,
+        x: hitX,
+        y: hitY,
+        dirX,
+        dirY,
+        fromX: mx,
+        fromY: my,
+      });
+      if (victim.hp <= 0) {
+        this.kill(victim, t.ownerId, 'turret', false, dirX, dirY, 540);
+      }
+    } else if (wall) {
+      this.emit({
+        type: 'impact',
+        x: hitX,
+        y: hitY,
+        nx: wall.nx,
+        ny: wall.ny,
+        fromX: mx,
+        fromY: my,
+        weaponId: 'smg',
+        shooterId: t.ownerId,
+      });
+    }
   }
 
   damage(
@@ -2280,6 +2649,7 @@ export class World {
         jetpackOverheated: p.jetpackOverheated,
         hasPrimary: p.hasPrimary,
         hasKnife: p.hasKnife,
+        hasTurret: p.hasTurret,
         grenades: p.grenades,
         smokeGrenades: p.smokeGrenades,
         killStreak: p.killStreak,
@@ -2377,6 +2747,21 @@ export class World {
         flash: Math.round(a.flash * 100) / 100,
         swayPhase: Math.round(a.swayPhase * 100) / 100,
       })),
+      turrets: this.turrets.map((t) => ({
+        id: t.id,
+        ownerId: t.ownerId,
+        team: t.team,
+        x: Math.round(t.x),
+        y: Math.round(t.y),
+        aim: Math.round(t.aim * 100) / 100,
+        hp: Math.max(0, Math.round(t.hp)),
+        life: Math.round(Math.max(0, t.life) * 10) / 10,
+        locked: t.locked,
+        muzzleT: Math.round(t.muzzleT * 100) / 100,
+        flash: Math.round(t.flash * 100) / 100,
+        laserEndX: Math.round(t.laserEndX),
+        laserEndY: Math.round(t.laserEndY),
+      })),
     };
   }
 
@@ -2436,6 +2821,7 @@ export class World {
         p.hasJetpack = ps.hasJetpack;
         p.hasPrimary = ps.hasPrimary;
         p.hasKnife = ps.hasKnife;
+        p.hasTurret = Boolean(ps.hasTurret);
         p.grenades = ps.grenades;
         p.smokeGrenades = ps.smokeGrenades;
         if (this.mode === 'gungame' && prevGunTier !== ps.gunTier) {
@@ -2518,6 +2904,7 @@ export class World {
       p.jetpackOverheated = ps.jetpackOverheated;
       p.hasPrimary = ps.hasPrimary;
       p.hasKnife = ps.hasKnife;
+      p.hasTurret = Boolean(ps.hasTurret);
       p.grenades = ps.grenades;
       p.smokeGrenades = ps.smokeGrenades;
       p.killStreak = ps.killStreak;
@@ -2605,6 +2992,28 @@ export class World {
       swayPhase: a.swayPhase,
       life: 32,
       lootKind: 'medkit',
+    }));
+    this.turrets = (snap.turrets ?? []).map((t) => ({
+      id: t.id,
+      ownerId: t.ownerId,
+      team: t.team,
+      x: t.x,
+      y: t.y,
+      aim: t.aim,
+      hp: t.hp,
+      maxHp: TURRET_MAX_HP,
+      life: t.life,
+      maxLife: TURRET_LIFETIME,
+      targetId: -1,
+      lockT: 0,
+      burstLeft: TURRET_BURST_COUNT,
+      fireCd: 0,
+      muzzleT: t.muzzleT,
+      flash: t.flash,
+      smokeT: 0,
+      laserEndX: t.laserEndX,
+      laserEndY: t.laserEndY,
+      locked: t.locked,
     }));
   }
 

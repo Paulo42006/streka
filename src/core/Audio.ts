@@ -484,4 +484,31 @@ export class AudioSys {
       this.tone(d, 420, 260, 0.14, 0.28, 'triangle', 0);
     }
   }
+
+  /** Metallic tripod clack + electronic arming chirp when deploying a Sentry Turret. */
+  turretDeploy(vol: number, pan: number): void {
+    const d = this.out(vol * 0.65, pan);
+    if (!d) return;
+    this.burst(d, 0.06, 1100, 1.0, 'bandpass', 0.65);
+    this.tone(d, 190, 95, 0.08, 0.45, 'triangle', 0);
+    this.tone(d, 680, 920, 0.07, 0.28, 'square', 0.06);
+    this.tone(d, 980, 1280, 0.09, 0.28, 'square', 0.13);
+  }
+
+  /** Punchy mechanical burst fire cue for the Automatic Sentry Turret. */
+  turretShot(vol: number, pan: number): void {
+    const d = this.out(vol * 0.52, pan);
+    if (!d) return;
+    this.burst(d, 0.045, 2100, 0.9, 'bandpass', 0.85);
+    this.tone(d, 310, 115, 0.045, 0.52, 'sawtooth', 0);
+  }
+
+  /** Metallic spark-out / destruction crunch when a Sentry Turret expires or is destroyed. */
+  turretDestroy(vol: number, pan: number): void {
+    const d = this.out(vol * 0.72, pan);
+    if (!d) return;
+    this.burst(d, 0.24, 720, 0.75, 'bandpass', 0.9);
+    this.tone(d, 220, 52, 0.22, 0.68, 'sawtooth', 0);
+    this.tone(d, 860, 260, 0.14, 0.28, 'square', 0.04);
+  }
 }

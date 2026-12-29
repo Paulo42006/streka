@@ -17,6 +17,7 @@ import {
   drawGrenade,
   drawNukeBomb,
   drawPickup,
+  drawSentryTurret,
   drawSmokeCloud,
   drawThrownKnife,
   drawWorldFlag,
@@ -103,6 +104,7 @@ function mergeCommandEdges(dst: PlayerCommand, src: PlayerCommand): void {
   dst.throwKnife = dst.throwKnife || src.throwKnife;
   dst.throwGrenade = dst.throwGrenade || src.throwGrenade;
   dst.dropWeapon = dst.dropWeapon || src.dropWeapon;
+  dst.deployTurret = dst.deployTurret || src.deployTurret;
   dst.callNuke = dst.callNuke || src.callNuke;
   if (src.switchSlot >= 0) dst.switchSlot = src.switchSlot;
 }
@@ -121,6 +123,7 @@ function stripCommandEdges(c: PlayerCommand): PlayerCommand {
     throwKnife: false,
     throwGrenade: false,
     dropWeapon: false,
+    deployTurret: false,
     callNuke: false,
   };
 }
@@ -2151,6 +2154,28 @@ export class Game {
 
     this.hud.update(dt, local);
     this.chat.update(dt);
+    // Low-HP / decaying Sentry Turret visual smoke & spark puffs
+    for (const tr of this.world.turrets) {
+      if (tr.hp < tr.maxHp * 0.45) {
+        tr.smokeT -= dt;
+        if (tr.smokeT <= 0) {
+          tr.smokeT = tr.hp < tr.maxHp * 0.22 ? 0.14 : 0.28;
+          this.particles.dust(tr.x + (Math.random() * 14 - 7), tr.y - 24, 1, 0);
+          if (Math.random() < 0.55) {
+            this.particles.add({
+              kind: 'ember',
+              x: tr.x + (Math.random() * 12 - 6),
+              y: tr.y - 22,
+              vx: Math.random() * 110 - 55,
+              vy: -60 - Math.random() * 80,
+              life: 0.24,
+              size: 2.2,
+              color: Math.random() < 0.5 ? '#fde047' : '#f97316',
+            });
+          }
+        }
+      }
+    }
     if (this.state === 'playing' && this.netRole !== 'client') {
       this.botChat.update(this.world, dt, (id) => this.getBotLevel(id), (msg) => this.chat.push(msg));
     }
@@ -3165,6 +3190,30 @@ export class Game {
         this.hud.announceNuke(`☢ TACTICAL NUKE INCOMING — CALLED BY ${e.callerName.toUpperCase()}!`, true);
         break;
       }
+      case 'turretdeploy': {
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.turretDeploy(vol, pan);
+        this.particles.dust(e.x, e.y, 6, 0);
+        break;
+      }
+      case 'turretshot': {
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.turretShot(vol, pan);
+        this.particles.muzzle(e.x, e.y, e.angle, 'smg');
+        this.particles.tracer(e.x, e.y, e.toX, e.toY, false);
+        if (this.state === 'playing' && !this.endedHandled) {
+          this.potg.recordTracer(e.x, e.y, e.toX, e.toY, false);
+        }
+        break;
+      }
+      case 'turretdestroy': {
+        const { vol, pan } = this.panAndVol(e.x, e.y);
+        this.audio.turretDestroy(vol, pan);
+        this.particles.explosion(e.x, e.y);
+        this.particles.impact(e.x, e.y, 0, -1);
+        if (vol > 0.12) this.camera.shake(vol * 0.25);
+        break;
+      }
       case 'flag': {
         if (!this.canAnnounce || this.endedHandled || this.world.mode !== 'ctf' || this.world.match.phase !== 'live') break;
         const flagKey = `${e.action}:${e.team}:${e.playerId}`;
@@ -3248,9 +3297,16 @@ export class Game {
         drawWorldFlag(ctx, fl, t);
       }
 
-      // Breakable wooden crates, blue balloon airdrop crates & ground pickups
+      // Breakable wooden crates, blue balloon airdrop crates, sentry turrets & ground pickups
       for (const c of this.world.crates) drawBreakableCrate(ctx, c);
       for (const a of this.world.airdrops) drawAirdropCrate(ctx, a, t);
+      const localTurretRef = this.world.get(this.localId);
+      for (const tr of this.world.turrets) {
+        const friendly =
+          tr.ownerId === this.localId ||
+          Boolean(localTurretRef && (this.world.mode === 'tdm' || this.world.mode === 'ctf') && tr.team === localTurretRef.team);
+        drawSentryTurret(ctx, tr, t, friendly);
+      }
       for (const pk of this.world.pickups) drawPickup(ctx, pk, t);
 
       // Ragdolls

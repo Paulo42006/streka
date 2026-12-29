@@ -65,6 +65,7 @@ export interface PlayerCommand {
   throwKnife: boolean; // edge (Right-Click or G, when knife equipped)
   throwGrenade: boolean; // edge (C quick-throw)
   dropWeapon: boolean; // edge (X)
+  deployTurret: boolean; // edge (E or Gamepad D-Pad Down when carrying a Sentry Turret)
   callNuke: boolean; // edge (N or HUD nuke button when 5-kill streak nuke is ready)
   aimX: number; // world coords
   aimY: number;
@@ -90,6 +91,7 @@ export function emptyCommand(): PlayerCommand {
     throwKnife: false,
     throwGrenade: false,
     dropWeapon: false,
+    deployTurret: false,
     callNuke: false,
     aimX: 0,
     aimY: 0,
@@ -98,7 +100,7 @@ export function emptyCommand(): PlayerCommand {
   };
 }
 
-export type KillCause = WeaponId | 'lava' | 'grenade' | 'nuke';
+export type KillCause = WeaponId | 'lava' | 'grenade' | 'nuke' | 'turret';
 
 /** Simulation events. Consumed by FX/audio/HUD locally, broadcast in Phase 2. */
 export type GameEvent =
@@ -149,6 +151,9 @@ export type GameEvent =
   | { type: 'smokepop'; x: number; y: number; r: number }
   | { type: 'nukeready'; id: number }
   | { type: 'nukecalled'; callerId: number; callerName: string }
+  | { type: 'turretdeploy'; ownerId: number; x: number; y: number }
+  | { type: 'turretshot'; ownerId: number; x: number; y: number; angle: number; toX: number; toY: number }
+  | { type: 'turretdestroy'; x: number; y: number }
   | { type: 'gungame'; id: number; tier: number; total: number; delta: 1 | -1; weaponId: WeaponId }
   | {
       type: 'flag';

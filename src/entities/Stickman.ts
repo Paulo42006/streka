@@ -159,6 +159,7 @@ export class Stickman implements Body {
   private jetpackEmitT = 0;
   hasPrimary = true;
   hasKnife = true;
+  hasTurret = false;
   grenades = 1;
   smokeGrenades = 1;
   killStreak = 0;
@@ -236,6 +237,7 @@ export class Stickman implements Body {
     this.hasNuke = false;
     this.hasJetpack = false;
     this.jetpacking = false;
+    this.hasTurret = false;
     this.hasKnife = true;
     this.bloom = 0;
     if (wid === 'knife') {
@@ -282,6 +284,7 @@ export class Stickman implements Body {
     this.jetpackOverheated = false;
     this.hasPrimary = true;
     this.hasKnife = true;
+    this.hasTurret = false;
     this.grenades = this.gunGame ? 0 : (this.kit.startFrags ?? 1);
     this.smokeGrenades = this.gunGame ? 0 : (this.kit.startSmokes ?? 1);
     this.killStreak = 0;

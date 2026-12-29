@@ -521,6 +521,9 @@ export class BotController {
         if (typeof pk.weaponAmmo === 'number' && pk.weaponAmmo <= 0) continue;
         priority = d - (isScav ? 460 : 280);
         urgent = d < (isScav ? 560 : 280);
+      } else if (pk.kind === 'turret' && !bot.hasTurret) {
+        priority = d - (isScav || this.personality === 'strategic' ? 380 : 220);
+        urgent = d < (isScav ? 440 : 260);
       } else if (pk.kind === 'jetpack' && !bot.hasJetpack) {
         priority = d - (isScav || this.personality === 'crazy' ? 320 : 120);
         urgent = (isScav || this.personality === 'crazy') && d < 360;
@@ -611,6 +614,18 @@ export class BotController {
     cmd: PlayerCommand,
   ): void {
     const sh = bot.shoulder();
+
+    // Deploy carried Automatic Sentry Turret when grounded and engaging/pressured
+    if (
+      bot.hasTurret &&
+      bot.grounded &&
+      !bot.rolling &&
+      !bot.onLadder &&
+      bot.onWall === 0 &&
+      (visible || dist < 620 || this.hurtTimer > 0)
+    ) {
+      cmd.deployTurret = true;
+    }
 
     // Complete queued tactical smoke throw
     if (this.pendingSmokeT > 0) {

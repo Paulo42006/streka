@@ -23,7 +23,7 @@ const WEAPON_LIST: readonly WeaponId[] = [
 
 export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame'] as const;
 
-const PICKUP_LIST: readonly PickupKind[] = ['jetpack', 'medkit', 'shield', 'ammo', 'grenade', 'rare_weapon'];
+const PICKUP_LIST: readonly PickupKind[] = ['jetpack', 'medkit', 'shield', 'ammo', 'grenade', 'rare_weapon', 'turret'];
 const KNIFE_STATES = ['flying', 'stuck_world', 'stuck_player', 'dropped'] as const;
 const PHASES = ['countdown', 'live', 'ended'] as const;
 
@@ -39,9 +39,9 @@ const idxToW = (i: number): WeaponId => WEAPON_LIST[i] ?? 'ar';
 // Bitmask `b`:
 //   0: up, 1: down, 2: dropDown, 3: jump, 4: jumpHeld, 5: spaceHeld,
 //   6: upPressed, 7: roll, 8: fire, 9: firePressed, 10: cancelGadget,
-//   11: throwKnife, 12: throwGrenade, 13: dropWeapon, 14: callNuke, 15: reload
+//   11: throwKnife, 12: throwGrenade, 13: dropWeapon, 14: callNuke, 15: reload, 16: deployTurret
 const CMD_EDGE_MASK =
-  (1 << 2) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
+  (1 << 2) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16);
 
 export interface WireCommand {
   s?: number; // seq
@@ -73,6 +73,7 @@ export function packCommand(c: PlayerCommand): WireCommand {
   if (c.dropWeapon) b |= 1 << 13;
   if (c.callNuke) b |= 1 << 14;
   if (c.reload) b |= 1 << 15;
+  if (c.deployTurret) b |= 1 << 16;
 
   const w: WireCommand = {
     ax: Math.round(c.aimX * 10) / 10,
@@ -119,6 +120,7 @@ export function unpackCommand(raw: WireCommand | PlayerCommand): PlayerCommand {
   c.dropWeapon = Boolean(b & (1 << 13));
   c.callNuke = Boolean(b & (1 << 14));
   c.reload = Boolean(b & (1 << 15));
+  c.deployTurret = Boolean(b & (1 << 16));
   return c;
 }
 
@@ -202,6 +204,7 @@ export interface WireWorldSnapshot {
   nb?: [number, number, number, number][]; // [id,x,y,rot]
   fl?: [number, number, number, number, number, number, number, number][]; // [team,hx,hy,x,y,carrierId,atBase01,dropT]
   ad?: [number, number, number, number, number, number, number][]; // [id,x,y,hp,flags(balloon|grounded),flash,swayPhase]
+  tr?: [number, number, number, number, number, number, number, number, number, number, number][]; // [id,ownerId,team,x,y,aim,hp,life,flags,lx,ly]
 }
 
 export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
@@ -220,6 +223,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     if (p.hasPrimary) f |= 1 << 10;
     if (p.hasKnife) f |= 1 << 11;
     if (p.hasNuke) f |= 1 << 12;
+    if (p.hasTurret) f |= 1 << 13;
 
     const wp: WirePlayer = {
       i: p.id,
@@ -335,6 +339,21 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
       Math.round(a.swayPhase * 100) / 100,
     ]);
   }
+  if (s.turrets && s.turrets.length > 0) {
+    out.tr = s.turrets.map((t) => [
+      t.id,
+      t.ownerId,
+      t.team,
+      t.x,
+      t.y,
+      t.aim,
+      t.hp,
+      t.life,
+      (t.locked ? 1 : 0) | (t.muzzleT > 0 ? 2 : 0) | (t.flash > 0 ? 4 : 0),
+      t.laserEndX,
+      t.laserEndY,
+    ]);
+  }
   return out;
 }
 
@@ -386,6 +405,7 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
       jetpackOverheated: Boolean(f & (1 << 9)),
       hasPrimary: Boolean(f & (1 << 10)),
       hasKnife: Boolean(f & (1 << 11)),
+      hasTurret: Boolean(f & (1 << 13)),
       grenades: p.gr ?? 0,
       smokeGrenades: p.sg ?? 0,
       killStreak: p.ks ?? 0,
@@ -460,6 +480,21 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
       grounded: Boolean(fl & 2),
       flash,
       swayPhase,
+    })),
+    turrets: (w.tr ?? []).map(([id, ownerId, team, x, y, aim, hp, life, fl, laserEndX, laserEndY]) => ({
+      id,
+      ownerId,
+      team: (team === 1 ? 1 : team === 2 ? 2 : 0) as 0 | 1 | 2,
+      x,
+      y,
+      aim,
+      hp,
+      life,
+      locked: Boolean(fl & 1),
+      muzzleT: fl & 2 ? 0.06 : 0,
+      flash: fl & 4 ? 0.08 : 0,
+      laserEndX,
+      laserEndY,
     })),
   };
 }

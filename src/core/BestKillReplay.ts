@@ -204,6 +204,7 @@ function causeToLabel(cause: KillCause): string {
   if (cause === 'grenade') return 'FRAG GRENADE';
   if (cause === 'nuke') return 'TACTICAL NUKE';
   if (cause === 'lava') return 'LAVA HAZARD';
+  if (cause === 'turret') return 'SENTRY TURRET';
   return WEAPONS[cause]?.name.toUpperCase() ?? String(cause).toUpperCase();
 }
 
@@ -468,7 +469,15 @@ export class BestKillReplay {
 
     // Estimate exact shot departure time so Phase 1 ends right when the killer pulls the trigger
     const projSpeed =
-      isThrownKnife ? 1180 : cause === 'grenade' ? 690 : cause === 'nuke' ? 1100 : WEAPONS[cause]?.speed || 2600;
+      isThrownKnife
+        ? 1180
+        : cause === 'grenade'
+          ? 690
+          : cause === 'nuke'
+            ? 1100
+            : cause === 'turret'
+              ? 2400
+              : WEAPONS[cause]?.speed || 2600;
     const estTravel = clamp(dist / Math.max(400, projSpeed), 0.04, 0.65);
     const shotTime = Math.max(0, killTime - estTravel);
 

@@ -134,6 +134,7 @@ export interface NetPlayerSnap {
   jetpackOverheated: boolean;
   hasPrimary: boolean;
   hasKnife: boolean;
+  hasTurret?: boolean;
   grenades: number;
   smokeGrenades: number;
   killStreak: number;
@@ -191,6 +192,21 @@ export interface NetWorldSnapshot {
     grounded: boolean;
     flash: number;
     swayPhase: number;
+  }[];
+  turrets?: {
+    id: number;
+    ownerId: number;
+    team: TeamId;
+    x: number;
+    y: number;
+    aim: number;
+    hp: number;
+    life: number;
+    locked: boolean;
+    muzzleT: number;
+    flash: number;
+    laserEndX: number;
+    laserEndY: number;
   }[];
 }
 

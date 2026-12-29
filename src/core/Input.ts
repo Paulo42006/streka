@@ -183,6 +183,7 @@ export class Input {
 
     c.throwGrenade = this.hit('KeyC');
     c.dropWeapon = this.hit('KeyX');
+    c.deployTurret = this.hit('KeyE');
     c.callNuke = this.hit('KeyN') || this.hudNukeRequested;
     c.aimX = aimX;
     c.aimY = aimY;

@@ -921,11 +921,16 @@ export class HUD {
       }
       cx += 8;
 
-      if (e.cause === 'lava' || e.cause === 'grenade' || e.cause === 'nuke') {
-        ctx.fillStyle = e.cause === 'nuke' ? '#facc15' : e.cause === 'lava' ? '#ff7a2a' : '#fb923c';
+      if (e.cause === 'lava' || e.cause === 'grenade' || e.cause === 'nuke' || e.cause === 'turret') {
+        ctx.fillStyle =
+          e.cause === 'nuke' ? '#facc15' : e.cause === 'lava' ? '#ff7a2a' : e.cause === 'turret' ? '#f59e0b' : '#fb923c';
         ctx.textAlign = 'center';
-        ctx.font = '700 11px "Chakra Petch", sans-serif';
-        ctx.fillText(e.cause === 'nuke' ? '☢ NUKE' : e.cause === 'lava' ? 'LAVA' : 'FRAG', cx + iconW / 2, y + h / 2 + 0.5);
+        ctx.font = '700 10.5px "Chakra Petch", sans-serif';
+        ctx.fillText(
+          e.cause === 'nuke' ? '☢ NUKE' : e.cause === 'lava' ? 'LAVA' : e.cause === 'turret' ? 'SENTRY' : 'FRAG',
+          cx + iconW / 2,
+          y + h / 2 + 0.5,
+        );
         ctx.font = '700 13px Rajdhani, sans-serif';
         ctx.textAlign = 'left';
       } else {
@@ -1373,8 +1378,25 @@ export class HUD {
     ctx.arc(xRight - 18, y + boxH / 2, 7, 0, Math.PI * 2);
     ctx.fill();
 
-    // Compact equipment badges (Jetpack & Grenades) left of Dodge Roll box
+    // Compact equipment badges (Sentry Turret, Jetpack & Grenades) left of Dodge Roll box
     let badgeX = bx - 8;
+    if (local.hasTurret) {
+      const bw = 96;
+      badgeX -= bw;
+      ctx.fillStyle = 'rgba(24,18,10,0.92)';
+      ctx.fillRect(badgeX, y, bw, boxH);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.strokeRect(badgeX, y, bw, boxH);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.font = '700 12px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText('SENTRY', badgeX + bw / 2, y + 10);
+      ctx.font = '700 10px Rajdhani, sans-serif';
+      ctx.fillStyle = '#fde68a';
+      ctx.fillText(gp ? 'D-PAD ▼' : 'DEPLOY [E]', badgeX + bw / 2, y + 29);
+      badgeX -= 8;
+    }
     if (local.hasJetpack) {
       const bw = 96;
       badgeX -= bw;

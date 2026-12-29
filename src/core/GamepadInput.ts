@@ -432,7 +432,10 @@ export class GamepadManager {
       this.xHoldTime = 0;
       this.xDropFired = false;
     }
-    if (hit(13)) c.dropWeapon = true;
+    if (hit(13)) {
+      if (local.hasTurret) c.deployTurret = true;
+      else c.dropWeapon = true;
+    }
 
     // 5. Grenades: R1/RB (btn 5) = Frag, L1/LB (btn 4) = Smoke (Hold for trajectory arc -> Release to throw!)
     const isGunGame = world.mode === 'gungame';

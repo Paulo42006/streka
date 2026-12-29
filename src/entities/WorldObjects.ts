@@ -3,7 +3,41 @@ import type { GrenadeKind, TeamId, Vec2, WeaponId } from '../core/types';
 import { drawCrouchCoverRim } from '../maps/MapBase';
 import { drawWeaponIcon, isPowerWeapon } from './Weapon';
 
-export type PickupKind = 'jetpack' | 'medkit' | 'ammo' | 'grenade' | 'rare_weapon' | 'shield';
+export type PickupKind = 'jetpack' | 'medkit' | 'ammo' | 'grenade' | 'rare_weapon' | 'shield' | 'turret';
+
+export const TURRET_LIFETIME = 15.0;
+export const TURRET_MAX_HP = 150;
+export const TURRET_DECAY_PER_SEC = TURRET_MAX_HP / TURRET_LIFETIME; // 10 HP/s proportional to 15s timer
+export const TURRET_RANGE = 540;
+export const TURRET_DAMAGE = 14;
+export const TURRET_LOCK_DELAY = 0.35;
+export const TURRET_BURST_COUNT = 3;
+export const TURRET_BURST_INTERVAL = 0.14;
+export const TURRET_BURST_PAUSE = 0.42;
+
+export interface SentryTurret {
+  id: number;
+  ownerId: number;
+  team: TeamId;
+  /** Horizontal center X; bottom tripod feet rest at Y. */
+  x: number;
+  y: number;
+  aim: number;
+  hp: number;
+  maxHp: number;
+  life: number;
+  maxLife: number;
+  targetId: number;
+  lockT: number;
+  burstLeft: number;
+  fireCd: number;
+  muzzleT: number;
+  flash: number;
+  smokeT: number;
+  laserEndX: number;
+  laserEndY: number;
+  locked: boolean;
+}
 
 export const GRENADE_THROW_SPEED = 700;
 export const AIRDROP_CRATE_W = 40;
@@ -438,6 +472,32 @@ export function drawPickup(ctx: CanvasRenderingContext2D, p: Pickup, time: numbe
       drawPickupLabel(ctx, cx, cy - 16, 'SHIELD +50', '#38bdf8');
       break;
     }
+    case 'turret': {
+      // Deployable Automatic Sentry Turret pickup icon
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + 1);
+      ctx.lineTo(cx - 8, cy + 9);
+      ctx.moveTo(cx, cy + 1);
+      ctx.lineTo(cx + 8, cy + 9);
+      ctx.moveTo(cx, cy + 1);
+      ctx.lineTo(cx, cy + 9);
+      ctx.stroke();
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.3;
+      ctx.fillRect(cx - 8, cy - 7, 15, 9);
+      ctx.strokeRect(cx - 8, cy - 7, 15, 9);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(cx - 6, cy - 5, 6, 2.5);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(cx + 7, cy - 4.5, 7, 3.2);
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(cx + 1, cy - 5.5, 3, 2);
+      drawPickupLabel(ctx, cx, cy - 16, 'SENTRY TURRET', '#f59e0b');
+      break;
+    }
     case 'ammo': {
       ctx.fillStyle = '#3f4e32';
       ctx.fillRect(cx - 11, cy - 7, 22, 14);
@@ -782,5 +842,140 @@ export function drawCarriedFlag(
   ctx.moveTo(topX, topY + 9);
   ctx.quadraticCurveTo(topX + trail * 0.5, topY + 8 + wave, topX + trail * 0.78, topY + 11 + wave * 0.7);
   ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Renders a crisp 2D tactical tripod + rotating barrel Automatic Sentry Turret
+ * with team-colored accent/LED, lock-on laser glint, muzzle flash, and diegetic HP/timer bar.
+ * Zero shadowBlur / zero per-frame gradients.
+ */
+export function drawSentryTurret(
+  ctx: CanvasRenderingContext2D,
+  t: SentryTurret,
+  time: number,
+  isFriendly: boolean,
+): void {
+  const accent = t.team === 1 ? '#ff4d4f' : t.team === 2 ? '#3d8bff' : isFriendly ? '#4ade80' : '#f59e0b';
+  const hx = t.x;
+  const hy = t.y - 22;
+
+  ctx.save();
+
+  // Subtle targeting laser glint when locking onto or firing at an enemy
+  if (t.locked && (t.laserEndX !== 0 || t.laserEndY !== 0)) {
+    ctx.strokeStyle = t.team === 1 ? 'rgba(255,77,79,0.42)' : t.team === 2 ? 'rgba(61,139,255,0.42)' : 'rgba(245,185,66,0.42)';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(hx + Math.cos(t.aim) * 20, hy + Math.sin(t.aim) * 20);
+    ctx.lineTo(t.laserEndX, t.laserEndY);
+    ctx.stroke();
+
+    // Small crisp glint dot on lock point
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(t.laserEndX, t.laserEndY, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Ground contact shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.34)';
+  ctx.beginPath();
+  ctx.ellipse(t.x, t.y - 1, 18, 3.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Armored tripod legs
+  ctx.strokeStyle = t.flash > 0 ? '#e2e8f0' : '#334155';
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(hx, hy + 5);
+  ctx.lineTo(t.x - 14, t.y - 1);
+  ctx.moveTo(hx, hy + 5);
+  ctx.lineTo(t.x + 14, t.y - 1);
+  ctx.moveTo(hx, hy + 6);
+  ctx.lineTo(t.x, t.y - 1);
+  ctx.stroke();
+
+  // Foot pads
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(t.x - 16.5, t.y - 3, 5, 3);
+  ctx.fillRect(t.x + 11.5, t.y - 3, 5, 3);
+  ctx.fillRect(t.x - 2.5, t.y - 3, 5, 3);
+
+  // Swivel neck collar
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(hx - 4.5, hy + 1, 9, 6);
+  ctx.fillStyle = accent;
+  ctx.fillRect(hx - 3.5, hy + 3, 7, 2);
+
+  // Rotating turret head & twin-rail barrel
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(t.aim);
+
+  // Recoil kick when muzzleT > 0
+  const kick = t.muzzleT > 0 ? -2.8 : 0;
+
+  // Main housing
+  ctx.fillStyle = t.flash > 0 ? '#f8fafc' : '#1e293b';
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1.4;
+  ctx.fillRect(-11 + kick, -7, 20, 13);
+  ctx.strokeRect(-11 + kick, -7, 20, 13);
+
+  // Team accent armor plate
+  ctx.fillStyle = accent;
+  ctx.fillRect(-9 + kick, -5, 9, 3.2);
+
+  // Ammo drum underneath
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(-5 + kick, 4, 10, 4.5);
+
+  // Barrel shroud + muzzle brake
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(9 + kick, -3.5, 13, 5.5);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(10 + kick, -2, 14, 2.4);
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(22 + kick, -3.8, 3, 6);
+
+  // Sensor optic LED (blinks steadily while scanning, bright solid when locked)
+  const ledOn = t.locked || Math.sin(time * 8 + t.id) > 0;
+  ctx.fillStyle = ledOn ? (t.locked ? '#ff3b47' : accent) : '#1e293b';
+  ctx.fillRect(4 + kick, -5.5, 3.5, 2.5);
+
+  // Crisp muzzle flash burst
+  if (t.muzzleT > 0) {
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.moveTo(25 + kick, -1);
+    ctx.lineTo(38 + kick, -6);
+    ctx.lineTo(34 + kick, -1);
+    ctx.lineTo(39 + kick, 4.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(25 + kick, -2.2, 6, 3);
+  }
+  ctx.restore();
+
+  // Diegetic compact HP & timer bar directly above turret
+  const bw = 38;
+  const bx = t.x - bw / 2;
+  const by = hy - 18;
+  const hpFrac = Math.max(0, Math.min(1, t.hp / Math.max(1, t.maxHp)));
+  ctx.fillStyle = 'rgba(10,12,18,0.82)';
+  ctx.fillRect(bx - 1, by - 1, bw + 2, 6);
+  ctx.fillStyle = hpFrac > 0.45 ? accent : hpFrac > 0.22 ? '#f59e0b' : '#ef4444';
+  ctx.fillRect(bx, by, bw * hpFrac, 4);
+
+  // Compact remaining seconds tag
+  ctx.font = '700 9px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle = t.life <= 3.5 ? '#fca5a5' : '#cbd5e1';
+  ctx.fillText(`${Math.ceil(Math.max(0, t.life))}s`, t.x, by - 2);
+
   ctx.restore();
 }
