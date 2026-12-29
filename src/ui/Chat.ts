@@ -9,6 +9,7 @@ export interface ChatMessage {
   text: string;
   system?: boolean;
   isAdmin?: boolean;
+  isBot?: boolean;
   color?: string;
   at?: number;
 }
@@ -131,9 +132,10 @@ export class Chat {
           return `<div class="chat-line sys">${escapeHtml(m.text)}</div>`;
         }
         const col = m.color ?? '#cbd5e1';
+        const botPill = m.isBot ? `<span class="bot-tag">BOT</span>` : '';
         const authorHtml = m.isAdmin
           ? `${renderStyledNameHtml(m.author, true)}:`
-          : `<span class="chat-author" style="color:${col}">${escapeHtml(m.author)}:</span>`;
+          : `<span class="chat-author" style="color:${col}">${escapeHtml(m.author)}</span>${botPill}<span class="chat-author" style="color:${col}">:</span>`;
         return `<div class="chat-line"><span class="chat-lv">[Lv. ${m.level}]</span> ${authorHtml} <span class="chat-text">${escapeHtml(m.text)}</span></div>`;
       })
       .join('');

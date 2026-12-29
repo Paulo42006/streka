@@ -1,5 +1,5 @@
 import type { AimAssistMode } from '../core/GamepadInput';
-import type { GameMode, KitId, MapId, MatchDuration } from '../core/types';
+import type { BotDifficulty, GameMode, KitId, MapId, MatchDuration } from '../core/types';
 import { KITS, normalizeKitId } from './kits';
 import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadout } from './skins';
 
@@ -53,6 +53,7 @@ export interface SaveData {
   mode: GameMode;
   map: MapId;
   duration: MatchDuration;
+  botDifficulty: BotDifficulty;
   muted: boolean;
   masterVolume: number;
   sfxVolume: number;
@@ -76,6 +77,11 @@ const clampUnit = (v: unknown, fallback = 1): number => {
 const parseAimAssist = (v: unknown): AimAssistMode => {
   if (v === 'off' || v === 'standard' || v === 'strong') return v;
   return 'strong';
+};
+
+const parseBotDifficulty = (v: unknown): BotDifficulty => {
+  if (v === 'easy' || v === 'normal' || v === 'hard') return v;
+  return 'normal';
 };
 
 export function xpForLevel(level: number): number {
@@ -130,6 +136,7 @@ export function createGuestSaveData(): SaveData {
     mode: 'tdm',
     map: 'industrial',
     duration: 120,
+    botDifficulty: 'normal',
     muted: false,
     masterVolume: 1,
     sfxVolume: 1,
@@ -228,6 +235,7 @@ export class Profile {
       if (!Array.isArray(merged.marketHistory)) merged.marketHistory = [];
       if (!merged.unlockedKits.includes(merged.kit)) merged.kit = 'assault';
       merged.duration = 120;
+      merged.botDifficulty = parseBotDifficulty(parsed.botDifficulty);
       merged.muted = Boolean(parsed.muted);
       merged.masterVolume = clampUnit(parsed.masterVolume, 1);
       merged.sfxVolume = clampUnit(parsed.sfxVolume, 1);
@@ -246,6 +254,7 @@ export class Profile {
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
+    const botDifficulty = this.data.botDifficulty;
     const cached = Profile.load();
     this.isGuest = true;
     this.userId = null;
@@ -256,6 +265,7 @@ export class Profile {
     this.data.sfxVolume = sfxVolume;
     this.data.announcerVolume = announcerVolume;
     this.data.aimAssist = aimAssist;
+    this.data.botDifficulty = botDifficulty;
     // Keep timed market state intact so switching to Guest cannot bypass shop cooldowns
     this.data.marketListings = cached.marketListings;
     this.data.marketRefreshedAt = cached.marketRefreshedAt;
@@ -287,6 +297,7 @@ export class Profile {
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
+    const botDifficulty = this.data.botDifficulty;
     const mode = this.data.mode;
     const map = this.data.map;
     const duration: MatchDuration = 120;
@@ -408,6 +419,7 @@ export class Profile {
       mode,
       map,
       duration,
+      botDifficulty,
       muted,
       masterVolume,
       sfxVolume,
@@ -460,6 +472,7 @@ export class Profile {
         sfxVolume: this.data.sfxVolume,
         announcerVolume: this.data.announcerVolume,
         aimAssist: this.data.aimAssist,
+        botDifficulty: this.data.botDifficulty,
       };
       localStorage.setItem(KEY, JSON.stringify(next));
     } catch {

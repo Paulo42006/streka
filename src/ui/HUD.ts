@@ -12,8 +12,10 @@ import { drawStrekasBadge, strekasIconSvg } from './StrekasIcon';
 export interface KillFeedEntry {
   killer: string;
   killerTeam: TeamId;
+  killerIsBot?: boolean;
   victim: string;
   victimTeam: TeamId;
+  victimIsBot?: boolean;
   cause: KillCause;
   headshot: boolean;
   life: number;
@@ -291,8 +293,9 @@ export class HUD {
         const tierCell = isGunGame
           ? `<td class="num" style="color:#a3e635;font-weight:700;">${Math.min(totalTiers, p.gunTier + 1)}/${totalTiers}</td>`
           : '';
+        const botPill = p.isBot ? ' <span class="bot-tag">BOT</span>' : '';
         return `<tr class="${p.id === localId ? 'me' : ''}">
-          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${renderStyledNameHtml(p.name, p.isAdmin)}</td>
+          <td>${dot}<span class="chat-lv">[Lv.${lv}]</span> ${renderStyledNameHtml(p.name, p.isAdmin)}${botPill}</td>
           <td>${status}</td>
           ${tierCell}
           <td class="num">${p.kills}</td>
@@ -784,9 +787,12 @@ export class HUD {
       const kw = ctx.measureText(killerTxt).width;
       const vw = ctx.measureText(victimTxt).width;
       const hsw = hsTxt ? ctx.measureText(hsTxt).width : 0;
-      const iconW = e.cause === 'lava' || e.cause === 'grenade' ? 42 : 42;
+      const botTagW = 24;
+      const kBotExtra = e.killerIsBot ? botTagW + 4 : 0;
+      const vBotExtra = e.victimIsBot ? botTagW + 4 : 0;
+      const iconW = 42;
       const pad = 10;
-      const w = pad + kw + 8 + iconW + 8 + vw + hsw + pad;
+      const w = pad + kw + kBotExtra + 8 + iconW + 8 + vw + vBotExtra + hsw + pad;
       const h = 24;
       const x = xRight - w;
 
@@ -795,12 +801,31 @@ export class HUD {
       ctx.fillStyle = e.headshot ? '#ff4d4f' : 'rgba(255,255,255,0.18)';
       ctx.fillRect(xRight - 2, y, 2, h);
 
+      const drawMicroBotTag = (bx: number, by: number) => {
+        ctx.fillStyle = 'rgba(30,41,59,0.85)';
+        ctx.fillRect(bx, by - 6, botTagW, 12);
+        ctx.strokeStyle = 'rgba(148,163,184,0.45)';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(bx, by - 6, botTagW, 12);
+        ctx.font = '700 8px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'center';
+        ctx.fillText('BOT', bx + botTagW / 2, by + 0.5);
+        ctx.font = '700 13px Rajdhani, sans-serif';
+        ctx.textAlign = 'left';
+      };
+
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
       let cx = x + pad;
       ctx.fillStyle = e.killer === 'LAVA' ? '#ff8a24' : e.killerTeam ? TEAM_COLORS[e.killerTeam] : '#f5b942';
       ctx.fillText(killerTxt, cx, y + h / 2 + 0.5);
-      cx += kw + 8;
+      cx += kw;
+      if (e.killerIsBot) {
+        drawMicroBotTag(cx + 4, y + h / 2);
+        cx += kBotExtra;
+      }
+      cx += 8;
 
       if (e.cause === 'lava' || e.cause === 'grenade' || e.cause === 'nuke') {
         ctx.fillStyle = e.cause === 'nuke' ? '#facc15' : e.cause === 'lava' ? '#ff7a2a' : '#fb923c';
@@ -816,8 +841,12 @@ export class HUD {
 
       ctx.fillStyle = e.victimTeam ? TEAM_COLORS[e.victimTeam] : '#e8eaee';
       ctx.fillText(victimTxt, cx, y + h / 2 + 0.5);
+      cx += vw;
+      if (e.victimIsBot) {
+        drawMicroBotTag(cx + 4, y + h / 2);
+        cx += vBotExtra;
+      }
       if (hsTxt) {
-        cx += vw;
         ctx.fillStyle = '#ff5254';
         ctx.fillText(hsTxt, cx, y + h / 2 + 0.5);
       }
@@ -1358,8 +1387,9 @@ export class HUD {
             : `<span class="team-dot" style="background:${p.skin.color}"></span>`;
         const isMe = p.id === localId;
         const isMvp = mvp && p.id === mvp.id;
+        const botPill = p.isBot ? ' <span class="bot-tag">BOT</span>' : '';
         return `<tr class="${isMe ? 'me' : ''}">
-          <td>${dot}${renderStyledNameHtml(p.name, p.isAdmin)}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
+          <td>${dot}${renderStyledNameHtml(p.name, p.isAdmin)}${botPill}${isMvp ? ' <span style="color:#f5b942;font-size:11px;margin-left:4px;">MVP</span>' : ''}</td>
           ${isGunGame ? `<td class="num" style="color:#a3e635;font-weight:700;">${Math.min(totalTiers, p.gunTier + 1)}/${totalTiers}</td>` : ''}
           <td class="num">${p.kills}</td>
           <td class="num">${p.deaths}</td>

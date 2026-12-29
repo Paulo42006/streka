@@ -9,6 +9,7 @@ export interface Vec2 {
 /** 0 = no team (FFA), 1 = Red, 2 = Blue */
 export type TeamId = 0 | 1 | 2;
 export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf' | 'gungame';
+export type BotDifficulty = 'easy' | 'normal' | 'hard';
 export type MatchDuration = 60 | 90 | 120;
 export type MapId =
   | 'industrial'

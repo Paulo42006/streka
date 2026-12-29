@@ -1961,11 +1961,43 @@ export function drawNameTag(
     }
     ctx.textAlign = 'center';
   } else if (!isLocal) {
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    ctx.fillText(s.name, s.x + 0.8, top - 6.2);
-    ctx.fillStyle = col;
-    ctx.globalAlpha = hostile ? 0.9 : 0.75;
-    ctx.fillText(s.name, s.x, top - 7);
+    if (s.isBot) {
+      // Discrete muted BOT badge next to bot's overhead name
+      ctx.font = '700 10.5px "Chakra Petch", Rajdhani, sans-serif';
+      const nw = ctx.measureText(s.name).width;
+      ctx.font = '700 7px "Chakra Petch", sans-serif';
+      const bw = ctx.measureText('BOT').width + 6;
+      const gap = 3;
+      const totalW = nw + gap + bw;
+      const startX = s.x - totalW / 2;
+      const baseY = top - 7;
+
+      ctx.textAlign = 'left';
+      ctx.font = '700 10.5px "Chakra Petch", Rajdhani, sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillText(s.name, startX + 0.8, baseY + 0.8);
+      ctx.fillStyle = col;
+      ctx.globalAlpha = hostile ? 0.9 : 0.75;
+      ctx.fillText(s.name, startX, baseY);
+
+      const bx = startX + nw + gap;
+      ctx.globalAlpha = 0.78;
+      ctx.fillStyle = 'rgba(15,23,42,0.78)';
+      ctx.fillRect(bx, baseY - 7.5, bw, 9);
+      ctx.strokeStyle = 'rgba(148,163,184,0.48)';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(bx, baseY - 7.5, bw, 9);
+      ctx.font = '700 7px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#94a3b8';
+      ctx.textAlign = 'center';
+      ctx.fillText('BOT', bx + bw / 2, baseY - 0.8);
+    } else {
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillText(s.name, s.x + 0.8, top - 6.2);
+      ctx.fillStyle = col;
+      ctx.globalAlpha = hostile ? 0.9 : 0.75;
+      ctx.fillText(s.name, s.x, top - 7);
+    }
   }
   ctx.globalAlpha = 1;
   ctx.fillStyle = s.isAdmin ? '#c084fc' : col;

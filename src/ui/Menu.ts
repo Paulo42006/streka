@@ -1,5 +1,5 @@
 import type { AimAssistMode, ControllerBrand } from '../core/GamepadInput';
-import { MODE_INFO, type GameMode, type KitId, type MapId } from '../core/types';
+import { MODE_INFO, type BotDifficulty, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
   cancelPlayerListing,
@@ -447,6 +447,15 @@ export class Menu {
           <div>
             <label class="field-label" for="callsign">${p.isGuest ? 'Guest Callsign' : 'Account Username'}</label>
             <input id="callsign" class="text-input" maxlength="16" value="${escapeAttr(p.data.name)}" placeholder="Player_1" ${!p.isGuest && this.social.account ? 'readonly title="Signed-in account username"' : ''} />
+          </div>
+
+          <div class="bot-diff-row">
+            <span class="field-label" style="margin:0;">Bot Difficulty</span>
+            <div class="aa-seg-group" role="group" aria-label="Bot Difficulty">
+              <button type="button" class="aa-seg-btn ${(p.data.botDifficulty ?? 'normal') === 'easy' ? 'active' : ''}" data-bot-diff="easy" ${room && !isHost ? 'disabled' : ''}>Easy</button>
+              <button type="button" class="aa-seg-btn ${(p.data.botDifficulty ?? 'normal') === 'normal' ? 'active' : ''}" data-bot-diff="normal" ${room && !isHost ? 'disabled' : ''}>Normal</button>
+              <button type="button" class="aa-seg-btn ${(p.data.botDifficulty ?? 'normal') === 'hard' ? 'active' : ''}" data-bot-diff="hard" ${room && !isHost ? 'disabled' : ''}>Hard</button>
+            </div>
           </div>
 
           ${roomPanelHtml}
@@ -1341,6 +1350,29 @@ export class Menu {
       }
     });
 
+    r.querySelectorAll<HTMLElement>('[data-bot-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.net.room && !this.net.isHost) return;
+        const diff = btn.dataset.botDiff as BotDifficulty;
+        if (diff !== 'easy' && diff !== 'normal' && diff !== 'hard') return;
+        this.profile.data.botDifficulty = diff;
+        this.profile.saveAudioPrefs();
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
+
+    const wrBotDiffSel = r.querySelector<HTMLSelectElement>('#wrBotDiffSel');
+    wrBotDiffSel?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      const diff = wrBotDiffSel.value as BotDifficulty;
+      if (diff !== 'easy' && diff !== 'normal' && diff !== 'hard') return;
+      this.profile.data.botDifficulty = diff;
+      this.profile.saveAudioPrefs();
+      this.cb.onUiSound();
+      this.render();
+    });
+
     r.querySelectorAll<HTMLElement>('[data-act="toggle-bots"]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!this.net.room || !this.net.isHost) return;
@@ -1719,7 +1751,16 @@ export class Menu {
               isHost
                 ? `<label>Mode <select id="wrModeSel" class="dev-select">${modeOpts}</select></label>
                    <label>Map <select id="wrMapSel" class="dev-select">${mapOpts}</select></label>
-                   <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>`
+                   <button type="button" class="mkt-btn" data-act="toggle-bots">Bots: <b style="color:${room.fillBots ? '#4ade80' : '#f87171'}">${room.fillBots ? 'ON' : 'OFF'}</b></button>
+                   ${
+                     room.fillBots
+                       ? `<label>Skill <select id="wrBotDiffSel" class="dev-select">
+                            <option value="easy" ${(this.profile.data.botDifficulty ?? 'normal') === 'easy' ? 'selected' : ''}>Easy</option>
+                            <option value="normal" ${(this.profile.data.botDifficulty ?? 'normal') === 'normal' ? 'selected' : ''}>Normal</option>
+                            <option value="hard" ${(this.profile.data.botDifficulty ?? 'normal') === 'hard' ? 'selected' : ''}>Hard</option>
+                          </select></label>`
+                       : ''
+                   }`
                 : ''
             }
             <label style="${isHost ? 'margin-left:auto;' : ''}">Your Kit

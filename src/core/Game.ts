@@ -1,4 +1,5 @@
-import { BotController } from '../ai/BotController';
+import { BotChatManager } from '../ai/BotChat';
+import { BotController, createShuffledPersonalities } from '../ai/BotController';
 import { Announcer } from '../audio/Announcer';
 import { KITS, getKit } from '../data/kits';
 import { BOT_NAMES, randomSkin } from '../data/skins';
@@ -32,7 +33,7 @@ import {
 import { SessionTracker } from '../services/analytics';
 import { flushCloudProfileSync, syncCareerStatsToCloud } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
-import { BOT_GG_REACTIONS, BOT_KILL_REACTIONS, Chat } from '../ui/Chat';
+import { Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
@@ -181,6 +182,8 @@ export class Game {
 
   private world: World;
   private bots: BotController[] = [];
+  private botChat = new BotChatManager();
+  private botMultiKill = new Map<number, { count: number; at: number }>();
   private localId = -1;
   private state: AppState = 'menu';
   private endedHandled = false;
@@ -822,6 +825,10 @@ export class Game {
     return this.localId >= 0 && !this.isSpectating && !this.isGhostSpectating;
   }
 
+  private getBotLevel(botId: number): number {
+    return this.playerLevels.get(botId) ?? Math.max(1, ((botId * 5) % 14) + 1);
+  }
+
   private resetMatchAnnouncerState(): void {
     this.announcer.reset();
     this.matchIntroAnnounced = false;
@@ -884,7 +891,11 @@ export class Game {
     this.localId = -1;
 
     const names = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    const personalities = createShuffledPersonalities();
+    const diff = this.profile.data.botDifficulty ?? 'normal';
     const botKitPool = KITS;
+    this.botChat.reset();
+    this.botMultiKill.clear();
 
     if (attract) {
       // Live bots-only skirmish behind the main menu
@@ -893,7 +904,7 @@ export class Game {
         const skin = randomSkin();
         skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
         const b = world.addPlayer(names[i], team, true, skin, pick(botKitPool));
-        this.bots.push(new BotController(b.id));
+        this.bots.push(new BotController(b.id, 'normal', personalities[i % personalities.length]));
       }
       world.start();
       world.match.countdown = 0;
@@ -915,10 +926,12 @@ export class Game {
       const skin = randomSkin();
       if (isTeam) skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
       const b = world.addPlayer(names[i % names.length], team, true, skin, pick(botKitPool));
-      this.bots.push(new BotController(b.id));
+      this.bots.push(new BotController(b.id, diff, personalities[(i - 1) % personalities.length]));
+      this.playerLevels.set(b.id, Math.max(1, ((b.id * 5 + i * 3) % 14) + 1));
     }
 
     world.start();
+    this.botChat.onMatchStart(world, (id) => this.getBotLevel(id));
     this.camera.x = local.x;
     this.camera.y = local.y - 60;
     this.world = world;
@@ -1098,21 +1111,28 @@ export class Game {
 
     // Optional Fill with Bots
     const botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    const botPersonalities = createShuffledPersonalities();
+    const diff = this.profile.data.botDifficulty ?? 'normal';
+    this.botChat.reset();
+    this.botMultiKill.clear();
+    let botIdx = 0;
     for (let i = activePlayers.length; i < totalTarget; i++) {
       const team: TeamId = isTeam ? ((i % 2 === 0 ? 1 : 2) as TeamId) : 0;
       const skin = randomSkin();
       if (isTeam) skin.color = team === 1 ? '#ff4d4f' : '#3d8bff';
       const kit = pick(KITS);
-      const bName = botNames[i % botNames.length];
+      const bName = botNames[botIdx % botNames.length];
       const b = world.addPlayer(bName, team, true, skin, kit);
-      this.bots.push(new BotController(b.id));
-      const bLv = Math.max(1, ((b.id * 3) % 7) + 1);
+      this.bots.push(new BotController(b.id, diff, botPersonalities[botIdx % botPersonalities.length]));
+      botIdx++;
+      const bLv = Math.max(1, ((b.id * 5 + botIdx * 3) % 14) + 1);
       this.playerLevels.set(b.id, bLv);
       roster.push({ id: b.id, socketId: null, name: bName, level: bLv, team, isBot: true, isAdmin: false, kit: kit.id, skin });
     }
     this.activeRoster = roster;
 
     world.start();
+    this.botChat.onMatchStart(world, (id) => this.getBotLevel(id));
     const local = world.get(this.localId);
     if (local) {
       this.camera.x = local.x;
@@ -1294,9 +1314,11 @@ export class Game {
         const owner = this.world.get(pr.ownerId);
         if (owner) pr.team = owner.team;
       }
+      const migPersonalities = createShuffledPersonalities();
+      const migDiff = this.profile.data.botDifficulty ?? 'normal';
       this.bots = this.world.players
         .filter((p) => p.isBot && !p.disconnected)
-        .map((p) => new BotController(p.id));
+        .map((p, idx) => new BotController(p.id, migDiff, migPersonalities[idx % migPersonalities.length]));
 
       this.syncBackgroundHostTick();
       this.net.sendWorldState(this.world.serializeNet());
@@ -1898,6 +1920,9 @@ export class Game {
 
     this.hud.update(dt, local);
     this.chat.update(dt);
+    if (this.state === 'playing' && this.netRole !== 'client') {
+      this.botChat.update(this.world, dt, (id) => this.getBotLevel(id), (msg) => this.chat.push(msg));
+    }
     if (this.net.inRoom || this.net.hiddenSoloCode) {
       this.telemetryTimer -= dt;
       if (this.telemetryTimer <= 0) {
@@ -2199,15 +2224,9 @@ export class Game {
       tooFewFighters,
     });
 
-    // Occasional bot GG message in chat at round end
-    const bot = this.world.players.find((p) => p.isBot);
-    if (bot) {
-      this.chat.push({
-        level: Math.max(1, this.profile.level + Math.floor(Math.random() * 4) - 1),
-        author: bot.name,
-        text: pick(BOT_GG_REACTIONS),
-        color: bot.team === 1 ? '#ff6b6d' : bot.team === 2 ? '#60a5fa' : '#cbd5e1',
-      });
+    // Dynamic end-of-round bot GG reactions (rate-limited, cleanly tagged as BOT)
+    if (this.netRole !== 'client') {
+      this.botChat.onMatchEnd(this.world, (id) => this.getBotLevel(id));
     }
 
     const invalidReason = tooFewFighters
@@ -2349,11 +2368,31 @@ export class Game {
           this.hud.pushKill({
             killer: killer ? killer.name : 'LAVA',
             killerTeam: killer ? killer.team : 0,
+            killerIsBot: Boolean(killer?.isBot),
             victim: victim.name,
             victimTeam: victim.team,
+            victimIsBot: Boolean(victim.isBot),
             cause: e.cause,
             headshot: e.headshot,
           });
+          if (this.state === 'playing' && this.netRole !== 'client' && this.world.match.phase === 'live') {
+            let mkCount = 1;
+            if (killer && killer.id !== victim.id) {
+              const nowSec = performance.now() / 1000;
+              const prevMk = this.botMultiKill.get(killer.id);
+              mkCount = prevMk && nowSec - prevMk.at <= 1.6 ? prevMk.count + 1 : 1;
+              this.botMultiKill.set(killer.id, { count: mkCount, at: nowSec });
+            }
+            this.botChat.onKill(
+              this.world,
+              killer,
+              victim,
+              e.cause,
+              e.headshot,
+              mkCount,
+              (id) => this.getBotLevel(id),
+            );
+          }
         }
         const prevVictimStreak = this.playerStreaks.get(e.victimId) ?? 0;
         this.playerStreaks.set(e.victimId, 0);
@@ -2443,15 +2482,6 @@ export class Game {
             this.hud.pushCallout('HUMILIATION', 'MELEE ELIMINATION', '#f43f5e');
           } else if (prevVictimStreak >= 3) {
             this.hud.pushCallout('SHUTDOWN', `ENDED ${victim.name.toUpperCase()}'S STREAK`, '#38bdf8');
-          }
-
-          if (victim.isBot && Math.random() < 0.28) {
-            this.chat.push({
-              level: Math.max(1, this.profile.level + Math.floor(Math.random() * 5) - 2),
-              author: victim.name,
-              text: pick(BOT_KILL_REACTIONS),
-              color: victim.team === 1 ? '#ff6b6d' : victim.team === 2 ? '#60a5fa' : '#cbd5e1',
-            });
           }
         }
         break;
@@ -2633,6 +2663,9 @@ export class Game {
           this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} CAPTURED THE ${flagName}! (+1)`, false);
           this.particles.text(e.x, e.y - 60, 'FLAG CAPTURED! +1', '#ffd166', true);
           this.camera.shake(0.24);
+          if (this.netRole !== 'client') {
+            this.botChat.onFlagCapture(this.world, e.playerId, (id) => this.getBotLevel(id));
+          }
         } else if (e.action === 'pickup') {
           this.announcer.play('flag_taken');
           this.hud.announceNuke(`⚑ ${e.playerName.toUpperCase()} STOLE THE ${flagName}!`, true);
