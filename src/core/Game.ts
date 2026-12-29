@@ -37,6 +37,7 @@ import { Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown } from '../ui/HUD';
 import { Menu } from '../ui/Menu';
 import { AudioSys } from './Audio';
+import { BestKillReplay } from './BestKillReplay';
 import { Camera } from './Camera';
 import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
@@ -157,6 +158,8 @@ export class Game {
   private particles: ParticleSystem;
   private ragdolls: Ragdoll[] = [];
   private hud: HUD;
+  private potg: BestKillReplay;
+  private lastRawDt = FIXED_DT;
   private menu: Menu;
   private adminPanel: AdminPanel;
   private tracker: SessionTracker;
@@ -262,6 +265,10 @@ export class Game {
         this.adminPanel.close();
         return;
       }
+      if (this.potg?.active) {
+        this.potg.trySkip();
+        return;
+      }
       if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
       else if (this.state === 'paused') this.resume();
     };
@@ -291,6 +298,7 @@ export class Game {
     overlay.appendChild(this.rotateOverlayEl);
 
     this.hud = new HUD(overlay);
+    this.potg = new BestKillReplay(overlay);
     this.hud.onNukeClick = () => {
       this.audio.unlock();
       this.input.requestHudNuke();
@@ -569,8 +577,11 @@ export class Game {
       this.resize();
     });
 
-    this.canvas.addEventListener('mousedown', () => {
+    this.canvas.addEventListener('mousedown', (e) => {
       this.audio.unlock();
+      if (e.button === 0 && this.potg.active) {
+        this.potg.trySkip();
+      }
     }, { passive: true });
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Tab') {
@@ -611,6 +622,13 @@ export class Game {
         return;
       }
       if (e.repeat) return;
+      if (this.potg.active) {
+        if (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape') {
+          e.preventDefault();
+          this.potg.trySkip();
+        }
+        return;
+      }
       if (this.state === 'playing' && (e.code === 'Enter' || e.code === 'KeyY')) {
         e.preventDefault();
         this.chat.openInput();
@@ -777,6 +795,7 @@ export class Game {
     this.fpsEl.remove();
     this.chEl.remove();
     this.rotateOverlayEl.remove();
+    this.potg.destroy();
     this.chat.destroy();
   }
 
@@ -883,6 +902,7 @@ export class Game {
     this.ragdolls = [];
     this.particles.clear();
     this.hud.reset();
+    this.potg.reset();
     this.endedHandled = false;
     this.localId = -1;
 
@@ -1066,6 +1086,7 @@ export class Game {
     this.ragdolls = [];
     this.particles.clear();
     this.hud.reset();
+    this.potg.reset();
     this.endedHandled = false;
     this.socketToPlayerId.clear();
     this.remoteQueues.clear();
@@ -1186,6 +1207,7 @@ export class Game {
     this.ragdolls = [];
     this.particles.clear();
     this.hud.reset();
+    this.potg.reset();
     this.endedHandled = false;
     this.remoteInterp.clear();
     this.playerLevels.clear();
@@ -1365,6 +1387,7 @@ export class Game {
     this.hud.setTabBoard(false);
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
+    this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
     this.world = this.createWorld('tdm', true);
@@ -1439,6 +1462,7 @@ export class Game {
     this.hud.setTabBoard(false);
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
+    this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
     this.world = this.createWorld('tdm', true);
@@ -1449,53 +1473,60 @@ export class Game {
   private loop = (now: number): void => {
     const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
     this.lastTime = now;
+    this.lastRawDt = rawDt;
 
     // Poll Gamepad meta controls (auto input switch, Start/Options pause, View/Share scoreboard, spectate, sandbox)
     const gpMeta = this.gamepad.pollMeta(this.state === 'playing' || this.state === 'paused');
-    if (gpMeta.pausePressed && !this.adminPanel?.isOpen && !this.chat.typing) {
-      this.audio.unlock();
-      if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
-      else if (this.state === 'paused') this.resume();
-    }
-    if (this.state === 'playing' && !this.adminPanel?.isOpen && !this.chat.typing) {
-      if (gpMeta.scoreboardHeld !== this.gpTabHeld) {
-        this.gpTabHeld = gpMeta.scoreboardHeld;
-        if (this.gpTabHeld) {
-          this.hud.setTabBoard(
-            true,
-            this.world,
-            this.localId,
-            this.profile.level,
-            this.netRole === 'offline' ? 0 : this.net.activePingMs,
-            this.playerLevels,
-            this.netRole === 'offline' ? 'local' : this.net.transportMode,
-            this.netRole === 'host',
-          );
-        } else if (!this.tabHeld) {
-          this.hud.setTabBoard(false);
-        }
+    if (this.potg.active) {
+      if (gpMeta.skipPressed) {
+        this.potg.trySkip();
       }
-      const localForMeta = this.world.get(this.localId);
-      const canSpectate =
-        (!localForMeta && this.netRole !== 'offline') ||
-        (!!localForMeta && !localForMeta.alive && this.world.match.phase === 'live');
-      if (canSpectate && gpMeta.spectateDelta !== 0) {
-        this.cycleSpectate(gpMeta.spectateDelta);
-      } else if (this.map.id === 'sandbox' && localForMeta && localForMeta.alive) {
-        if (gpMeta.sandboxCrate) {
-          this.world.spawnCrate(
-            localForMeta.x + localForMeta.facing * 64 - CROUCH_COVER_WIDTH / 2,
-            localForMeta.y - CROUCH_COVER_HEIGHT,
-          );
-          this.audio.ui();
-        } else if (gpMeta.sandboxRespawn) {
-          this.world.respawnAllBots();
-          this.audio.ui();
-        }
+    } else {
+      if (gpMeta.pausePressed && !this.adminPanel?.isOpen && !this.chat.typing) {
+        this.audio.unlock();
+        if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
+        else if (this.state === 'paused') this.resume();
       }
-    } else if (this.gpTabHeld) {
-      this.gpTabHeld = false;
-      if (!this.tabHeld) this.hud.setTabBoard(false);
+      if (this.state === 'playing' && !this.adminPanel?.isOpen && !this.chat.typing) {
+        if (gpMeta.scoreboardHeld !== this.gpTabHeld) {
+          this.gpTabHeld = gpMeta.scoreboardHeld;
+          if (this.gpTabHeld) {
+            this.hud.setTabBoard(
+              true,
+              this.world,
+              this.localId,
+              this.profile.level,
+              this.netRole === 'offline' ? 0 : this.net.activePingMs,
+              this.playerLevels,
+              this.netRole === 'offline' ? 'local' : this.net.transportMode,
+              this.netRole === 'host',
+            );
+          } else if (!this.tabHeld) {
+            this.hud.setTabBoard(false);
+          }
+        }
+        const localForMeta = this.world.get(this.localId);
+        const canSpectate =
+          (!localForMeta && this.netRole !== 'offline') ||
+          (!!localForMeta && !localForMeta.alive && this.world.match.phase === 'live');
+        if (canSpectate && gpMeta.spectateDelta !== 0) {
+          this.cycleSpectate(gpMeta.spectateDelta);
+        } else if (this.map.id === 'sandbox' && localForMeta && localForMeta.alive) {
+          if (gpMeta.sandboxCrate) {
+            this.world.spawnCrate(
+              localForMeta.x + localForMeta.facing * 64 - CROUCH_COVER_WIDTH / 2,
+              localForMeta.y - CROUCH_COVER_HEIGHT,
+            );
+            this.audio.ui();
+          } else if (gpMeta.sandboxRespawn) {
+            this.world.respawnAllBots();
+            this.audio.ui();
+          }
+        }
+      } else if (this.gpTabHeld) {
+        this.gpTabHeld = false;
+        if (!this.tabHeld) this.hud.setTabBoard(false);
+      }
     }
 
     // Smoothed FPS readout updated ~3x per second
@@ -1522,13 +1553,31 @@ export class Game {
       return;
     }
 
-    if (this.hitstop > 0) {
+    if (this.potg.active) {
+      this.potg.updatePlayback(rawDt, this.gamepad.activeMode === 'gamepad', this.map);
+      // Keep online host wall-clock auto-rematch check alive even during POTG replay
+      if (
+        this.endedHandled &&
+        this.nextMatchAt > 0 &&
+        this.netRole === 'host' &&
+        this.net.inRoom &&
+        Date.now() >= this.nextMatchAt
+      ) {
+        this.nextMatchAt = 0;
+        this.potg.stopPlayback(false);
+        this.startOnlineAsHost(false);
+      }
+    } else if (this.hitstop > 0) {
       this.hitstop = Math.max(0, this.hitstop - rawDt);
     } else {
       this.acc += rawDt;
       while (this.acc >= FIXED_DT) {
         this.fixedUpdate(FIXED_DT);
         this.acc -= FIXED_DT;
+        if (this.potg.active) {
+          this.acc = 0;
+          break;
+        }
       }
     }
 
@@ -1566,7 +1615,7 @@ export class Game {
 
   private syncCrosshair(): void {
     const local = this.world.get(this.localId);
-    const active = this.state === 'playing' && !!local && local.alive && this.world.match.phase !== 'ended';
+    const active = !this.potg.active && this.state === 'playing' && !!local && local.alive && this.world.match.phase !== 'ended';
     if (active !== this.chActive) {
       this.chActive = active;
       this.chEl.classList.toggle('active', active);
@@ -1835,6 +1884,11 @@ export class Game {
       }
     }
 
+    // Record rolling 25 Hz client-side snapshot ring buffer during countdown & live match (never lobby attract)
+    if (this.state === 'playing' && !this.endedHandled) {
+      this.potg.recordTick(this.world, dt);
+    }
+
     // Track real active combat playtime (excludes menu, countdown, pause, spectating, and <2-fighter frozen online waiting)
     const waitingOnlineFreeze = this.netRole !== 'offline' && this.world.match.waitingForPlayers;
     if (
@@ -1983,18 +2037,6 @@ export class Game {
       const res = this.world.match.result;
       const breakdown = this.awardMatchRewards(local, res);
       this.tracker.onMatchEnd();
-      this.audio.coin();
-      // Clear any stale mid-match announcer queue before playing match-end result
-      this.announcer.reset();
-      if (res.draw || res.invalidMatch) {
-        this.announcer.play('draw');
-      } else if (local && !this.isSpectating && !this.isGhostSpectating) {
-        const localWon =
-          (res.mode === 'tdm' || res.mode === 'ctf')
-            ? res.winnerTeam === local.team
-            : res.winnerId === local.id;
-        this.announcer.play(localWon ? 'victory' : 'defeat');
-      }
       const isOnline = this.netRole === 'host' || this.netRole === 'client';
       if (isOnline) {
         if (this.netRole === 'host') {
@@ -2013,38 +2055,75 @@ export class Game {
       } else {
         this.nextMatchAt = 0;
       }
-      const initialSecs = isOnline ? Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)) : 0;
       const unlockedKits = this.profile.data.unlockedKits;
-      this.hud.showEndOverlay(
-        this.world,
-        res,
-        this.localId,
-        breakdown,
-        {
-          onPlayAgain: () => {
-            this.nextMatchAt = 0;
-            if (this.netRole === 'host') this.startOnlineAsHost(false);
-            else if (this.netRole === 'offline') this.startMatch(false);
-            else this.toLobby();
+      const openFinalScoreboard = (): void => {
+        if (this.state === 'menu') return;
+        this.chat.setVisible(true);
+        this.audio.coin();
+        this.announcer.reset();
+        if (res.draw || res.invalidMatch) {
+          this.announcer.play('draw');
+        } else if (local && !this.isSpectating && !this.isGhostSpectating) {
+          const localWon =
+            res.mode === 'tdm' || res.mode === 'ctf'
+              ? res.winnerTeam === local.team
+              : res.winnerId === local.id;
+          this.announcer.play(localWon ? 'victory' : 'defeat');
+        }
+        const initialSecs = isOnline ? Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)) : 0;
+        this.hud.showEndOverlay(
+          this.world,
+          res,
+          this.localId,
+          breakdown,
+          {
+            onPlayAgain: () => {
+              this.nextMatchAt = 0;
+              if (this.netRole === 'host') this.startOnlineAsHost(false);
+              else if (this.netRole === 'offline') this.startMatch(false);
+              else this.toLobby();
+            },
+            onLobby: () => {
+              this.nextMatchAt = 0;
+              this.toLobby();
+            },
+            onQuickKitChange: isOnline
+              ? (kid: KitId) => {
+                  if (!this.profile.hasKit(kid)) return;
+                  this.profile.selectKit(kid);
+                  void flushCloudProfileSync(this.profile);
+                  if (this.net.inRoom) this.net.updateMember({ kit: kid });
+                  this.audio.ui();
+                }
+              : undefined,
           },
-          onLobby: () => {
-            this.nextMatchAt = 0;
-            this.toLobby();
-          },
-          onQuickKitChange: isOnline
-            ? (kid: KitId) => {
-                if (!this.profile.hasKit(kid)) return;
-                this.profile.selectKit(kid);
-                void flushCloudProfileSync(this.profile);
-                if (this.net.inRoom) this.net.updateMember({ kit: kid });
-                this.audio.ui();
-              }
-            : undefined,
-        },
-        this.netRole,
-        initialSecs,
-        isOnline ? { current: this.profile.data.kit, unlocked: unlockedKits } : undefined,
-      );
+          this.netRole,
+          initialSecs,
+          isOnline ? { current: this.profile.data.kit, unlocked: unlockedKits } : undefined,
+        );
+      };
+
+      // Play Cinematic "PLAY OF THE GAME" Replay before final scoreboard if any valid kill clip was captured
+      if (this.potg.hasClip()) {
+        this.hud.hideModal();
+        this.chEl.classList.remove('active');
+        this.chActive = false;
+        this.chat.setVisible(false);
+        this.hud.setDeathTint(false);
+        this.hud.setTabBoard(false);
+        this.hud.setNukeButtonVisible(false);
+        this.hud.setSpectateBackVisible(false);
+        this.hud.setNetBadgeVisible(false);
+        this.tabHeld = false;
+        this.gpTabHeld = false;
+        this.announcer.reset();
+        this.announcer.play('play_of_the_game');
+        if (!this.potg.startPlayback(this.gamepad.activeMode === 'gamepad', openFinalScoreboard)) {
+          openFinalScoreboard();
+        }
+      } else {
+        openFinalScoreboard();
+      }
     }
 
     // Wall-clock 10-second rematch countdown in online rooms (tab-throttle proof; promotes non-ghost spectators)
@@ -2314,13 +2393,12 @@ export class Game {
       case 'hit': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
         if (e.weaponId !== 'flamer' && e.weaponId !== 'gl' && e.weaponId !== 'rpg') {
-          this.particles.tracer(
-            e.fromX,
-            e.fromY,
-            e.x,
-            e.y,
-            e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
-          );
+          const heavyTracer =
+            e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr';
+          this.particles.tracer(e.fromX, e.fromY, e.x, e.y, heavyTracer);
+          if (this.state === 'playing' && !this.endedHandled) {
+            this.potg.recordTracer(e.fromX, e.fromY, e.x, e.y, heavyTracer);
+          }
         }
         if (e.headshot) {
           this.particles.headshotBurst(e.x, e.y, e.dirX, e.dirY, false);
@@ -2360,13 +2438,12 @@ export class Game {
       }
       case 'impact': {
         const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.particles.tracer(
-          e.fromX,
-          e.fromY,
-          e.x,
-          e.y,
-          e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr',
-        );
+        const heavyTracer =
+          e.weaponId === 'sniper' || e.weaponId === 'revolver' || e.weaponId === 'deagle' || e.weaponId === 'dmr';
+        this.particles.tracer(e.fromX, e.fromY, e.x, e.y, heavyTracer);
+        if (this.state === 'playing' && !this.endedHandled) {
+          this.potg.recordTracer(e.fromX, e.fromY, e.x, e.y, heavyTracer);
+        }
         this.particles.impact(e.x, e.y, e.nx, e.ny);
         this.audio.impact(vol, pan);
         break;
@@ -2417,6 +2494,9 @@ export class Game {
         }
         const prevVictimStreak = this.playerStreaks.get(e.victimId) ?? 0;
         this.playerStreaks.set(e.victimId, 0);
+        if (victim && (this.state === 'playing' || this.state === 'paused') && !this.endedHandled) {
+          this.potg.recordKill(this.world, killer, victim, e.cause, e.headshot, e.dirX, e.dirY, e.force, prevVictimStreak);
+        }
         if (e.victimId === this.localId) {
           this.localKillStreak = 0;
           this.localMultiKillCount = 0;
@@ -2639,6 +2719,9 @@ export class Game {
       }
       case 'explosion': {
         this.particles.explosion(e.x, e.y);
+        if (this.state === 'playing' && !this.endedHandled) {
+          this.potg.recordExplosion(e.x, e.y, e.r);
+        }
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.explosion(vol, pan);
         if (vol > 0.1) this.camera.shake(vol * (e.r > 200 ? 0.85 : 0.6));
@@ -2710,6 +2793,11 @@ export class Game {
   // ================================================================ render
   private render(): void {
     const ctx = this.ctx;
+    if (this.potg.active) {
+      const showTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
+      this.potg.render(ctx, this.canvas, this.map, this.camera, showTeam, this.lastRawDt);
+      return;
+    }
     const t = this.world.time;
 
     // Apply purely visual reconciliation offset around rendering on non-host client (never mutates physics state)
