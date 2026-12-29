@@ -1,11 +1,16 @@
 import type { BotPersonality } from '../ai/BotController';
 import { getKit } from '../data/kits';
 import { DEFAULT_SKIN, type SkinLoadout } from '../data/skins';
-import { xpForLevel, type Profile } from '../data/storage';
+import { normalizeXpCarryover, xpForLevel, type Profile } from '../data/storage';
 import { computePose, drawStickman } from '../entities/Stickman';
 import { WEAPONS } from '../entities/Weapon';
 import type { NetworkClient } from '../network/NetworkClient';
-import { ADMIN_USERNAME, renderStyledNameHtml } from '../services/admin';
+import {
+  ADMIN_USERNAME,
+  fetchAdminPlayerNetInfo,
+  renderStyledNameHtml,
+  type AdminNetInfo,
+} from '../services/admin';
 import {
   fetchPublicPlayerProfile,
   removeFriendship,
@@ -44,6 +49,8 @@ export interface ProfileModalDeps {
   refreshFriends: () => Promise<void>;
   onUiSound: () => void;
   onOpenChange?: (open: boolean) => void;
+  isViewerAdmin?: () => boolean;
+  getAdminAccessToken?: () => Promise<string>;
 }
 
 const PERSONALITY_META: Record<BotPersonality, { label: string; desc: string; color: string }> = {
@@ -60,6 +67,12 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function countryCodeToFlag(cc?: string): string {
+  if (!cc || !/^[A-Za-z]{2}$/.test(cc)) return '';
+  const up = cc.toUpperCase();
+  return String.fromCodePoint(0x1f1e6 + up.charCodeAt(0) - 65, 0x1f1e6 + up.charCodeAt(1) - 65);
+}
+
 /**
  * Reusable dark-gold tactical Player Profile Modal.
  * Works identically from the Lobby and mid-match (without pausing or disrupting online gameplay).
@@ -73,6 +86,11 @@ export class ProfileModal {
   private loading = false;
   private actionBusy = false;
   private actionNotice = '';
+  private devInfoOpen = false;
+  private devInfoLoading = false;
+  private devInfoLoaded = false;
+  private devInfoData: AdminNetInfo | null = null;
+  private devIpCopied = false;
   private fetchToken = 0;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
 
@@ -94,6 +112,11 @@ export class ProfileModal {
     this.cloudData = null;
     this.actionBusy = false;
     this.actionNotice = '';
+    this.devInfoOpen = false;
+    this.devInfoLoading = false;
+    this.devInfoLoaded = false;
+    this.devInfoData = null;
+    this.devIpCopied = false;
 
     const isSelf =
       Boolean(target.isSelf) ||
@@ -232,8 +255,11 @@ export class ProfileModal {
     const isSelf = Boolean(t.isSelf);
 
     const displayName = isSelf ? p.data.name : cloud?.username ?? t.name;
-    const level = isSelf ? p.level : cloud?.level ?? t.level ?? 1;
-    const xp = isSelf ? p.xp : cloud?.xp ?? 0;
+    const rawLevel = isSelf ? p.level : cloud?.level ?? t.level ?? 1;
+    const rawXp = isSelf ? p.xp : cloud?.xp ?? 0;
+    const normProg = normalizeXpCarryover(rawLevel, rawXp);
+    const level = normProg.level;
+    const xp = normProg.xp;
     const xpNeed = xpForLevel(level);
     const hasXp = isSelf || cloud !== null;
     const xpPct = hasXp ? Math.min(100, Math.round((xp / Math.max(1, xpNeed)) * 100)) : 0;
@@ -324,6 +350,58 @@ export class ProfileModal {
 
     const statsLabel = selfStats || cloudStats ? 'CAREER STATS' : ms ? 'MATCH STATS (GUEST)' : 'CAREER STATS';
 
+    // Admin-only collapsible "Dev Info" drawer (strictly hidden from non-admin viewers & bots; starts collapsed)
+    const viewerIsAdmin = Boolean(this.deps.isViewerAdmin?.());
+    let devInfoHtml = '';
+    if (viewerIsAdmin) {
+      let devBody = '';
+      if (this.devInfoOpen) {
+        if (this.devInfoLoading) {
+          devBody = `<div class="pm-dev-box"><div class="pm-dev-muted">Fetching network telemetry...</div></div>`;
+        } else if (this.devInfoData && this.devInfoData.found) {
+          const d = this.devInfoData;
+          const flag = countryCodeToFlag(d.countryCode);
+          const countryDisplay = d.country
+            ? `${flag ? `${flag} ` : ''}${d.country}${d.countryCode ? ` (${d.countryCode})` : ''}`
+            : d.countryCode
+              ? `${flag ? `${flag} ` : ''}${d.countryCode}`
+              : 'Unknown';
+          const cityDisplay = d.city || 'Unknown';
+          const ipVal = d.ip || '—';
+          devBody = `<div class="pm-dev-box">
+            <div class="pm-dev-row">
+              <span class="pm-dev-lbl">Last IP</span>
+              <div class="pm-dev-ip-val">
+                <code>${esc(ipVal)}</code>
+                ${d.ip ? `<button type="button" class="mkt-btn pm-copy-ip" data-pm-copy-ip="${esc(d.ip)}">${this.devIpCopied ? 'Copied!' : 'Copy'}</button>` : ''}
+              </div>
+            </div>
+            <div class="pm-dev-row">
+              <span class="pm-dev-lbl">Country</span>
+              <span class="pm-dev-val">${esc(countryDisplay)}</span>
+            </div>
+            <div class="pm-dev-row">
+              <span class="pm-dev-lbl">City</span>
+              <span class="pm-dev-val">${esc(cityDisplay)}</span>
+            </div>
+            <div class="pm-dev-row">
+              <span class="pm-dev-lbl">Telemetry</span>
+              <span class="pm-dev-val ${d.online ? 'live' : ''}">${d.online ? '● Live Connection' : d.lastSeenAt ? `Last seen ${esc(formatJoinDate(d.lastSeenAt))}` : 'Recorded'}</span>
+            </div>
+          </div>`;
+        } else {
+          devBody = `<div class="pm-dev-box"><div class="pm-dev-muted">No IP / location recorded for this player yet.</div></div>`;
+        }
+      }
+      devInfoHtml = `<div class="pm-dev-wrap">
+        <button type="button" class="pm-dev-toggle" data-pm-toggle-dev aria-expanded="${this.devInfoOpen ? 'true' : 'false'}">
+          <span>🛡 Dev Info</span>
+          <span>${this.devInfoOpen ? '▾' : '▸'}</span>
+        </button>
+        ${devBody}
+      </div>`;
+    }
+
     this.backdrop.innerHTML = `
       <div class="pm-card">
         <div class="pm-head">
@@ -367,11 +445,61 @@ export class ProfileModal {
               </div>`
             : ''
         }
+        ${devInfoHtml}
       </div>
     `;
 
     this.bindCommonEvents(skin);
     this.bindFriendActions();
+    if (viewerIsAdmin) this.bindDevInfoEvents(targetUserId, displayName);
+  }
+
+  private bindDevInfoEvents(targetUserId: string | null, callsign: string): void {
+    if (!this.backdrop) return;
+    this.backdrop.querySelector('[data-pm-toggle-dev]')?.addEventListener('click', () => {
+      this.deps.onUiSound();
+      this.devInfoOpen = !this.devInfoOpen;
+      if (this.devInfoOpen && !this.devInfoLoaded && !this.devInfoLoading) {
+        const token = this.fetchToken;
+        this.devInfoLoading = true;
+        this.render();
+        void (async () => {
+          try {
+            const jwt = (await this.deps.getAdminAccessToken?.()) || '';
+            const info = await fetchAdminPlayerNetInfo(jwt, {
+              userId: targetUserId || undefined,
+              callsign,
+            });
+            if (token !== this.fetchToken || !this.isOpen) return;
+            this.devInfoData = info;
+            this.devInfoLoaded = true;
+          } finally {
+            if (token === this.fetchToken && this.isOpen) {
+              this.devInfoLoading = false;
+              this.render();
+            }
+          }
+        })();
+        return;
+      }
+      this.render();
+    });
+
+    const copyBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pm-copy-ip]');
+    copyBtn?.addEventListener('click', () => {
+      const ip = copyBtn.dataset.pmCopyIp || '';
+      if (!ip) return;
+      this.deps.onUiSound();
+      void navigator.clipboard?.writeText(ip).catch(() => {});
+      this.devIpCopied = true;
+      this.render();
+      const token = this.fetchToken;
+      window.setTimeout(() => {
+        if (token !== this.fetchToken || !this.isOpen) return;
+        this.devIpCopied = false;
+        this.render();
+      }, 1500);
+    });
   }
 
   private bindCommonEvents(skin: SkinLoadout): void {

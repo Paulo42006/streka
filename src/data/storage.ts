@@ -105,26 +105,35 @@ const parseBotDifficulty = (v: unknown): BotDifficulty => {
   return 'normal';
 };
 
-/** Steadily increasing XP curve with no artificial max cap (Lv 1->2: 450, Lv 5->6: 1666, Lv 10->11: 3517). */
+/**
+ * Realistic, steadily increasing XP curve with no max cap:
+ * - Fast early levels (Lv 1->2: 220, Lv 5->6: 638)
+ * - Smooth mid-game ramp (Lv 10->11: 973, Lv 20->21: 1,563)
+ * - Achievable high levels (Lv 45->46: 2,897, Lv 60->61: 3,658)
+ */
 export function xpForLevel(level: number): number {
   const lv = Math.max(1, Math.floor(level));
-  return Math.round(450 + (lv - 1) * 220 + Math.pow(lv - 1, 1.45) * 45);
+  return Math.round(220 + (lv - 1) * 42 + Math.sqrt(lv - 1) * 125);
 }
 
-/** Strekas granted automatically on reaching `newLevel`. */
+/**
+ * Strekas-only level-up reward (no free crates), scaled against 150-Streka crates:
+ * Lv 2: 140, Lv 5: 175, Lv 10: 220, Lv 20: 295, Lv 45+: 450 (capped cleanly at 450).
+ */
 export function levelUpStrekasReward(newLevel: number): number {
-  return 120 + Math.max(1, Math.floor(newLevel)) * 20;
+  const lv = Math.max(1, Math.floor(newLevel));
+  return Math.min(450, Math.round((90 + Math.sqrt(lv) * 28 + lv * 4) / 5) * 5);
 }
 
-/** Free Contraband Crate milestone every 3 levels (Lv 3, 6, 9, 12, ...). */
-export function isFreeCrateMilestone(newLevel: number): boolean {
-  return newLevel >= 3 && newLevel % 3 === 0;
-}
-
-/** Next level >= currentLevel + 1 that awards a Free Crate. */
-export function nextFreeCrateLevel(currentLevel: number): number {
-  const lv = Math.max(1, Math.floor(currentLevel));
-  return Math.ceil((lv + 1) / 3) * 3;
+/** Safely carries over any excess XP (e.g. from older steeper curves) so `0 <= xp < xpForLevel(level)` without losing levels. */
+export function normalizeXpCarryover(level: number, xp: number): { level: number; xp: number } {
+  let lv = Math.max(1, Math.floor(Number.isFinite(level) ? level : 1));
+  let cur = Math.max(0, Math.floor(Number.isFinite(xp) ? xp : 0));
+  while (cur >= xpForLevel(lv)) {
+    cur -= xpForLevel(lv);
+    lv++;
+  }
+  return { level: lv, xp: cur };
 }
 
 export function defaultKitUsage(): Record<KitId, number> {
@@ -269,8 +278,9 @@ export class Profile {
       for (const id of merged.unlockedSkins) {
         if (!merged.skinCounts[id] || merged.skinCounts[id] < 1) merged.skinCounts[id] = 1;
       }
-      if (!merged.level || merged.level < 1) merged.level = 1;
-      if (typeof merged.xp !== 'number' || merged.xp < 0) merged.xp = 0;
+      const normProg = normalizeXpCarryover(merged.level || 1, typeof merged.xp === 'number' ? merged.xp : 0);
+      merged.level = normProg.level;
+      merged.xp = normProg.xp;
       merged.freeCrates = Math.max(0, Math.floor(Number(parsed.freeCrates ?? 0) || 0));
       merged.dailyMissions = normalizeDailyMissions(parsed.dailyMissions, merged.ownerUserId || merged.name || 'local');
       if (!Array.isArray(merged.marketListings)) merged.marketListings = [];
@@ -322,6 +332,9 @@ export class Profile {
         }>;
         if (typeof gp.level === 'number' && gp.level >= 1) this.data.level = Math.floor(gp.level);
         if (typeof gp.xp === 'number' && gp.xp >= 0) this.data.xp = Math.floor(gp.xp);
+        const normGuest = normalizeXpCarryover(this.data.level, this.data.xp);
+        this.data.level = normGuest.level;
+        this.data.xp = normGuest.xp;
         if (typeof gp.freeCrates === 'number' && gp.freeCrates >= 0) this.data.freeCrates = Math.floor(gp.freeCrates);
         if (typeof gp.coins === 'number' && gp.coins >= 0) this.data.coins = Math.floor(gp.coins);
         this.data.dailyMissions = normalizeDailyMissions(gp.dailyMissions, 'guest');
@@ -501,13 +514,14 @@ export class Profile {
       payload.dailyMissions ?? (sameUserCache ? cached.dailyMissions : undefined);
     const syncedMissions = normalizeDailyMissions(rawMissions, payload.userId);
 
+    const normAccount = normalizeXpCarryover(Math.max(1, payload.level || 1), Math.max(0, payload.xp || 0));
     this.data = {
       ...d,
       ownerUserId: payload.userId,
       name: payload.username,
       createdAt: payload.createdAt || d.createdAt,
-      level: Math.max(1, payload.level || 1),
-      xp: Math.max(0, payload.xp || 0),
+      level: normAccount.level,
+      xp: normAccount.xp,
       coins: Math.max(0, payload.coins ?? STARTING_STREKAS),
       freeCrates: keepFreeCrates,
       dailyMissions: syncedMissions,
@@ -713,7 +727,6 @@ export class Profile {
   addXp(n: number): LevelUpResult {
     let levelsGained = 0;
     let strekasAwarded = 0;
-    let freeCratesAwarded = 0;
     const reachedLevels: number[] = [];
     this.data.xp = Math.max(0, Math.round(this.data.xp + n));
     while (this.data.xp >= xpForLevel(this.data.level)) {
@@ -724,10 +737,6 @@ export class Profile {
       const rewardCoins = levelUpStrekasReward(this.data.level);
       this.data.coins += rewardCoins;
       strekasAwarded += rewardCoins;
-      if (isFreeCrateMilestone(this.data.level)) {
-        this.data.freeCrates = (this.data.freeCrates || 0) + 1;
-        freeCratesAwarded++;
-      }
     }
     if (this.isGuest) this.saveGuestProgression();
     else this.save();
@@ -735,7 +744,7 @@ export class Profile {
       levelsGained,
       newLevel: this.data.level,
       strekasAwarded,
-      freeCratesAwarded,
+      freeCratesAwarded: 0,
       reachedLevels,
     };
   }

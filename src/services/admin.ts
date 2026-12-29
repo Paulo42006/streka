@@ -56,6 +56,10 @@ export interface LiveRoomPlayerStat {
   ready?: boolean;
   spectator: boolean;
   ghost?: boolean;
+  ip?: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
 }
 
 export interface LiveRoomStat {
@@ -111,6 +115,10 @@ export interface SessionRow {
   startedAt: string;
   lastSeenAt: string;
   durationSeconds: number;
+  ip?: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
 }
 
 export interface AnalyticsSummary {
@@ -143,6 +151,20 @@ export interface AdminPlayerRecord {
   banned: boolean;
   banReason: string;
   createdAt: string;
+  ip?: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
+}
+
+export interface AdminNetInfo {
+  found: boolean;
+  online: boolean;
+  ip: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  lastSeenAt: string | null;
 }
 
 function rankCounts(items: string[], max = 4): { key: string; count: number }[] {
@@ -173,27 +195,64 @@ export async function fetchAdminAnalytics(): Promise<AnalyticsSummary> {
   const sb = getSupabase();
   if (!sb) throw new Error('Supabase is not configured.');
 
-  const { data, error } = await sb
-    .from('player_sessions')
-    .select('id, user_id, callsign, is_guest, source, mode, map, kit, started_at, last_seen_at, duration_seconds')
-    .order('started_at', { ascending: false })
-    .limit(400);
+  const [sessRes, netRes] = await Promise.all([
+    sb
+      .from('player_sessions')
+      .select('id, user_id, callsign, is_guest, source, mode, map, kit, started_at, last_seen_at, duration_seconds')
+      .order('started_at', { ascending: false })
+      .limit(400),
+    sb
+      .from('player_network_info')
+      .select('user_id, callsign, is_guest, last_ip, last_country, last_country_code, last_city, last_seen_at')
+      .order('last_seen_at', { ascending: false })
+      .limit(400),
+  ]);
 
-  if (error) throw new Error(error.message);
+  if (sessRes.error) throw new Error(sessRes.error.message);
 
-  const rows: SessionRow[] = ((data ?? []) as Record<string, unknown>[]).map((r) => ({
-    id: String(r.id),
-    userId: r.user_id ? String(r.user_id) : null,
-    callsign: String(r.callsign || 'Guest'),
-    isGuest: Boolean(r.is_guest),
-    source: r.source === 'itch' ? 'itch' : 'web',
-    mode: String(r.mode || ''),
-    map: String(r.map || ''),
-    kit: String(r.kit || ''),
-    startedAt: String(r.started_at || ''),
-    lastSeenAt: String(r.last_seen_at || ''),
-    durationSeconds: Math.max(0, Number(r.duration_seconds ?? 0)),
-  }));
+  // Build admin-only lookup maps from player_network_info (gracefully empty if migration not yet run)
+  const netByUser = new Map<string, { ip: string; country: string; countryCode: string; city: string }>();
+  const netByCallsign = new Map<string, { ip: string; country: string; countryCode: string; city: string }>();
+  if (!netRes.error && Array.isArray(netRes.data)) {
+    for (const nr of netRes.data as Record<string, unknown>[]) {
+      const entry = {
+        ip: String(nr.last_ip || ''),
+        country: String(nr.last_country || ''),
+        countryCode: String(nr.last_country_code || ''),
+        city: String(nr.last_city || ''),
+      };
+      if (nr.user_id && !netByUser.has(String(nr.user_id))) {
+        netByUser.set(String(nr.user_id), entry);
+      }
+      const cs = String(nr.callsign || '').trim().toLowerCase();
+      if (cs && !netByCallsign.has(cs)) {
+        netByCallsign.set(cs, entry);
+      }
+    }
+  }
+
+  const rows: SessionRow[] = ((sessRes.data ?? []) as Record<string, unknown>[]).map((r) => {
+    const uid = r.user_id ? String(r.user_id) : null;
+    const callsign = String(r.callsign || 'Guest');
+    const net = (uid ? netByUser.get(uid) : undefined) ?? netByCallsign.get(callsign.trim().toLowerCase());
+    return {
+      id: String(r.id),
+      userId: uid,
+      callsign,
+      isGuest: Boolean(r.is_guest),
+      source: r.source === 'itch' ? 'itch' : 'web',
+      mode: String(r.mode || ''),
+      map: String(r.map || ''),
+      kit: String(r.kit || ''),
+      startedAt: String(r.started_at || ''),
+      lastSeenAt: String(r.last_seen_at || ''),
+      durationSeconds: Math.max(0, Number(r.duration_seconds ?? 0)),
+      ip: net?.ip || '',
+      country: net?.country || '',
+      countryCode: net?.countryCode || '',
+      city: net?.city || '',
+    };
+  });
 
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
@@ -253,7 +312,82 @@ export async function adminListPlayers(search: string): Promise<AdminPlayerRecor
     banned: Boolean(r.banned),
     banReason: String(r.ban_reason || ''),
     createdAt: String(r.created_at || ''),
+    ip: String(r.last_ip || ''),
+    country: String(r.last_country || ''),
+    countryCode: String(r.last_country_code || ''),
+    city: String(r.last_city || ''),
   }));
+}
+
+/**
+ * Admin-only lookup of a player's latest IP/country/city (works for both accounts and guests).
+ * Checks live streka-server first (protected by verifyAdminToken), falling back to admin-only Supabase RPC.
+ */
+export async function fetchAdminPlayerNetInfo(
+  accessToken: string,
+  target: { userId?: string; callsign?: string },
+): Promise<AdminNetInfo> {
+  const empty: AdminNetInfo = {
+    found: false,
+    online: false,
+    ip: '',
+    country: '',
+    countryCode: '',
+    city: '',
+    lastSeenAt: null,
+  };
+  if (!accessToken) return empty;
+
+  // 1. Query streka-server admin endpoint (live socket -> in-memory history -> Supabase RPC)
+  try {
+    const qs = new URLSearchParams();
+    if (target.userId) qs.set('userId', target.userId);
+    if (target.callsign) qs.set('callsign', target.callsign);
+    const resp = await fetch(`${SERVER_URL.replace(/\/+$/, '')}/admin/net-info?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as Partial<AdminNetInfo>;
+      if (data?.found) {
+        return {
+          found: true,
+          online: Boolean(data.online),
+          ip: String(data.ip || ''),
+          country: String(data.country || ''),
+          countryCode: String(data.countryCode || ''),
+          city: String(data.city || ''),
+          lastSeenAt: data.lastSeenAt ? String(data.lastSeenAt) : null,
+        };
+      }
+    }
+  } catch {
+    /* fall through to direct Supabase RPC */
+  }
+
+  // 2. Fallback: direct admin-only Supabase SECURITY DEFINER RPC
+  const sb = getSupabase();
+  if (!sb) return empty;
+  try {
+    const { data, error } = await sb.rpc('admin_get_network_info', {
+      p_user_id: target.userId || null,
+      p_callsign: target.callsign || null,
+    });
+    if (!error && Array.isArray(data) && data.length > 0) {
+      const row = data[0] as Record<string, unknown>;
+      return {
+        found: true,
+        online: false,
+        ip: String(row.last_ip || ''),
+        country: String(row.last_country || ''),
+        countryCode: String(row.last_country_code || ''),
+        city: String(row.last_city || ''),
+        lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return empty;
 }
 
 export async function adminGiveCurrency(targetUserId: string, amount: number): Promise<number> {

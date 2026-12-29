@@ -1578,11 +1578,7 @@ export class HUD {
           <span class="total" style="display:inline-flex;align-items:center;gap:6px;">${strekasIconSvg(16)} TOTAL +${coins.total} STREKAS</span>
         </div>${
           coins.levelsGained && coins.levelsGained > 0
-            ? `<div class="end-levelup-banner">★ LEVEL UP! LV. ${coins.newLevel} &nbsp;•&nbsp; +${coins.levelUpStrekas ?? 0} STREKAS${
-                coins.levelUpFreeCrates && coins.levelUpFreeCrates > 0
-                  ? ` &nbsp;•&nbsp; +${coins.levelUpFreeCrates} FREE CRATE${coins.levelUpFreeCrates > 1 ? 'S' : ''} 🎁`
-                  : ''
-              }</div>`
+            ? `<div class="end-levelup-banner">★ LEVEL UP! LV. ${coins.newLevel} &nbsp;•&nbsp; +${coins.levelUpStrekas ?? 0} STREKAS</div>`
             : ''
         }${
           coins.invalidReason

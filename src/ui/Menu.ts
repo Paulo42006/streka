@@ -29,7 +29,7 @@ import {
 import { getMissionDef } from '../data/missions';
 import {
   CONTRABAND_CRATE_PRICE,
-  nextFreeCrateLevel,
+  levelUpStrekasReward,
   type LevelUpResult,
   type Profile,
 } from '../data/storage';
@@ -233,14 +233,10 @@ export class Menu {
     if (this.visible) this.render();
   }
 
-  /** Displays a crisp celebratory Level-Up notification banner in the Lobby. */
+  /** Displays a crisp celebratory Level-Up notification banner in the Lobby (Strekas-only). */
   showLevelUpToast(res: LevelUpResult): void {
     if (!res || res.levelsGained <= 0) return;
-    const parts = [`LV. ${res.newLevel}`, `+${res.strekasAwarded} STREKAS`];
-    if (res.freeCratesAwarded > 0) {
-      parts.push(`+${res.freeCratesAwarded} FREE CRATE${res.freeCratesAwarded > 1 ? 'S' : ''} 🎁`);
-    }
-    this.levelUpToast = parts.join('  •  ');
+    this.levelUpToast = `LV. ${res.newLevel}  •  +${res.strekasAwarded} STREKAS`;
     if (this.levelUpToastTimer) window.clearTimeout(this.levelUpToastTimer);
     this.levelUpToastTimer = window.setTimeout(() => {
       this.levelUpToast = '';
@@ -574,7 +570,7 @@ export class Menu {
   private buildRightProgressionAndMissionsHtml(xpPct: number): string {
     const p = this.profile;
     const dm = p.ensureDailyMissions();
-    const nextCrateLv = nextFreeCrateLevel(p.level);
+    const nextLvReward = levelUpStrekasReward(p.level + 1);
     let readyCount = 0;
     let claimedCount = 0;
 
@@ -629,9 +625,9 @@ export class Menu {
           ${
             p.freeCrates > 0
               ? `<button type="button" class="prog-free-crate-btn" data-act="goto-crates">🎁 ${p.freeCrates} Free Crate${p.freeCrates > 1 ? 's' : ''} Ready →</button>`
-              : `<span class="prog-milestone-hint">🎁 Free Crate at <b>Lv. ${nextCrateLv}</b></span>`
+              : `<span class="prog-milestone-hint">★ Lv. ${p.level + 1} Reward</span>`
           }
-          <span class="prog-next-rew">+${120 + (p.level + 1) * 20} S on Lv.${p.level + 1}</span>
+          <span class="prog-next-rew" style="color:#fde68a;font-weight:700;">+${nextLvReward} Strekas</span>
         </div>
       </div>
 

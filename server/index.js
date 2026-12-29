@@ -6,7 +6,8 @@ import { Server } from 'socket.io';
 const PORT = Number(process.env.PORT) || 3001;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const SUPABASE_KEY = (SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
 /** Supabase auth UUID of the single admin account (Paulo42006). Admin features fail closed when unset. */
 const ADMIN_USER_ID = (process.env.ADMIN_USER_ID || '').trim().toLowerCase();
 /** Optional TURN server config (e.g. Cloudflare Realtime TURN); never hardcode credentials. */
@@ -147,6 +148,11 @@ function buildAdminStats() {
         ready: Boolean(m.ready),
         spectator: Boolean(m.spectator),
         ghost: Boolean(m.ghost),
+        // Admin-only transient network metadata (never exposed outside verifyAdminToken)
+        ip: meta?.ip || '',
+        country: meta?.country || '',
+        countryCode: meta?.countryCode || '',
+        city: meta?.city || '',
       };
     }),
   }));
@@ -214,6 +220,99 @@ app.get('/admin/stats', async (req, res) => {
   }
   res.set('Cache-Control', 'no-store');
   res.json(buildAdminStats());
+});
+
+// Admin-only single-player last IP / geo lookup (live socket -> in-memory history -> Supabase player_network_info)
+app.get('/admin/net-info', async (req, res) => {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!(await verifyAdminToken(token))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const userId = String(req.query.userId || '').trim();
+  const callsign = String(req.query.callsign || '').trim();
+  const cleanLower = callsign.toLowerCase();
+  res.set('Cache-Control', 'no-store');
+
+  // 1. Check currently connected live sockets first
+  for (const sock of io.sockets.sockets.values()) {
+    const ident = socketIdentity.get(sock.id);
+    const meta = clientMeta.get(sock.id);
+    const room = sock.data.roomCode ? rooms.get(sock.data.roomCode) : null;
+    const member = room ? room.members.find((m) => m.socketId === sock.id) : null;
+    const liveName = (member?.name || ident?.username || meta?.callsign || '').trim();
+    const uidMatch = Boolean(userId && ident?.userId && ident.userId === userId);
+    const nameMatch = Boolean(cleanLower && liveName.toLowerCase() === cleanLower);
+    if (uidMatch || nameMatch) {
+      res.json({
+        found: true,
+        online: true,
+        userId: ident?.userId ?? null,
+        callsign: liveName || callsign,
+        isGuest: !ident,
+        ip: meta?.ip || '',
+        country: meta?.country || '',
+        countryCode: meta?.countryCode || '',
+        city: meta?.city || '',
+        lastSeenAt: new Date().toISOString(),
+      });
+      return;
+    }
+  }
+
+  // 2. Check server in-memory recent history
+  const memHit =
+    (userId && lastSeenNetInfo.get(`user:${userId}`)) ||
+    (cleanLower && lastSeenNetInfo.get(`guest:${cleanLower}`)) ||
+    (cleanLower &&
+      [...lastSeenNetInfo.values()].find((v) => v.callsign.toLowerCase() === cleanLower)) ||
+    null;
+  if (memHit) {
+    res.json({ found: true, online: false, ...memHit });
+    return;
+  }
+
+  // 3. Fallback to persistent Supabase table (using verified Admin JWT via RPC or service role)
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/admin_get_network_info`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          p_user_id: userId || null,
+          p_callsign: callsign || null,
+        }),
+      });
+      if (resp.ok) {
+        const rows = await resp.json();
+        const row = Array.isArray(rows) ? rows[0] : null;
+        if (row) {
+          res.json({
+            found: true,
+            online: false,
+            userId: row.user_id || null,
+            callsign: row.callsign || callsign,
+            isGuest: Boolean(row.is_guest),
+            ip: row.last_ip || '',
+            country: row.last_country || '',
+            countryCode: row.last_country_code || '',
+            city: row.last_city || '',
+            lastSeenAt: row.last_seen_at || null,
+          });
+          return;
+        }
+      }
+    } catch {
+      /* fail closed/empty */
+    }
+  }
+
+  res.json({ found: false, online: false });
 });
 
 app.get('/rooms/public', (_req, res) => {
@@ -296,9 +395,75 @@ const socketIdentity = new Map();
  */
 const clientMeta = new Map();
 
-/** In-memory IP -> approximate geo cache (12h TTL, max 500 entries, never persisted to disk/DB). */
+/** In-memory IP -> approximate geo cache (12h TTL, max 500 entries). */
 const IP_GEO_TTL_MS = 12 * 60 * 60 * 1000;
 const ipGeoCache = new Map();
+/**
+ * In-memory recent network telemetry cache (survives disconnects; backed by Supabase
+ * `public.player_network_info` when SUPABASE_SERVICE_ROLE_KEY is configured).
+ */
+const lastSeenNetInfo = new Map();
+
+/**
+ * Persists only the latest IP/country/city for an account or guest in memory and
+ * (non-blocking) to Supabase `public.player_network_info` via SUPABASE_SERVICE_ROLE_KEY.
+ */
+function persistSocketNetInfo(socketId) {
+  const meta = clientMeta.get(socketId);
+  if (!meta || !meta.ip) return;
+  const ident = socketIdentity.get(socketId);
+  const userId = ident?.userId ?? null;
+  const isGuest = !userId;
+  const callsign = String(ident?.username || meta.callsign || '').trim().slice(0, 24);
+  if (!userId && !callsign) return;
+
+  const identityKey = userId ? `user:${userId}` : `guest:${callsign.toLowerCase()}`;
+  const nowIso = new Date().toISOString();
+  const record = {
+    identityKey,
+    userId,
+    callsign: callsign || 'Guest',
+    isGuest,
+    ip: meta.ip,
+    country: meta.country || '',
+    countryCode: meta.countryCode || '',
+    city: meta.city || '',
+    lastSeenAt: nowIso,
+  };
+
+  if (lastSeenNetInfo.size >= 800 && !lastSeenNetInfo.has(identityKey)) {
+    const oldest = lastSeenNetInfo.keys().next().value;
+    if (oldest) lastSeenNetInfo.delete(oldest);
+  }
+  lastSeenNetInfo.set(identityKey, record);
+
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+  const dedupSig = `${identityKey}|${record.callsign}|${record.ip}|${record.countryCode}|${record.city}`;
+  if (meta.lastPersistedSig === dedupSig && Date.now() - (meta.lastPersistedAt || 0) < 60_000) return;
+  meta.lastPersistedSig = dedupSig;
+  meta.lastPersistedAt = Date.now();
+
+  void fetch(`${SUPABASE_URL}/rest/v1/player_network_info?on_conflict=identity_key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      Prefer: 'resolution=merge-duplicates,return=minimal',
+    },
+    body: JSON.stringify({
+      identity_key: identityKey,
+      user_id: userId,
+      callsign: record.callsign,
+      is_guest: isGuest,
+      last_ip: record.ip,
+      last_country: record.country,
+      last_country_code: record.countryCode,
+      last_city: record.city,
+      last_seen_at: nowIso,
+    }),
+  }).catch(() => {});
+}
 
 function extractClientIp(socket) {
   const headers = socket?.handshake?.headers || {};
@@ -670,6 +835,7 @@ io.on('connection', (socket) => {
       cur.country = geo.country;
       cur.countryCode = geo.countryCode || cur.countryCode;
       cur.city = geo.city;
+      persistSocketNetInfo(socket.id);
     });
   }
 
@@ -700,6 +866,7 @@ io.on('connection', (socket) => {
     if (typeof payload?.ping === 'number' && payload.ping > 0) {
       meta.ping = Math.max(0, Math.min(5000, Math.round(payload.ping)));
     }
+    persistSocketNetInfo(socket.id);
   });
 
   // --------------------------------------------------------------------------
@@ -728,6 +895,7 @@ io.on('connection', (socket) => {
       if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
       if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
     }
+    persistSocketNetInfo(socket.id);
     const activeRoom = rooms.get(socket.data.roomCode);
     if (activeRoom && !activeRoom.isHiddenSolo) {
       const m = activeRoom.members.find((x) => x.socketId === socket.id);

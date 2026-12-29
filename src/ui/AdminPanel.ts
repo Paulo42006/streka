@@ -210,7 +210,18 @@ export class AdminPanel {
         if (!token) throw new Error('Missing Supabase access token.');
         this.liveStats = await fetchLiveServerStats(token);
       } else {
-        this.players = await adminListPlayers(this.playerSearch);
+        const [playersRes, liveRes] = await Promise.allSettled([
+          adminListPlayers(this.playerSearch),
+          token ? fetchLiveServerStats(token) : Promise.reject(new Error('Missing JWT')),
+        ]);
+        if (playersRes.status === 'fulfilled') {
+          this.players = playersRes.value;
+        } else {
+          throw playersRes.reason;
+        }
+        if (liveRes.status === 'fulfilled') {
+          this.liveStats = liveRes.value;
+        }
       }
     } catch (err) {
       this.statusErr = true;
@@ -313,20 +324,38 @@ export class AdminPanel {
       </div>`;
     };
 
+    const liveClients = live?.connectedClients ?? [];
+    const findLiveNet = (uid: string | null, callsign: string) => {
+      const lower = callsign.trim().toLowerCase();
+      return liveClients.find(
+        (c) => (uid && c.userId && c.userId === uid) || (lower && c.callsign.trim().toLowerCase() === lower),
+      );
+    };
+
     const rowsHtml =
       !a || a.recentSessions.length === 0
-        ? `<tr><td colspan="6" class="dev-empty-cell">No non-admin sessions logged yet (Paulo42006 is excluded from tracking).</td></tr>`
+        ? `<tr><td colspan="8" class="dev-empty-cell">No non-admin sessions logged yet (Paulo42006 is excluded from tracking).</td></tr>`
         : a.recentSessions
-            .map(
-              (r) => `<tr>
+            .map((r) => {
+              const liveMatch = findLiveNet(r.userId, r.callsign);
+              const ip = liveMatch?.ip || r.ip || '';
+              const loc = fmtGeoLocation({
+                city: liveMatch?.city || r.city,
+                country: liveMatch?.country || r.country,
+                countryCode: liveMatch?.countryCode || r.countryCode,
+              });
+              const locShort = ip || loc.short !== 'Unknown' ? loc.short : '—';
+              return `<tr>
                 <td><b class="clickable-name" data-dev-prof-name="${esc(r.callsign)}" data-dev-prof-uid="${esc(r.userId ?? '')}" data-dev-prof-status="${r.isGuest ? 'GUEST' : ''}" title="View Profile">${esc(r.callsign)}</b></td>
                 <td><span class="dev-tag ${r.isGuest ? 'guest' : 'acct'}">${r.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
                 <td><span class="dev-tag">${r.source.toUpperCase()}</span></td>
+                <td class="dev-loc-cell" title="${esc(loc.full)}">${esc(locShort)}</td>
+                <td class="mono dev-ip-cell" title="${esc(ip || '—')}">${esc(ip || '—')}</td>
                 <td class="mono">${esc((r.mode || '—').toUpperCase())} • ${esc(r.map || '—')} • ${esc(r.kit || '—')}</td>
                 <td class="mono">${fmtDur(r.durationSeconds)}</td>
                 <td class="mono">${fmtAgo(r.lastSeenAt)}</td>
-              </tr>`,
-            )
+              </tr>`;
+            })
             .join('');
 
     return `
@@ -352,6 +381,8 @@ export class AdminPanel {
               <th>Callsign</th>
               <th>Type</th>
               <th>Source</th>
+              <th>Location</th>
+              <th>IP</th>
               <th>Mode / Map / Kit</th>
               <th>Playtime</th>
               <th>Last Seen</th>
@@ -409,6 +440,8 @@ export class AdminPanel {
               const pRows = rm.players
                 .map((pl) => {
                   const isSelf = pl.socketId === mySid;
+                  const plLoc = fmtGeoLocation(pl);
+                  const plIp = pl.ip || '—';
                   return `<tr class="${pl.isAdmin ? 'dev-row-admin' : ''}">
                     <td>
                       <span class="clickable-name" data-dev-prof-name="${esc(pl.callsign)}" data-dev-prof-uid="${esc(pl.userId ?? '')}" data-dev-prof-lv="${pl.level}" data-dev-prof-admin="${pl.isAdmin ? '1' : '0'}" data-dev-prof-status="${rm.inMatch ? `IN MATCH • ${rm.mode.toUpperCase()}` : 'IN ROOM'}" title="View Profile">${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}</span>
@@ -418,6 +451,8 @@ export class AdminPanel {
                       ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
                     </td>
                     <td><span class="dev-tag ${pl.isGuest ? 'guest' : 'acct'}">${pl.isGuest ? 'GUEST' : 'ACCT'}</span></td>
+                    <td class="dev-loc-cell" title="${esc(plLoc.full)}">${esc(plLoc.short)}</td>
+                    <td class="mono dev-ip-cell" title="${esc(plIp)}">${esc(plIp)}</td>
                     <td class="mono">${esc(pl.kit.toUpperCase())}</td>
                     <td class="mono">${pl.hp !== null ? `${pl.hp} HP` : '—'}</td>
                     <td class="mono">${pl.kills}</td>
@@ -479,6 +514,8 @@ export class AdminPanel {
                     <tr>
                       <th>Player</th>
                       <th>Auth</th>
+                      <th>Location</th>
+                      <th>IP</th>
                       <th>Kit</th>
                       <th>HP</th>
                       <th>Kills</th>
@@ -595,6 +632,7 @@ export class AdminPanel {
   private renderPlayersHtml(): string {
     const totalSkins = SKIN_ITEMS.length;
     const totalKits = KITS.length;
+    const liveClients = this.liveStats?.connectedClients ?? [];
 
     const listHtml =
       this.players.length === 0
@@ -602,13 +640,26 @@ export class AdminPanel {
         : this.players
             .map((u) => {
               const reasonVal = this.banReasonDraft[u.userId] ?? u.banReason ?? '';
+              const liveMatch = liveClients.find((c) => c.userId === u.userId);
+              const ip = liveMatch?.ip || u.ip || '';
+              const loc = fmtGeoLocation({
+                city: liveMatch?.city || u.city,
+                country: liveMatch?.country || u.country,
+                countryCode: liveMatch?.countryCode || u.countryCode,
+              });
+              const netDisplay =
+                ip || loc.short !== 'Unknown'
+                  ? `<span class="dev-player-net" title="${esc(`${loc.full}${ip ? ` • ${ip}` : ''}`)}">${esc(loc.short)}${ip ? ` • <span class="mono">${esc(ip)}</span>` : ''}</span>`
+                  : `<span class="dev-player-net muted">Location/IP: —</span>`;
               return `<div class="dev-player-card ${u.banned ? 'banned' : ''}" data-uid="${esc(u.userId)}">
                 <div class="dev-player-top">
                   <div>
                     <span class="dev-player-name clickable-name" data-dev-prof-name="${esc(u.username)}" data-dev-prof-uid="${esc(u.userId)}" data-dev-prof-lv="${u.level}" title="View Profile">${esc(u.username)}</span>
                     <span class="dev-tag acct">Lv. ${u.level} (${u.xp} XP)</span>
+                    ${liveMatch ? '<span class="dev-tag live">ONLINE</span>' : ''}
                     ${u.banned ? `<span class="dev-tag danger">BANNED${u.banReason ? `: ${esc(u.banReason)}` : ''}</span>` : ''}
                     <span class="dev-room-meta">Kills ${u.kills} • Wins ${u.wins} • Skins ${u.unlockedSkins.length}/${totalSkins} • Kits ${u.unlockedKits.length}/${totalKits} • Seen ${fmtAgo(u.lastSeen)}</span>
+                    ${netDisplay}
                   </div>
                   <div class="dev-streka-readout">${strekasIconSvg(15)} <b>${u.strekas.toLocaleString()}</b></div>
                 </div>

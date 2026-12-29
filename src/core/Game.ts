@@ -421,6 +421,8 @@ export class Game {
       onOpenChange: () => {
         this.syncInteractiveUiState();
       },
+      isViewerAdmin: () => this.menu.isAdmin(),
+      getAdminAccessToken: () => this.menu.getFreshAccessToken(),
     });
 
     this.tracker = new SessionTracker(this.profile);
@@ -2643,10 +2645,9 @@ export class Game {
       levelUpFreeCrates = xpRes.freeCratesAwarded;
       if (xpRes.levelsGained > 0) {
         this.menu.showLevelUpToast(xpRes);
-        const crateTag = xpRes.freeCratesAwarded > 0 ? ` • +${xpRes.freeCratesAwarded} FREE CRATE` : '';
         this.hud.pushCallout(
           `LEVEL UP! LV. ${xpRes.newLevel}`,
-          `+${xpRes.strekasAwarded} STREKAS${crateTag}`,
+          `+${xpRes.strekasAwarded} STREKAS`,
           '#f5b942',
         );
       }
