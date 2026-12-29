@@ -351,7 +351,7 @@ const io = new Server(httpServer, {
  *   name: string;
  *   level: number;
  *   kit: string;
- *   skin: { color: string; head: string; visor: string; weapon: string };
+ *   skin: { color: string; head: string; visor: string; weapon: string; backGear?: string };
  *   ready: boolean;
  * }} RoomMember
  *
@@ -386,7 +386,7 @@ const socketIdentity = new Map();
  *   ping: number;
  *   level: number;
  *   kit: string;
- *   skin: { color: string; head: string; visor: string; weapon: string };
+ *   skin: { color: string; head: string; visor: string; weapon: string; backGear?: string };
  *   ip: string;
  *   country: string;
  *   countryCode: string;
@@ -694,7 +694,7 @@ function sanitizeMember(socket, payload, fallbackName, defaultReady = true) {
     name: String(payload?.name || fallbackName || 'Player_1').slice(0, 14),
     level: Math.max(1, Number(payload?.level) || 1),
     kit: String(payload?.kit || 'assault'),
-    skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+    skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
     ready: Boolean(defaultReady),
     joinedAt: Date.now(),
     joinOrder: nextJoinOrder++,
@@ -819,7 +819,7 @@ io.on('connection', (socket) => {
     ping: 0,
     level: 1,
     kit: 'assault',
-    skin: { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+    skin: { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
     ip: clientIp,
     country: '',
     countryCode: cfCountry,
@@ -990,7 +990,7 @@ io.on('connection', (socket) => {
       name: String(payload?.name || 'Player_1').slice(0, 14),
       level: Math.max(1, Number(payload?.level) || 1),
       kit: String(payload?.kit || 'assault'),
-      skin: payload?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
+      skin: payload?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
       ready: true,
       joinedAt: Date.now(),
       joinOrder: nextJoinOrder++,
@@ -1071,7 +1071,7 @@ io.on('connection', (socket) => {
       name: String(payload?.name || 'Player_1').slice(0, 14),
       level: Math.max(1, Number(payload?.level) || 1),
       kit: String(payload?.kit || 'assault'),
-      skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+      skin: payload?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
       ready: autoSpawnNow ? true : false,
       spectator: autoSpawnNow ? false : wantSpectate || room.inMatch,
       liveSpawn: autoSpawnNow,
@@ -1145,7 +1145,7 @@ io.on('connection', (socket) => {
       name: String(payload?.name || meta?.callsign || 'Player_1').slice(0, 14),
       level: Math.max(1, Number(payload?.level) || meta?.level || 1),
       kit: String(payload?.kit || meta?.kit || 'assault'),
-      skin: payload?.skin || meta?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default' },
+      skin: payload?.skin || meta?.skin || { color: '#ff3b47', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
       ready: true,
       joinedAt: Date.now(),
       joinOrder: nextJoinOrder++,
@@ -1558,7 +1558,7 @@ io.on('connection', (socket) => {
       name: String(realName).slice(0, 14),
       level: realLevel,
       kit: String(prev?.kit || meta?.kit || 'assault'),
-      skin: prev?.skin || meta?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default' },
+      skin: prev?.skin || meta?.skin || { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
       ready: dest.inMatch ? true : false,
       spectator: false,
       liveSpawn: false,

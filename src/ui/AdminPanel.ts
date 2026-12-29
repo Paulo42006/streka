@@ -1117,6 +1117,7 @@ export class AdminPanel {
         { cat: 'head', label: 'Hats & Masks' },
         { cat: 'visor', label: 'Visors & Optics' },
         { cat: 'weapon', label: 'Weapon Finishes' },
+        { cat: 'back', label: 'Back / Neck Gear' },
       ];
       contentHtml = groups
         .map((g) => {

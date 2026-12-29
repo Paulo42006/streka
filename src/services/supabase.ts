@@ -865,6 +865,7 @@ export async function fetchPublicPlayerProfile(opts: {
     head: (eqRaw.head as SkinLoadout['head']) ?? DEFAULT_SKIN.head,
     visor: (eqRaw.visor as SkinLoadout['visor']) ?? DEFAULT_SKIN.visor,
     weapon: typeof eqRaw.weapon === 'string' ? eqRaw.weapon : DEFAULT_SKIN.weapon,
+    backGear: (eqRaw.backGear as SkinLoadout['backGear']) ?? 'none',
   };
   const selectedKit = normalizeKitId(profRow.selected_kit);
 

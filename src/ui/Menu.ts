@@ -20,10 +20,16 @@ import {
   RARITY_META,
   SKIN_ITEMS,
   getSkinById,
+  isAnimatedRainbowValue,
   isFullFaceMask,
+  isMythicValue,
+  resolveSkinColor,
+  skinSwatchStyle,
+  type BackGear,
   type HeadGear,
   type Rarity,
   type SkinCategory,
+  type SkinLoadout,
   type VisorGear,
 } from '../data/skins';
 import { getMissionDef } from '../data/missions';
@@ -33,6 +39,7 @@ import {
   type LevelUpResult,
   type Profile,
 } from '../data/storage';
+import { BackGearSim } from '../entities/BackGear';
 import { computePose, drawBlondeBackHair, drawStickman, drawStickmanMask } from '../entities/Stickman';
 import { WEAPONS, drawWeaponIcon } from '../entities/Weapon';
 import { CTF_MAPS, MAP_LIST, PLAYABLE_MAPS } from '../maps/MapBase';
@@ -102,6 +109,8 @@ export class Menu {
   private pendingSpectateRoom: OnlineRoom | null = null;
   private previewRaf = 0;
   private previewT = 0;
+  private previewBackSim = new BackGearSim();
+  private marketPreviewSkinId: string | null = null;
 
   // CS-style horizontal crate roulette & reveal state
   private openingCrate = false;
@@ -564,7 +573,7 @@ export class Menu {
     if (dmEl && prevDmScroll > 0) dmEl.scrollTop = prevDmScroll;
 
     cancelAnimationFrame(this.previewRaf);
-    if (this.tab === 'collection' || this.tab === 'profile') this.startSkinPreview();
+    if (this.tab === 'collection' || this.tab === 'market' || this.tab === 'profile') this.startSkinPreview();
   }
 
   private buildRightProgressionAndMissionsHtml(xpPct: number): string {
@@ -675,18 +684,22 @@ export class Menu {
   private ensureIdleRouletteItems(): void {
     if (this.rouletteItems.length === ROULETTE_TOTAL_CARDS) return;
     const showcaseIds = [
+      'h_maduro',
       'h_trump',
-      'h_troll',
+      'b_royalcape',
+      'b_voidscarf',
+      'h_crown',
+      'w_voidsov',
+      'c_amethyst',
+      'h_oni',
+      'b_vampire',
+      'b_holowings',
       'h_blonde',
-      'h_ghostface',
       'c_prism',
       'w_prism',
       'v_rainbow',
-      'h_crown',
-      'w_gold',
-      'c_violet',
-      'h_helmet',
-      'c_cyan',
+      'h_ghostface',
+      'h_troll',
     ];
     this.rouletteItems = [];
     for (let i = 0; i < ROULETTE_TOTAL_CARDS; i++) {
@@ -707,6 +720,18 @@ export class Menu {
     }
   }
 
+  private rarityTextClass(r: Rarity): string {
+    return r === 'mythic' ? 'rarity-mythic-text' : r === 'legendary' ? 'rarity-legendary-text' : '';
+  }
+
+  private rarityCardClass(r: Rarity): string {
+    return r === 'mythic' ? 'rarity-mythic' : r === 'legendary' ? 'rarity-legendary' : '';
+  }
+
+  private rarityPrefix(r: Rarity): string {
+    return r === 'mythic' ? '<span class="mythic-crown-ic" aria-hidden="true">♛</span>' : '';
+  }
+
   private buildCratesHtml(): string {
     this.ensureIdleRouletteItems();
     const freeCount = this.profile.freeCrates;
@@ -718,20 +743,25 @@ export class Menu {
       .map((drop, idx) => {
         const meta = RARITY_META[drop.rarity];
         const isLeg = drop.rarity === 'legendary';
+        const isMyth = drop.rarity === 'mythic';
         const isWin = settledWinner && idx === ROULETTE_WIN_INDEX;
         const subTag =
           drop.kind === 'skin'
             ? drop.item.category === 'head' && isFullFaceMask(drop.item.value)
               ? 'MASK'
-              : drop.item.category.toUpperCase()
+              : drop.item.category === 'back'
+                ? 'BACK'
+                : drop.item.category.toUpperCase()
             : drop.kind === 'coins'
               ? 'STREKAS'
               : drop.kind.toUpperCase();
+        const topBarClass = isMyth ? 'mythic-bar' : isLeg ? 'rainbow-bar' : '';
+        const textCls = this.rarityTextClass(drop.rarity);
         return `<div class="roulette-card rarity-${drop.rarity} ${isWin ? 'winner' : ''}" data-ridx="${idx}" style="--rar-col:${meta.color};--rar-bg:${meta.bg};">
-          <div class="rcard-top ${isLeg ? 'rainbow-bar' : ''}" style="${isLeg ? '' : `background:${meta.color}`}"></div>
+          <div class="rcard-top ${topBarClass}" style="${topBarClass ? '' : `background:${meta.color}`}"></div>
           <canvas class="rcard-canvas" data-rcanvas="${idx}" width="88" height="56"></canvas>
-          <div class="rcard-name ${isLeg ? 'rarity-legendary-text' : ''}">${escapeAttr(drop.kind === 'skin' ? drop.item.name : drop.label)}</div>
-          <div class="rcard-sub" style="color:${meta.color}">${meta.label} • ${subTag}</div>
+          <div class="rcard-name ${textCls}">${isMyth ? '♛ ' : ''}${escapeAttr(drop.kind === 'skin' ? drop.item.name : drop.label)}</div>
+          <div class="rcard-sub ${textCls}" style="${textCls ? '' : `color:${meta.color}`}">${isMyth ? '♛ ' : ''}${meta.label} • ${subTag}</div>
         </div>`;
       })
       .join('');
@@ -739,17 +769,18 @@ export class Menu {
     let revealHtml = '';
     if (this.lastDrop && !this.openingCrate) {
       const meta = RARITY_META[this.lastDrop.rarity];
-      const nameClass = this.lastDrop.rarity === 'legendary' ? 'rarity-legendary-text' : '';
+      const isMyth = this.lastDrop.rarity === 'mythic';
+      const nameClass = this.rarityTextClass(this.lastDrop.rarity);
       const equipBtn =
         this.lastDrop.kind === 'skin'
           ? `<button class="mkt-btn buy" data-equip="${this.lastDrop.item.id}" style="margin-left:10px;">${this.profile.isEquipped(this.lastDrop.item) ? 'Equipped ★' : 'Equip Now'}</button>`
           : this.lastDrop.kind === 'kit'
             ? `<button class="mkt-btn buy" data-equip-kit="${this.lastDrop.kitId}" style="margin-left:10px;">Select Kit</button>`
             : '';
-      revealHtml = `<div class="crate-reveal rarity-pulse-${this.lastDrop.rarity}" style="--rar-col:${meta.color};border-color:${meta.color};background:${meta.bg}">
+      revealHtml = `<div class="crate-reveal rarity-pulse-${this.lastDrop.rarity} ${this.rarityCardClass(this.lastDrop.rarity)}" style="--rar-col:${meta.color};border-color:${meta.color};background:${meta.bg}">
         <div class="crate-reveal-main">
           <div>
-            <div style="font-size:10.5px;font-weight:700;letter-spacing:0.15em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${meta.label} Unboxed</div>
+            <div style="font-size:10.5px;font-weight:700;letter-spacing:0.15em;text-transform:uppercase;color:${meta.color}" class="${nameClass}">${isMyth ? '♛ ' : ''}${meta.label} Unboxed</div>
             <div style="font-size:18px;font-weight:700;margin-top:1px;" class="${nameClass}">${escapeAttr(this.lastDrop.label)}</div>
             ${
               this.lastDrop.kind === 'skin' && !this.lastDrop.isNew
@@ -772,13 +803,14 @@ export class Menu {
       <div class="crate-head-row">
         <div>
           <div class="crate-head-title">CONTRABAND SUPPLY CASE</div>
-          <div class="crate-head-sub">Masks, Stickman &amp; Weapon Finishes, Strekas, XP Boosts &amp; Locked Kits</div>
+          <div class="crate-head-sub">Masks, Back Gear, Stickman &amp; Weapon Finishes, Strekas, XP Boosts &amp; Locked Kits</div>
         </div>
         <div class="crate-odds">
-          <span style="color:#4ade80">Common 60%</span>
+          <span style="color:#4ade80">Common 58%</span>
           <span style="color:#3b82f6">Rare 25%</span>
-          <span style="color:#a855f7">Epic 12%</span>
-          <span class="rarity-legendary-text">Legendary 3%</span>
+          <span style="color:#ec4899">Epic 12%</span>
+          <span class="rarity-legendary-text">Legendary 3.5%</span>
+          <span class="rarity-mythic-text">♛ Mythic 1.5%</span>
         </div>
       </div>
 
@@ -815,22 +847,32 @@ export class Menu {
 
   private buildCollectionHtml(): string {
     const p = this.profile;
-    const section = (cat: SkinCategory, title: string) => {
+    const section = (cat: SkinCategory, title: string, includeBackNone = false) => {
       const items = SKIN_ITEMS.filter((s) => s.category === cat);
       const ownedCat = items.filter((s) => p.hasSkin(s.id)).length;
+      const noneActive = (p.data.equipped.backGear ?? 'none') === 'none';
+      const noneCard = includeBackNone
+        ? `<button class="collection-card owned ${noneActive ? 'active' : ''}" style="--rar-col:#94a3b8;--rar-bg:rgba(148,163,184,0.10);border-left-color:#94a3b8" data-unequip-back="true" title="Unequip Back / Neck Gear">
+            <span>None</span>
+            ${noneActive ? '<span class="col-tag eq">★</span>' : '<span class="col-tag own">✓</span>'}
+          </button>`
+        : '';
       const cards = items
         .map((item) => {
           const owned = p.hasSkin(item.id);
           const count = p.skinCount(item.id);
           const active = p.isEquipped(item);
           const meta = RARITY_META[item.rarity];
-          const isLeg = item.rarity === 'legendary';
+          const textCls = this.rarityTextClass(item.rarity);
+          const cardCls = this.rarityCardClass(item.rarity);
           const isMask = cat === 'head' && isFullFaceMask(item.value);
+          const isRain = isAnimatedRainbowValue(item.value);
+          const isMyth = isMythicValue(item.value);
           const swatch =
-            cat === 'color' || cat === 'weapon' || item.value === 'rainbow_visor'
-              ? `<span class="swatch ${item.value === 'rainbow' || item.value === 'rainbow_visor' ? 'rainbow' : ''}" style="${item.value === 'rainbow' || item.value === 'rainbow_visor' ? '' : `background:${item.value === 'default' ? '#2c323b' : item.value}`}"></span>`
+            cat === 'color' || cat === 'weapon' || isRain
+              ? `<span class="swatch ${isRain ? 'rainbow' : isMyth ? 'mythic' : ''}" style="${isRain ? '' : skinSwatchStyle(item.value)}"></span>`
               : isMask
-                ? `<span class="mask-mini-tag">MASK</span>`
+                ? `<span class="mask-mini-tag ${item.rarity === 'mythic' ? 'mythic' : ''}">MASK</span>`
                 : '';
           const tag = active
             ? '<span class="col-tag eq">★</span>'
@@ -839,19 +881,24 @@ export class Menu {
                 ? `<span class="col-tag dup">×${count}</span>`
                 : '<span class="col-tag own">✓</span>'
               : '<span class="col-tag lck">🔒</span>';
-          return `<button class="collection-card ${owned ? 'owned' : 'locked'} ${active ? 'active' : ''}" style="--rar-col:${meta.color};--rar-bg:${meta.bg};border-left-color:${meta.color}" data-equip="${item.id}" title="${meta.label}${owned ? ' • Click to equip' : ' • Unlock in Contraband Crates or Black Market'}">
-            ${swatch}
-            <span class="${isLeg ? 'rarity-legendary-text' : ''}">${item.name}</span>
+          return `<button class="collection-card ${owned ? 'owned' : 'locked'} ${active ? 'active' : ''} ${cardCls}" style="--rar-col:${meta.color};--rar-bg:${meta.bg};border-left-color:${meta.color}" data-equip="${item.id}" title="${meta.label}${owned ? ' • Click to equip' : ' • Unlock in Contraband Crates or Black Market'}">
+            ${this.rarityPrefix(item.rarity)}${swatch}
+            <span class="${textCls}">${item.name}</span>
             ${tag}
           </button>`;
         })
         .join('');
-      return `<div><div class="skin-cat-title"><span>${title}</span><span class="skin-cat-count">${ownedCat}/${items.length}</span></div><div class="skin-chips">${cards}</div></div>`;
+      return `<div class="skin-cat-block"><div class="skin-cat-title"><span>${title}</span><span class="skin-cat-count">${ownedCat}/${items.length}</span></div><div class="skin-chips">${noneCard}${cards}</div></div>`;
     };
 
     const ownedTotal = SKIN_ITEMS.filter((s) => p.hasSkin(s.id)).length;
     const eqHead = SKIN_ITEMS.find((s) => s.category === 'head' && s.value === p.data.equipped.head)?.name ?? 'Bare';
     const eqVisor = SKIN_ITEMS.find((s) => s.category === 'visor' && s.value === p.data.equipped.visor)?.name ?? 'None';
+    const eqBackVal = p.data.equipped.backGear ?? 'none';
+    const eqBack =
+      eqBackVal === 'none'
+        ? 'None'
+        : SKIN_ITEMS.find((s) => s.category === 'back' && s.value === eqBackVal)?.name ?? 'None';
     return `<div class="skin-layout">
       <div class="skin-preview-box">
         <canvas id="skinPreview" width="132" height="172"></canvas>
@@ -859,6 +906,7 @@ export class Menu {
         <div class="skin-equipped-mini">
           <span>Head: <b>${escapeAttr(eqHead)}</b></span>
           <span>Optic: <b>${escapeAttr(eqVisor)}</b></span>
+          <span>Back: <b>${escapeAttr(eqBack)}</b></span>
         </div>
       </div>
       <div class="skin-lists">
@@ -866,6 +914,7 @@ export class Menu {
         ${section('head', 'Head Gear & Masks')}
         ${section('visor', 'Optics / Visor')}
         ${section('weapon', 'Weapon Finish')}
+        ${section('back', 'Back / Neck Gear', true)}
       </div>
     </div>`;
   }
@@ -885,9 +934,11 @@ export class Menu {
           if (!item) return '';
           const meta = RARITY_META[item.rarity];
           const canBuy = p.coins >= l.price;
-          return `<div class="market-row" style="border-left-color:${meta.color}">
+          const textCls = this.rarityTextClass(item.rarity);
+          const rowCls = this.rarityCardClass(item.rarity);
+          return `<div class="market-row ${rowCls}" data-preview-skin="${item.id}" style="border-left-color:${meta.color}">
             <div class="market-row-info">
-              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="${textCls}" style="font-weight:700">${this.rarityPrefix(item.rarity)}${item.name}</span>
               <span class="market-row-sub">Seller: ${escapeAttr(l.seller)} • ${meta.label}</span>
             </div>
             <div class="market-actions">
@@ -905,13 +956,15 @@ export class Menu {
           const meta = RARITY_META[item.rarity];
           const q = getQuicksellQuote(item, now);
           const draft = this.sellPriceDraft[item.id] ?? String(item.price);
-          return `<div class="market-row" style="border-left-color:${meta.color}">
+          const textCls = this.rarityTextClass(item.rarity);
+          const rowCls = this.rarityCardClass(item.rarity);
+          return `<div class="market-row ${rowCls}" data-preview-skin="${item.id}" style="border-left-color:${meta.color}">
             <div class="market-row-info">
-              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name} <small style="color:#94a3b8">×${p.skinCount(item.id)}</small></span>
+              <span class="${textCls}" style="font-weight:700">${this.rarityPrefix(item.rarity)}${item.name} <small style="color:#94a3b8">×${p.skinCount(item.id)}</small></span>
               <span class="market-row-sub">Quicksell: ${q.price} <span class="trend-${q.trend}">${q.arrow}</span> • Fair Value ${item.price}</span>
             </div>
             <div class="market-actions">
-              <input type="number" min="10" max="99999" class="text-input" data-price-for="${item.id}" value="${escapeAttr(draft)}" style="width:74px;padding:3px 6px;font-size:12px;font-family:var(--font-mono)" />
+              <input type="number" min="10" max="99999" class="text-input" data-price-for="${item.id}" value="${escapeAttr(draft)}" style="width:70px;padding:3px 6px;font-size:12px;font-family:var(--font-mono)" />
               <button class="mkt-btn" data-mkt-list="${item.id}">List</button>
               <button class="mkt-btn buy" data-mkt-qs="${item.id}">Quick ${q.price}</button>
             </div>
@@ -925,9 +978,11 @@ export class Menu {
           const item = getSkinById(l.skinId);
           if (!item) return '';
           const meta = RARITY_META[item.rarity];
-          return `<div class="market-row" style="border-left-color:${meta.color}">
+          const textCls = this.rarityTextClass(item.rarity);
+          const rowCls = this.rarityCardClass(item.rarity);
+          return `<div class="market-row ${rowCls}" data-preview-skin="${item.id}" style="border-left-color:${meta.color}">
             <div class="market-row-info">
-              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="${textCls}" style="font-weight:700">${this.rarityPrefix(item.rarity)}${item.name}</span>
               <span class="market-row-sub">Listed for ${l.price} Strekas • ${meta.label}</span>
             </div>
             <button class="mkt-btn" data-mkt-cancel="${l.id}">Cancel</button>
@@ -944,9 +999,11 @@ export class Menu {
           const timeStr = new Date(h.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
           const actLabel = h.action === 'buy' ? 'BOUGHT' : h.action === 'sale' ? 'SOLD' : h.action === 'quicksell' ? 'QUICKSELL' : 'LISTED';
           const actCol = h.action === 'buy' ? '#60a5fa' : h.action === 'sale' || h.action === 'quicksell' ? '#4ade80' : '#f5b942';
-          return `<div class="market-row" style="border-left-color:${meta.color}">
+          const textCls = this.rarityTextClass(item.rarity);
+          const rowCls = this.rarityCardClass(item.rarity);
+          return `<div class="market-row ${rowCls}" data-preview-skin="${item.id}" style="border-left-color:${meta.color}">
             <div class="market-row-info">
-              <span class="${item.rarity === 'legendary' ? 'rarity-legendary-text' : ''}" style="font-weight:700">${item.name}</span>
+              <span class="${textCls}" style="font-weight:700">${this.rarityPrefix(item.rarity)}${item.name}</span>
               <span class="market-row-sub">${meta.label} • ${timeStr}</span>
             </div>
             <div class="market-actions">
@@ -966,23 +1023,32 @@ export class Menu {
         : status.mode === 'partial'
           ? 'Rotate 2 Slots'
           : `Locked (${formatMmSs(status.partialRemainingMs)})`;
+    const previewItem = this.marketPreviewSkinId ? getSkinById(this.marketPreviewSkinId) : undefined;
+    const previewMeta = previewItem ? RARITY_META[previewItem.rarity] : null;
 
-    return `<div class="market-wrap">
-      <div class="market-banner">
-        <div>
-          <span>BLACK MARKET</span>
-          <div id="mktCooldownText" style="font-size:10.5px;color:#94a3b8;font-weight:600;letter-spacing:0.04em;margin-top:2px;">${formatMarketCooldownLabel(status)}</div>
+    return `<div class="market-layout">
+      <div class="skin-preview-box market-preview-box">
+        <canvas id="skinPreview" width="124" height="164"></canvas>
+        <div id="mktPreviewTitle" class="skin-preview-label ${previewItem ? this.rarityTextClass(previewItem.rarity) : ''}" style="${previewMeta && !this.rarityTextClass(previewItem!.rarity) ? `color:${previewMeta.color}` : ''}">${previewItem ? escapeAttr(previewItem.name) : 'LIVE PREVIEW'}</div>
+        <div id="mktPreviewSub" class="market-preview-sub">${previewItem ? `${previewMeta?.label ?? ''} • Hover item` : 'Hover any item to try'}</div>
+      </div>
+      <div class="market-wrap">
+        <div class="market-banner">
+          <div>
+            <span>BLACK MARKET</span>
+            <div id="mktCooldownText" style="font-size:10.5px;color:#94a3b8;font-weight:600;letter-spacing:0.04em;margin-top:2px;">${formatMarketCooldownLabel(status)}</div>
+          </div>
+          <button class="mkt-btn" data-act="refresh-market" ${status.canRefresh ? '' : 'disabled'}>${refreshBtnLabel}</button>
         </div>
-        <button class="mkt-btn" data-act="refresh-market" ${status.canRefresh ? '' : 'disabled'}>${refreshBtnLabel}</button>
+        <div class="mkt-subtabs">
+          <button class="mkt-subtab ${this.marketSubTab === 'owned' ? 'active' : ''}" data-mkt-sub="owned">Owned (${sellable.length})</button>
+          <button class="mkt-subtab ${this.marketSubTab === 'market' ? 'active' : ''}" data-mkt-sub="market">Market (${listings.length})</button>
+          <button class="mkt-subtab ${this.marketSubTab === 'listings' ? 'active' : ''}" data-mkt-sub="listings">My Listings (${myListings.length})</button>
+          <button class="mkt-subtab ${this.marketSubTab === 'history' ? 'active' : ''}" data-mkt-sub="history">History</button>
+        </div>
+        ${this.marketMsg ? `<div style="font-size:12px;color:#4ade80;font-weight:700;">${escapeAttr(this.marketMsg)}</div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:5px;">${body}</div>
       </div>
-      <div class="mkt-subtabs">
-        <button class="mkt-subtab ${this.marketSubTab === 'owned' ? 'active' : ''}" data-mkt-sub="owned">Owned (${sellable.length})</button>
-        <button class="mkt-subtab ${this.marketSubTab === 'market' ? 'active' : ''}" data-mkt-sub="market">Market (${listings.length})</button>
-        <button class="mkt-subtab ${this.marketSubTab === 'listings' ? 'active' : ''}" data-mkt-sub="listings">My Listings (${myListings.length})</button>
-        <button class="mkt-subtab ${this.marketSubTab === 'history' ? 'active' : ''}" data-mkt-sub="history">History</button>
-      </div>
-      ${this.marketMsg ? `<div style="font-size:12px;color:#4ade80;font-weight:700;">${escapeAttr(this.marketMsg)}</div>` : ''}
-      <div style="display:flex;flex-direction:column;gap:5px;">${body}</div>
     </div>`;
   }
 
@@ -1128,7 +1194,16 @@ export class Menu {
       });
     });
 
-    // Collection equip (owned only)
+    // Collection equip (owned only) + Back Gear None unequip
+    r.querySelector('[data-unequip-back]')?.addEventListener('click', () => {
+      this.profile.unequipBackGear();
+      void flushCloudProfileSync(this.profile);
+      this.syncLobbyPresence();
+      if (this.net.inRoom) this.net.updateMember({ skin: { ...this.profile.data.equipped } });
+      this.cb.onUiSound();
+      this.render();
+    });
+
     r.querySelectorAll<HTMLElement>('[data-equip]').forEach((el) => {
       el.addEventListener('click', () => {
         const item = SKIN_ITEMS.find((s) => s.id === el.dataset.equip);
@@ -1140,6 +1215,25 @@ export class Menu {
           if (this.net.inRoom) this.net.updateMember({ skin: { ...this.profile.data.equipped } });
           this.cb.onUiSound();
           this.render();
+        }
+      });
+    });
+
+    // Live hover preview on Black Market rows (updates canvas preview smoothly without full re-render)
+    r.querySelectorAll<HTMLElement>('[data-preview-skin]').forEach((row) => {
+      row.addEventListener('mouseenter', () => {
+        const sid = row.dataset.previewSkin || null;
+        if (!sid || sid === this.marketPreviewSkinId) return;
+        this.marketPreviewSkinId = sid;
+        const item = getSkinById(sid);
+        const titleEl = this.root?.querySelector<HTMLElement>('#mktPreviewTitle');
+        const subEl = this.root?.querySelector<HTMLElement>('#mktPreviewSub');
+        if (item && titleEl && subEl) {
+          const meta = RARITY_META[item.rarity];
+          titleEl.className = `skin-preview-label ${this.rarityTextClass(item.rarity)}`;
+          titleEl.style.color = this.rarityTextClass(item.rarity) ? '' : meta.color;
+          titleEl.textContent = item.name;
+          subEl.textContent = `${meta.label} • Previewing`;
         }
       });
     });
@@ -2212,16 +2306,16 @@ export class Menu {
 
       const item = drop.item;
       if (item.category === 'weapon') {
-        const col = item.value === 'rainbow' ? '#ff4ecd' : item.value === 'default' ? '#cbd5e1' : item.value;
-        drawWeaponIcon(ctx, 'ar', cx, cy, 68, 26, col);
+        const col = item.value === 'default' ? '#cbd5e1' : resolveSkinColor(item.value, 0.5);
+        drawWeaponIcon(ctx, 'ar', cx, cy, 68, 26, col, item.value, 0.5);
         return;
       }
       if (item.category === 'color') {
         ctx.save();
         ctx.translate(cx, cy);
-        const col = item.value === 'rainbow' ? '#a855f7' : item.value;
+        const col = resolveSkinColor(item.value, 0.45);
         ctx.fillStyle = col;
-        ctx.strokeStyle = '#ffffff';
+        ctx.strokeStyle = item.rarity === 'mythic' ? '#e9d5ff' : '#ffffff';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.moveTo(0, -16);
@@ -2240,7 +2334,57 @@ export class Menu {
           ctx.beginPath();
           ctx.arc(5, 3, 4.5, 0, Math.PI * 2);
           ctx.fill();
+        } else if (item.value === 'royal_amethyst') {
+          ctx.fillStyle = '#f5d0fe';
+          ctx.beginPath();
+          ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+          ctx.fill();
         }
+        ctx.restore();
+        return;
+      }
+
+      // Back / Neck Gear: full stickman torso preview with breezy cape/scarf/pack motion
+      if (item.category === 'back') {
+        const tempSkin: SkinLoadout = {
+          ...DEFAULT_SKIN,
+          color: '#f5b942',
+          head: 'none',
+          visor: 'none',
+          backGear: item.value as BackGear,
+        };
+        const pose = computePose({
+          x: 0,
+          y: 0,
+          facing: 1,
+          aim: -0.05,
+          crouch: false,
+          roll: -1,
+          rollDir: 1,
+          runPhase: 0,
+          speed: 0.4,
+          grounded: true,
+          vy: 0,
+          wall: 0,
+          ladder: false,
+          holster: true,
+          climbPhase: 0,
+          weapon: 'knife',
+          slash: -1,
+          recoil: 0,
+          reload: -1,
+          switching: 0,
+          jumpsUsed: 0,
+          time: 0.85,
+          vx: 155,
+        });
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, c.width, c.height);
+        ctx.clip();
+        ctx.translate(cx + 9, cy + 28);
+        ctx.scale(1.1, 1.1);
+        drawStickman(ctx, pose, { skin: tempSkin, team: 0 });
         ctx.restore();
         return;
       }
@@ -2263,11 +2407,12 @@ export class Menu {
       }
 
       // Tactical helmet/cap/crown/visor head preview
-      const tempSkin = {
+      const tempSkin: SkinLoadout = {
         ...DEFAULT_SKIN,
         color: '#f5b942',
         head: (item.category === 'head' ? item.value : 'none') as HeadGear,
         visor: (item.category === 'visor' ? item.value : 'none') as VisorGear,
+        backGear: 'none',
       };
       const pose = computePose({
         x: 0,
@@ -2407,22 +2552,38 @@ export class Menu {
     if (!ctx) return;
 
     const tick = () => {
-      if (!this.root || (this.tab !== 'collection' && this.tab !== 'profile')) return;
+      if (!this.root || (this.tab !== 'collection' && this.tab !== 'market' && this.tab !== 'profile')) return;
       this.previewT += 0.016;
       ctx.clearRect(0, 0, c.width, c.height);
 
-      const floorY = c.height - 22;
-      const sc = c.height < 165 ? 1.88 : 2.15;
+      const floorY = c.height - 20;
+      const sc = c.height < 166 ? 1.85 : 2.1;
 
       ctx.fillStyle = 'rgba(0,0,0,0.4)';
       ctx.beginPath();
       ctx.ellipse(c.width / 2, floorY + 2, 26, 5.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
+      // Composite hovered Black Market item onto equipped skin when previewing in Market
+      const activeSkin: SkinLoadout = { ...this.profile.data.equipped };
+      if (this.tab === 'market' && this.marketPreviewSkinId) {
+        const previewItem = getSkinById(this.marketPreviewSkinId);
+        if (previewItem) {
+          if (previewItem.category === 'color') activeSkin.color = previewItem.value;
+          else if (previewItem.category === 'head') activeSkin.head = previewItem.value as HeadGear;
+          else if (previewItem.category === 'visor') activeSkin.visor = previewItem.value as VisorGear;
+          else if (previewItem.category === 'weapon') activeSkin.weapon = previewItem.value;
+          else if (previewItem.category === 'back') activeSkin.backGear = previewItem.value as BackGear;
+        }
+      }
+
       const kit = getKit(this.profile.data.kit);
+      // Gentle breathing sway + virtual lobby breeze so capes, scarves, wings & plumes visibly billow!
+      const breezeVx = 58 + Math.sin(this.previewT * 1.8) * 44;
+      const breathBob = Math.sin(this.previewT * 2.2) * 0.5;
       const pose = computePose({
         x: 0,
-        y: 0,
+        y: breathBob,
         facing: 1,
         aim: Math.sin(this.previewT * 1.4) * 0.12 - 0.06,
         crouch: false,
@@ -2431,7 +2592,7 @@ export class Menu {
         runPhase: 0,
         speed: 0,
         grounded: true,
-        vy: 0,
+        vy: Math.cos(this.previewT * 2.2) * 14,
         wall: 0,
         ladder: false,
         holster: false,
@@ -2443,13 +2604,25 @@ export class Menu {
         switching: 0,
         jumpsUsed: 0,
         time: this.previewT,
-        vx: 0,
+        vx: breezeVx,
       });
 
+      this.previewBackSim.step(
+        activeSkin.backGear,
+        pose.neck,
+        pose.hip,
+        pose.facing,
+        breezeVx,
+        pose.vy ?? 0,
+        this.previewT,
+        0.016,
+        { previewBreeze: 1.4 },
+      );
+
       ctx.save();
-      ctx.translate(c.width / 2 - 4, floorY);
+      ctx.translate(c.width / 2 - 2, floorY);
       ctx.scale(sc, sc);
-      drawStickman(ctx, pose, { skin: this.profile.data.equipped, team: 0 });
+      drawStickman(ctx, pose, { skin: activeSkin, team: 0, backSim: this.previewBackSim });
       ctx.restore();
 
       this.previewRaf = requestAnimationFrame(tick);

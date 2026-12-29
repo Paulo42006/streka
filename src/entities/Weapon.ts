@@ -1,4 +1,5 @@
 import type { WeaponId } from '../core/types';
+import { resolveSkinColor } from '../data/skins';
 
 export type WeaponKind = 'rifle' | 'smg' | 'sniper' | 'shotgun' | 'pistol' | 'knife' | 'launcher' | 'flamer';
 
@@ -227,18 +228,253 @@ function poly(ctx: CanvasRenderingContext2D, p: Poly): void {
   ctx.closePath();
 }
 
+const PATTERN_CACHE = new Map<string, CanvasPattern | null>();
+
+function buildWeaponPattern(ctx: CanvasRenderingContext2D, key: string): CanvasPattern | null {
+  if (PATTERN_CACHE.has(key)) return PATTERN_CACHE.get(key) ?? null;
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 24;
+  c.height = 24;
+  const p = c.getContext('2d');
+  if (!p) return null;
+
+  switch (key) {
+    case 'woodland_camo':
+      p.fillStyle = '#4d6237';
+      p.fillRect(0, 0, 24, 24);
+      p.fillStyle = '#2d3a1e';
+      p.beginPath();
+      p.ellipse(5, 6, 6, 3.5, 0.3, 0, Math.PI * 2);
+      p.ellipse(18, 18, 6.5, 4, -0.4, 0, Math.PI * 2);
+      p.fill();
+      p.fillStyle = '#6b4f35';
+      p.beginPath();
+      p.ellipse(17, 6, 5, 3, -0.2, 0, Math.PI * 2);
+      p.ellipse(6, 18, 5, 3.2, 0.4, 0, Math.PI * 2);
+      p.fill();
+      p.fillStyle = '#7c8f53';
+      p.fillRect(9, 10, 6, 4);
+      break;
+    case 'tiger_stripe':
+      p.fillStyle = '#ea781c';
+      p.fillRect(0, 0, 24, 24);
+      p.fillStyle = '#f59e0b';
+      p.fillRect(0, 4, 24, 4);
+      p.fillRect(0, 16, 24, 4);
+      p.strokeStyle = '#181412';
+      p.lineWidth = 3.2;
+      p.beginPath();
+      p.moveTo(-4, 6);
+      p.lineTo(10, -2);
+      p.moveTo(4, 24);
+      p.lineTo(24, 8);
+      p.moveTo(-2, 18);
+      p.lineTo(16, 6);
+      p.stroke();
+      break;
+    case 'arctic_digital':
+      p.fillStyle = '#e2e8f0';
+      p.fillRect(0, 0, 24, 24);
+      p.fillStyle = '#94a3b8';
+      p.fillRect(0, 0, 8, 6);
+      p.fillRect(14, 10, 10, 6);
+      p.fillRect(4, 18, 8, 6);
+      p.fillStyle = '#7dd3fc';
+      p.fillRect(10, 2, 6, 6);
+      p.fillRect(2, 10, 6, 6);
+      p.fillStyle = '#475569';
+      p.fillRect(18, 18, 6, 4);
+      p.fillRect(8, 12, 4, 4);
+      break;
+    case 'damascus_steel':
+      p.fillStyle = '#334155';
+      p.fillRect(0, 0, 24, 24);
+      p.strokeStyle = '#cbd5e1';
+      p.lineWidth = 1.6;
+      for (let y = -4; y < 28; y += 5) {
+        p.beginPath();
+        p.moveTo(0, y);
+        p.bezierCurveTo(8, y - 3, 16, y + 3, 24, y);
+        p.stroke();
+      }
+      p.strokeStyle = '#0f172a';
+      p.lineWidth = 1.2;
+      for (let y = -2; y < 28; y += 5) {
+        p.beginPath();
+        p.moveTo(0, y);
+        p.bezierCurveTo(8, y - 3, 16, y + 3, 24, y);
+        p.stroke();
+      }
+      break;
+    case 'neon_circuit':
+      p.fillStyle = '#0f172a';
+      p.fillRect(0, 0, 24, 24);
+      p.strokeStyle = '#22d3ee';
+      p.lineWidth = 1.3;
+      p.beginPath();
+      p.moveTo(0, 6);
+      p.lineTo(9, 6);
+      p.lineTo(13, 10);
+      p.lineTo(24, 10);
+      p.moveTo(4, 20);
+      p.lineTo(12, 20);
+      p.lineTo(16, 16);
+      p.lineTo(24, 16);
+      p.stroke();
+      p.fillStyle = '#67e8f9';
+      p.fillRect(8, 5, 2.5, 2.5);
+      p.fillRect(15, 15, 2.5, 2.5);
+      break;
+    case 'magma_cracks':
+      p.fillStyle = '#1c1514';
+      p.fillRect(0, 0, 24, 24);
+      p.strokeStyle = '#ff4500';
+      p.lineWidth = 2.2;
+      p.beginPath();
+      p.moveTo(0, 5);
+      p.lineTo(8, 9);
+      p.lineTo(15, 3);
+      p.lineTo(24, 8);
+      p.moveTo(6, 24);
+      p.lineTo(12, 14);
+      p.lineTo(24, 18);
+      p.stroke();
+      p.strokeStyle = '#facc15';
+      p.lineWidth = 0.9;
+      p.stroke();
+      break;
+    case 'galaxy_swirl': {
+      const g = p.createLinearGradient(0, 0, 24, 24);
+      g.addColorStop(0, '#1e1b4b');
+      g.addColorStop(0.4, '#6d28d9');
+      g.addColorStop(0.75, '#db2777');
+      g.addColorStop(1, '#0891b2');
+      p.fillStyle = g;
+      p.fillRect(0, 0, 24, 24);
+      p.fillStyle = '#ffffff';
+      p.fillRect(4, 5, 1.5, 1.5);
+      p.fillRect(16, 3, 1.2, 1.2);
+      p.fillRect(11, 14, 1.6, 1.6);
+      p.fillRect(20, 19, 1.3, 1.3);
+      p.fillRect(3, 18, 1.2, 1.2);
+      break;
+    }
+    case 'aurora_pulse': {
+      const g = p.createLinearGradient(0, 0, 24, 16);
+      g.addColorStop(0, '#0f766e');
+      g.addColorStop(0.35, '#34d399');
+      g.addColorStop(0.7, '#38bdf8');
+      g.addColorStop(1, '#a855f7');
+      p.fillStyle = g;
+      p.fillRect(0, 0, 24, 24);
+      p.fillStyle = 'rgba(255,255,255,0.22)';
+      p.fillRect(0, 6, 24, 3);
+      p.fillRect(0, 15, 24, 2);
+      break;
+    }
+    case 'void_sovereign': {
+      const g = p.createLinearGradient(0, 0, 24, 24);
+      g.addColorStop(0, '#190530');
+      g.addColorStop(0.38, '#581c87');
+      g.addColorStop(0.62, '#9b30ff');
+      g.addColorStop(0.82, '#c084fc');
+      g.addColorStop(1, '#190530');
+      p.fillStyle = g;
+      p.fillRect(0, 0, 24, 24);
+      p.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+      p.lineWidth = 0.9;
+      p.beginPath();
+      p.moveTo(0, 12);
+      p.lineTo(12, 4);
+      p.lineTo(24, 12);
+      p.stroke();
+      p.fillStyle = '#f5d0fe';
+      p.fillRect(6, 17, 1.4, 1.4);
+      p.fillRect(18, 7, 1.4, 1.4);
+      break;
+    }
+    default:
+      PATTERN_CACHE.set(key, null);
+      return null;
+  }
+
+  const pat = ctx.createPattern(c, 'repeat');
+  PATTERN_CACHE.set(key, pat);
+  return pat;
+}
+
+function resolveWeaponStyle(
+  ctx: CanvasRenderingContext2D,
+  fill: string,
+  finishKey: string | undefined,
+  time: number,
+): string | CanvasPattern | CanvasGradient {
+  const key = finishKey && finishKey !== 'default' ? finishKey : fill;
+  if (key === 'rainbow') {
+    const h0 = Math.floor(time * 260) % 360;
+    const g = ctx.createLinearGradient(-16, -6, 36, 6);
+    g.addColorStop(0, `hsl(${h0}, 100%, 56%)`);
+    g.addColorStop(0.5, `hsl(${(h0 + 120) % 360}, 100%, 56%)`);
+    g.addColorStop(1, `hsl(${(h0 + 240) % 360}, 100%, 56%)`);
+    return g;
+  }
+  if (
+    key === 'woodland_camo' ||
+    key === 'tiger_stripe' ||
+    key === 'arctic_digital' ||
+    key === 'damascus_steel' ||
+    key === 'neon_circuit' ||
+    key === 'magma_cracks' ||
+    key === 'galaxy_swirl' ||
+    key === 'aurora_pulse' ||
+    key === 'void_sovereign'
+  ) {
+    const pat = buildWeaponPattern(ctx, key);
+    if (pat) {
+      if (
+        typeof DOMMatrix !== 'undefined' &&
+        (key === 'magma_cracks' || key === 'galaxy_swirl' || key === 'aurora_pulse' || key === 'void_sovereign')
+      ) {
+        const speed = key === 'void_sovereign' ? 16 : key === 'aurora_pulse' ? 18 : 11;
+        pat.setTransform(new DOMMatrix().translate((time * speed) % 24, (time * speed * 0.5) % 24));
+      }
+      return pat;
+    }
+    return resolveSkinColor(key, time);
+  }
+  return fill;
+}
+
 export function drawWeapon(
   ctx: CanvasRenderingContext2D,
   id: WeaponId,
   fill = '#15171c',
   detail = '#3d434d',
   monoIcon = false,
+  finishKey?: string,
+  time = 0,
 ): void {
-  const isDefaultFinish = !monoIcon && fill === '#15171c';
-  const main = monoIcon ? fill : isDefaultFinish ? '#1c2029' : fill;
-  const dark = monoIcon ? fill : '#12151c';
-  const steel = monoIcon ? fill : isDefaultFinish ? '#525b6b' : '#3a414e';
-  const hi = monoIcon ? detail : isDefaultFinish ? '#94a3b8' : 'rgba(255,255,255,0.42)';
+  const isDefaultFinish = !monoIcon && fill === '#15171c' && (!finishKey || finishKey === 'default');
+  const resolvedMain: string | CanvasPattern | CanvasGradient = monoIcon
+    ? finishKey && finishKey !== 'default'
+      ? resolveWeaponStyle(ctx, fill, finishKey, time)
+      : fill
+    : isDefaultFinish
+      ? '#1c2029'
+      : resolveWeaponStyle(ctx, fill, finishKey, time);
+  const main = resolvedMain;
+  const dark = monoIcon ? (finishKey ? resolvedMain : fill) : '#12151c';
+  const steel = monoIcon ? (finishKey ? resolvedMain : fill) : isDefaultFinish ? '#525b6b' : '#3a414e';
+  const hi = monoIcon
+    ? detail
+    : finishKey === 'void_sovereign'
+      ? '#e9d5ff'
+      : finishKey === 'neon_circuit'
+        ? '#67e8f9'
+        : isDefaultFinish
+          ? '#94a3b8'
+          : 'rgba(255,255,255,0.42)';
   const cut = monoIcon ? detail : 'rgba(0,0,0,0.42)';
 
   switch (id) {
@@ -548,7 +784,7 @@ export function drawWeapon(
       ctx.fillStyle = dark;
       ctx.fillRect(-7.5, -2.0, 9.5, 4.0);
       ctx.fillRect(1.8, -3.6, 1.8, 7.2); // guard
-      ctx.fillStyle = monoIcon ? fill : isDefaultFinish ? '#cbd5e1' : fill;
+      ctx.fillStyle = monoIcon ? resolvedMain : isDefaultFinish ? '#cbd5e1' : resolvedMain;
       ctx.beginPath();
       poly(ctx, [3.6, -2.2, 17.6, -1.8, 22.0, 0.4, 17.2, 2.0, 3.6, 2.2]);
       ctx.fill();
@@ -701,6 +937,8 @@ export function drawWeaponIcon(
   maxW: number,
   maxH: number,
   color = '#e9edf2',
+  finishKey?: string,
+  time = 0.4,
 ): void {
   const [x0, y0, x1, y1] = WEAPON_BOUNDS[id];
   const s = Math.min(maxW / (x1 - x0), maxH / (y1 - y0));
@@ -708,7 +946,9 @@ export function drawWeaponIcon(
   ctx.translate(cx - ((x0 + x1) / 2) * s, cy - ((y0 + y1) / 2) * s);
   ctx.scale(s, s);
   if (color === 'rich') {
-    drawWeapon(ctx, id, '#15171c', '#94a3b8', false);
+    drawWeapon(ctx, id, '#15171c', '#94a3b8', false, finishKey, time);
+  } else if (finishKey && finishKey !== 'default') {
+    drawWeapon(ctx, id, resolveSkinColor(finishKey, time), 'rgba(0,0,0,0.28)', false, finishKey, time);
   } else {
     drawWeapon(ctx, id, color, 'rgba(0,0,0,0.28)', true);
   }

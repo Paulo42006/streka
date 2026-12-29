@@ -264,6 +264,7 @@ export class Profile {
         },
       };
       merged.equipped = { ...d.equipped, ...(parsed.equipped ?? {}) };
+      if (!merged.equipped.backGear) merged.equipped.backGear = 'none';
       merged.skinCounts = { ...(parsed.skinCounts ?? {}) };
       const countPositiveSkins = Object.entries(merged.skinCounts)
         .filter(([, c]) => typeof c === 'number' && c > 0)
@@ -487,7 +488,9 @@ export class Profile {
 
     // If an equipped cosmetic was revoked by admin, fall back that slot cleanly to DEFAULT_SKIN
     const rawEq: SkinLoadout = { ...DEFAULT_SKIN, ...(payload.equipped ?? {}) };
+    if (!rawEq.backGear) rawEq.backGear = 'none';
     const hasEquippedVal = (cat: SkinItem['category'], val: string): boolean => {
+      if (cat === 'back' && val === 'none') return true;
       const match = SKIN_ITEMS.find((s) => s.category === cat && s.value === val);
       return !match || unlockedSkins.includes(match.id);
     };
@@ -496,6 +499,7 @@ export class Profile {
       head: hasEquippedVal('head', rawEq.head) ? rawEq.head : DEFAULT_SKIN.head,
       visor: hasEquippedVal('visor', rawEq.visor) ? rawEq.visor : DEFAULT_SKIN.visor,
       weapon: hasEquippedVal('weapon', rawEq.weapon) ? rawEq.weapon : DEFAULT_SKIN.weapon,
+      backGear: hasEquippedVal('back', rawEq.backGear ?? 'none') ? rawEq.backGear ?? 'none' : 'none',
     };
 
     // Preserve active timed market rotation across logins/reloads so reloading never resets cooldowns
@@ -806,6 +810,7 @@ export class Profile {
         if (item.category === 'color') e.color = DEFAULT_SKIN.color;
         else if (item.category === 'head') e.head = DEFAULT_SKIN.head;
         else if (item.category === 'visor') e.visor = DEFAULT_SKIN.visor;
+        else if (item.category === 'back') e.backGear = 'none';
         else e.weapon = DEFAULT_SKIN.weapon;
       }
     }
@@ -827,7 +832,13 @@ export class Profile {
     if (item.category === 'color') e.color = item.value;
     else if (item.category === 'head') e.head = item.value as SkinLoadout['head'];
     else if (item.category === 'visor') e.visor = item.value as SkinLoadout['visor'];
+    else if (item.category === 'back') e.backGear = item.value as SkinLoadout['backGear'];
     else e.weapon = item.value;
+    this.save();
+  }
+
+  unequipBackGear(): void {
+    this.data.equipped.backGear = 'none';
     this.save();
   }
 
@@ -837,6 +848,7 @@ export class Profile {
       (item.category === 'color' && e.color === item.value) ||
       (item.category === 'head' && e.head === item.value) ||
       (item.category === 'visor' && e.visor === item.value) ||
+      (item.category === 'back' && (e.backGear ?? 'none') === item.value) ||
       (item.category === 'weapon' && e.weapon === item.value)
     );
   }

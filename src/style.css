@@ -502,10 +502,20 @@ body,
 /* Skin customizer */
 .skin-layout {
   display: grid;
-  grid-template-columns: 155px 1fr;
-  gap: 12px;
+  grid-template-columns: 152px 1fr;
+  gap: 11px;
   min-height: 0;
   flex: 1;
+  overflow: hidden;
+}
+
+.market-layout {
+  display: grid;
+  grid-template-columns: 138px 1fr;
+  gap: 10px;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .skin-preview-box {
@@ -517,28 +527,61 @@ body,
   align-items: center;
   justify-content: center;
   padding: 8px;
+  min-height: 0;
+}
+
+.market-preview-box {
+  padding: 6px;
+  justify-content: flex-start;
+  padding-top: 10px;
+}
+
+.market-preview-sub {
+  font-size: 10px;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 2px;
+  line-height: 1.25;
 }
 
 .skin-preview-box canvas {
-  width: 132px;
-  height: 180px;
+  width: 128px;
+  height: 168px;
+}
+
+.market-preview-box canvas {
+  width: 120px;
+  height: 156px;
 }
 
 .skin-preview-label {
   font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.12em;
   color: var(--muted);
   text-transform: uppercase;
   margin-top: 4px;
+  text-align: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .skin-lists {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-height: 0;
   overflow-y: auto;
-  padding-right: 2px;
+  padding-right: 4px;
+  padding-bottom: 6px;
+}
+
+.skin-cat-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .skin-cat-title {
@@ -833,22 +876,126 @@ body,
   background: linear-gradient(90deg, #3b82f6, #22d3ee);
 }
 
-/* ==================== RARITY TIERS & LEGENDARY RAINBOW ==================== */
+/* ==================== RARITY TIERS: LEGENDARY (RAINBOW) & MYTHIC (IMPERIAL PURPLE) ==================== */
 @keyframes rainbowShift {
   0% { filter: hue-rotate(0deg); }
   100% { filter: hue-rotate(360deg); }
 }
 
+@keyframes rainbowSlide {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+@keyframes mythicShimmer {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes mythicBorderGlow {
+  0%, 100% {
+    border-color: #9b30ff;
+    box-shadow: 0 0 8px rgba(155, 48, 255, 0.42), inset 0 0 12px rgba(155, 48, 255, 0.18);
+  }
+  50% {
+    border-color: #d8b4fe;
+    box-shadow: 0 0 15px rgba(192, 132, 252, 0.72), inset 0 0 16px rgba(155, 48, 255, 0.3);
+  }
+}
+
+@keyframes legendaryBorderGlow {
+  0% { border-color: #ff4d4f; box-shadow: 0 0 8px rgba(255, 77, 79, 0.32); }
+  25% { border-color: #ffd44d; box-shadow: 0 0 8px rgba(255, 212, 77, 0.36); }
+  50% { border-color: #4ade80; box-shadow: 0 0 8px rgba(74, 222, 128, 0.32); }
+  75% { border-color: #22d3ee; box-shadow: 0 0 8px rgba(34, 211, 238, 0.36); }
+  100% { border-color: #ff4d4f; box-shadow: 0 0 8px rgba(255, 77, 79, 0.32); }
+}
+
 .rarity-legendary-text {
   background: linear-gradient(90deg, #ff3b47, #ffd44d, #22e56b, #00d8ff, #b14dff, #ff3b47);
+  background-size: 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent !important;
-  animation: rainbowShift 1.1s linear infinite;
+  animation: rainbowSlide 2.2s linear infinite;
+}
+
+.rarity-mythic-text {
+  background: linear-gradient(90deg, #9b30ff, #d8b4fe, #ffffff, #c084fc, #9b30ff);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent !important;
+  text-shadow: 0 0 12px rgba(155, 48, 255, 0.35);
+  animation: mythicShimmer 2.8s ease-in-out infinite;
+}
+
+.mythic-crown-ic {
+  color: #d8b4fe;
+  text-shadow: 0 0 7px rgba(155, 48, 255, 0.9);
+  margin-right: 2px;
+  font-size: 11px;
+  line-height: 1;
 }
 
 .swatch.rainbow {
   background: linear-gradient(135deg, #ff4d4f, #ffd44d, #4ade80, #22d3ee, #a855f7);
+  background-size: 200% 200%;
+  animation: rainbowSlide 2.4s linear infinite;
+}
+
+.swatch.mythic {
+  background: linear-gradient(135deg, #3b0764, #9b30ff, #e9d5ff, #7e22ce);
+  background-size: 200% 200%;
+  box-shadow: 0 0 6px rgba(155, 48, 255, 0.75);
+  animation: mythicShimmer 2.6s ease-in-out infinite;
+}
+
+/* Legendary animated rainbow cards & rows */
+.collection-card.rarity-legendary,
+.market-row.rarity-legendary,
+.roulette-card.rarity-legendary {
+  border-color: rgba(255, 212, 77, 0.65);
+  background: linear-gradient(
+    120deg,
+    rgba(255, 59, 71, 0.12),
+    rgba(255, 212, 77, 0.12),
+    rgba(34, 211, 238, 0.12),
+    rgba(168, 85, 247, 0.12)
+  );
+  animation: legendaryBorderGlow 3.6s linear infinite;
+}
+
+.collection-card.rarity-legendary {
+  border-left-width: 3px;
+}
+
+/* Mythic unmistakable deep imperial / cosmic purple cards & rows (strictly highest tier) */
+.collection-card.rarity-mythic,
+.market-row.rarity-mythic,
+.roulette-card.rarity-mythic,
+.crate-reveal.rarity-mythic {
+  background: linear-gradient(135deg, rgba(46, 11, 88, 0.86) 0%, rgba(20, 6, 40, 0.94) 55%, rgba(76, 20, 138, 0.76) 100%) !important;
+  border: 1.5px solid #9b30ff !important;
+  border-left: 3.5px solid #c084fc !important;
+  animation: mythicBorderGlow 2.4s ease-in-out infinite;
+}
+
+.collection-card.rarity-mythic.locked {
+  opacity: 0.72;
+}
+
+.collection-card.rarity-mythic.active {
+  box-shadow: 0 0 16px rgba(192, 132, 252, 0.85), inset 0 0 14px rgba(155, 48, 255, 0.4) !important;
+}
+
+.crate-reveal.rarity-legendary {
+  animation: legendaryBorderGlow 2.8s linear infinite, revealPop 0.25s ease-out;
+}
+
+.crate-reveal.rarity-mythic {
+  animation: mythicBorderGlow 2s ease-in-out infinite, revealPop 0.25s ease-out;
 }
 
 /* ==================== CONTRABAND CRATE ==================== */
@@ -2138,7 +2285,16 @@ body,
 }
 
 .rcard-top.rainbow-bar {
-  background: linear-gradient(90deg, #ff3b47, #f5b942, #4ade80, #22d3ee, #a855f7, #ff3ec8);
+  background: linear-gradient(90deg, #ff3b47, #f5b942, #4ade80, #22d3ee, #a855f7, #ff3ec8, #ff3b47);
+  background-size: 200% 100%;
+  animation: rainbowSlide 2.2s linear infinite;
+}
+
+.rcard-top.mythic-bar {
+  background: linear-gradient(90deg, #581c87, #9b30ff, #e9d5ff, #c084fc, #581c87);
+  background-size: 200% 100%;
+  box-shadow: 0 0 10px rgba(155, 48, 255, 0.9);
+  animation: mythicShimmer 2s ease-in-out infinite;
 }
 
 .rcard-canvas {
@@ -2576,6 +2732,12 @@ button:disabled {
   color: var(--gold);
 }
 
+.mask-mini-tag.mythic {
+  background: rgba(155, 48, 255, 0.34);
+  color: #e9d5ff;
+  border: 1px solid rgba(192, 132, 252, 0.45);
+}
+
 .col-tag {
   font-size: 10px;
   font-weight: 700;
@@ -2640,6 +2802,29 @@ button:disabled {
   .play-btn {
     padding: 10px 30px;
     font-size: 17px;
+  }
+  .skin-layout {
+    grid-template-columns: 140px 1fr;
+    gap: 9px;
+  }
+  .market-layout {
+    grid-template-columns: 126px 1fr;
+    gap: 8px;
+  }
+  .skin-preview-box canvas {
+    width: 116px;
+    height: 144px;
+  }
+  .market-preview-box canvas {
+    width: 110px;
+    height: 138px;
+  }
+  .collection-card {
+    padding: 5px 7px;
+    font-size: 11.5px;
+  }
+  .skin-chips {
+    gap: 5px;
   }
 }
 

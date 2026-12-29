@@ -1,6 +1,6 @@
 import { pick, rand, randInt } from '../core/types';
 import { KITS } from './kits';
-import { BOT_NAMES, RARITY_META, SKIN_ITEMS, type Rarity, type SkinItem } from './skins';
+import { BOT_NAMES, RARITY_META, RARITY_ORDER, SKIN_ITEMS, type Rarity, type SkinItem } from './skins';
 import { CONTRABAND_CRATE_PRICE, type MarketListing, type Profile } from './storage';
 
 export type CrateDrop =
@@ -11,16 +11,12 @@ export type CrateDrop =
 
 /**
  * Strictly rolls rarity with exact weights:
- * 60% Common, 25% Rare, 12% Epic, 3% Legendary.
+ * 58% Common, 25% Rare, 12% Epic, 3.5% Legendary, 1.5% Mythic.
  */
 export function rollCrateRarity(): Rarity {
-  const total =
-    RARITY_META.common.weight +
-    RARITY_META.rare.weight +
-    RARITY_META.epic.weight +
-    RARITY_META.legendary.weight;
+  const total = RARITY_ORDER.reduce((acc, rar) => acc + RARITY_META[rar].weight, 0);
   let r = Math.random() * total;
-  for (const rar of ['common', 'rare', 'epic', 'legendary'] as Rarity[]) {
+  for (const rar of RARITY_ORDER) {
     r -= RARITY_META[rar].weight;
     if (r <= 0) return rar;
   }
@@ -28,16 +24,16 @@ export function rollCrateRarity(): Rarity {
 }
 
 function strekaAmountForRarity(rar: Rarity): number {
-  return rar === 'legendary' ? 450 : rar === 'epic' ? 195 : rar === 'rare' ? 95 : 45;
+  return rar === 'mythic' ? 750 : rar === 'legendary' ? 450 : rar === 'epic' ? 195 : rar === 'rare' ? 95 : 45;
 }
 
 function xpAmountForRarity(rar: Rarity): number {
-  return rar === 'legendary' ? 360 : rar === 'epic' ? 220 : rar === 'rare' ? 140 : 80;
+  return rar === 'mythic' ? 520 : rar === 'legendary' ? 360 : rar === 'epic' ? 220 : rar === 'rare' ? 140 : 80;
 }
 
 /**
  * Generates a visual decoy item for the CS-style horizontal roulette strip
- * following the exact same 60 / 25 / 12 / 3 rarity distribution (without mutating Profile).
+ * following the exact same 58 / 25 / 12 / 3.5 / 1.5 rarity distribution (without mutating Profile).
  */
 export function rollRouletteDecoyDrop(profile: Profile): CrateDrop {
   const rarity = rollCrateRarity();
@@ -55,7 +51,8 @@ export function rollRouletteDecoyDrop(profile: Profile): CrateDrop {
     };
   }
 
-  if (sub < 0.1) {
+  // Never waste a Mythic roll on a coin cache — Mythic always reveals a Mythic cosmetic!
+  if (rarity !== 'mythic' && sub < 0.1) {
     const amount = strekaAmountForRarity(rarity);
     return { kind: 'coins', amount, rarity, label: `+${amount} STREKAS` };
   }
@@ -79,7 +76,7 @@ export function rollRouletteDecoyDrop(profile: Profile): CrateDrop {
 
 /**
  * Rolls one Contraband Crate (150 Strekas).
- * Rarity is selected FIRST so overall odds are strictly 60% Common, 25% Rare, 12% Epic, 3% Legendary.
+ * Rarity is selected FIRST so overall odds are strictly 58% Common, 25% Rare, 12% Epic, 3.5% Legendary, 1.5% Mythic.
  * Deducts Strekas and persists the EXACT awarded reward immediately (verified in inventory).
  */
 export function openContrabandCrate(profile: Profile): CrateDrop | null {
@@ -107,8 +104,8 @@ export function openContrabandCrate(profile: Profile): CrateDrop | null {
     };
   }
 
-  // Strekas cache drop (matching the rolled rarity)
-  if (sub < 0.1) {
+  // Strekas cache drop (matching the rolled rarity; Mythic always guarantees a Mythic cosmetic)
+  if (rarity !== 'mythic' && sub < 0.1) {
     const amount = strekaAmountForRarity(rarity);
     profile.addCoins(amount);
     return { kind: 'coins', amount, rarity, label: `+${amount} STREKAS` };
@@ -121,7 +118,7 @@ export function openContrabandCrate(profile: Profile): CrateDrop | null {
     return { kind: 'xp', amount, rarity, label: `+${amount} XP BOOST` };
   }
 
-  // Skin / Mask drop of the exact rolled rarity
+  // Skin / Mask / Back Gear drop of the exact rolled rarity
   let pool = SKIN_ITEMS.filter((s) => s.price > 0 && s.rarity === rarity);
   if (pool.length === 0) pool = SKIN_ITEMS.filter((s) => s.price > 0);
   const item = pick(pool);
@@ -150,22 +147,19 @@ export const SIM_BUYER_MAX_ONLINE = 6;
 export const SIM_BUYER_CHECK_COOLDOWN_MS = 90 * 1000;
 export const SIM_BUYER_MIN_LISTING_AGE_MS = 2 * 60 * 1000;
 
-/** Black Market trader spawn weights (50% Common, 30% Rare, 15% Epic, 5% Legendary). */
+/** Black Market trader spawn weights (47% Common, 29% Rare, 16% Epic, 5.5% Legendary, 2.5% Mythic). */
 export const MARKET_RARITY_WEIGHTS: Record<Rarity, number> = {
-  common: 50,
-  rare: 30,
-  epic: 15,
-  legendary: 5,
+  common: 47,
+  rare: 29,
+  epic: 16,
+  legendary: 5.5,
+  mythic: 2.5,
 };
 
 function rollMarketRarity(): Rarity {
-  const total =
-    MARKET_RARITY_WEIGHTS.common +
-    MARKET_RARITY_WEIGHTS.rare +
-    MARKET_RARITY_WEIGHTS.epic +
-    MARKET_RARITY_WEIGHTS.legendary;
+  const total = RARITY_ORDER.reduce((acc, rar) => acc + MARKET_RARITY_WEIGHTS[rar], 0);
   let r = Math.random() * total;
-  for (const rar of ['common', 'rare', 'epic', 'legendary'] as Rarity[]) {
+  for (const rar of RARITY_ORDER) {
     r -= MARKET_RARITY_WEIGHTS[rar];
     if (r <= 0) return rar;
   }

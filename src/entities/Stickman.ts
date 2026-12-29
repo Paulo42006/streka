@@ -20,7 +20,8 @@ import {
   type WeaponId,
 } from '../core/types';
 import type { KitDef } from '../data/kits';
-import { isFullFaceMask, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
+import { hidesDefaultEye, resolveSkinColor, type HeadGear, type SkinLoadout } from '../data/skins';
+import { BackGearSim, drawBackGearBehind, drawBackGearCollar } from './BackGear';
 import { GUN_GAME_LADDER, WEAPONS, WeaponState, drawWeapon } from './Weapon';
 import { drawCarriedFlag } from './WorldObjects';
 
@@ -188,6 +189,7 @@ export class Stickman implements Body {
 
   runPhase = 0;
   time = 0;
+  backSim = new BackGearSim();
 
   kills = 0;
   deaths = 0;
@@ -292,6 +294,7 @@ export class Stickman implements Body {
     this.burnT = 0;
     this.burnTickT = 0;
     this.burnAttackerId = -1;
+    this.backSim.reset();
     if (this.gunGame) {
       this.shield = 0;
       this.applyGunGameTier(this.gunTier, false);
@@ -1243,6 +1246,7 @@ export interface Look {
   hasJetpack?: boolean;
   jetpacking?: boolean;
   carryingFlag?: 0 | 1 | 2;
+  backSim?: BackGearSim;
 }
 
 const BODY = '#0b0c0f';
@@ -1256,15 +1260,31 @@ function line(ctx: CanvasRenderingContext2D, pts: Vec2[]): void {
 
 export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): void {
   const isRainbowBody = look.skin.color === 'rainbow';
+  const isMythicBody = look.skin.color === 'royal_amethyst';
   const accent = resolveSkinColor(look.skin.color, pose.time);
   const wFill = look.skin.weapon && look.skin.weapon !== 'default' ? resolveSkinColor(look.skin.weapon, pose.time) : '#15171c';
-  // Legendary rainbow applies boldly to the entire stickman body (head, torso, arms, legs)
-  const baseBody = isRainbowBody ? accent : BODY;
+  // Legendary rainbow applies boldly to the entire stickman body; Royal Amethyst gives a deep imperial cosmic body tint
+  const baseBody = isRainbowBody ? accent : isMythicBody ? '#1d0836' : BODY;
   const body = look.body ?? (look.flash && look.flash > 0 ? mixHex('#0b0c0f', '#ff5a5a', look.flash) : baseBody);
   ctx.save();
   ctx.globalAlpha = look.alpha ?? 1;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  // Back / Neck Gear behind-torso layer (capes, scarves, packs, wings — never blocks weapon silhouette or crosshair)
+  drawBackGearBehind(
+    ctx,
+    look.skin.backGear,
+    pose.neck,
+    pose.hip,
+    pose.facing,
+    accent,
+    pose.vx,
+    pose.vy ?? 0,
+    pose.time,
+    look.backSim,
+  );
+
   ctx.strokeStyle = body;
 
   // legs
@@ -1277,6 +1297,9 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   // torso
   ctx.lineWidth = 6.4;
   line(ctx, [pose.hip, pose.neck]);
+
+  // Subtle collar / clasp layer anchoring scarves, capes, and neck wraps cleanly to the neck
+  drawBackGearCollar(ctx, look.skin.backGear, pose.neck, pose.facing, pose.time);
 
   // CTF carried flag mounted on the carrier stickman's back
   if (look.carryingFlag) {
@@ -1317,7 +1340,7 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
     ctx.translate(pose.gun.x, pose.gun.y);
     ctx.rotate(pose.gunAngle);
     if (Math.cos(pose.gunAngle) < 0) ctx.scale(1, -1);
-    drawWeapon(ctx, pose.weapon, wFill);
+    drawWeapon(ctx, pose.weapon, wFill, '#3d434d', false, look.skin.weapon, pose.time);
     ctx.restore();
   }
 
@@ -1764,6 +1787,186 @@ export function drawStickmanMask(
       break;
     }
 
+    case 'maduro': {
+      // FACE ONLY (no jacket, no collar, no cap) — crisp 2D vector style matching Trump Mask:
+      // Warm olive-tan face with strong square jaw & full cheeks
+      ctx.fillStyle = '#d99e73';
+      ctx.strokeStyle = '#8b5732';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(-6.8, -4.4);
+      ctx.quadraticCurveTo(0.2, -7.2, 6.6, -4.2);
+      ctx.quadraticCurveTo(8.1, -0.4, 7.6, 4.0);
+      ctx.quadraticCurveTo(6.6, 8.2, 0.8, 8.2);
+      ctx.quadraticCurveTo(-6.2, 8.0, -7.2, 2.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Combed-back thick dark charcoal hair with clean sideburns (no hat/cap)
+      ctx.fillStyle = '#18181c';
+      ctx.strokeStyle = '#09090b';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(-7.6, 1.8);
+      ctx.quadraticCurveTo(-8.8, -4.2, -5.6, -7.8);
+      ctx.quadraticCurveTo(0.2, -9.8, 6.4, -7.2);
+      ctx.quadraticCurveTo(7.4, -5.6, 5.8, -4.3);
+      ctx.quadraticCurveTo(0.6, -5.4, -3.4, -4.2);
+      // Distinct dark sideburn down the cheek
+      ctx.lineTo(-3.6, 1.2);
+      ctx.lineTo(-5.8, 2.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Subtle swept-back silver-grey hair comb sheen at temple
+      ctx.strokeStyle = '#6b7280';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(-5.5, -5.2);
+      ctx.quadraticCurveTo(-1.0, -7.4, 4.6, -6.2);
+      ctx.stroke();
+
+      // Thick expressive dark eyebrows
+      ctx.strokeStyle = '#111115';
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.moveTo(-1.6, -3.0);
+      ctx.quadraticCurveTo(0.4, -3.7, 1.8, -2.9);
+      ctx.moveTo(3.0, -2.9);
+      ctx.quadraticCurveTo(4.6, -3.7, 6.3, -2.8);
+      ctx.stroke();
+
+      // Focused dark eyes with subtle whites
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(0.3, -1.4, 1.45, 0.95, 0, 0, Math.PI * 2);
+      ctx.ellipse(4.6, -1.4, 1.45, 0.95, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#111115';
+      ctx.beginPath();
+      ctx.arc(0.7, -1.4, 0.72, 0, Math.PI * 2);
+      ctx.arc(4.9, -1.4, 0.72, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle nose bridge line
+      ctx.strokeStyle = '#9c6640';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(2.9, -1.0);
+      ctx.lineTo(3.6, 1.2);
+      ctx.lineTo(2.4, 1.5);
+      ctx.stroke();
+
+      // Iconic thick dark mustache extending slightly past the face profile
+      ctx.fillStyle = '#121216';
+      ctx.strokeStyle = '#050507';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(-0.9, 3.8);
+      ctx.quadraticCurveTo(-0.4, 1.5, 3.4, 1.7);
+      ctx.quadraticCurveTo(7.4, 1.6, 9.1, 3.6);
+      ctx.quadraticCurveTo(8.3, 5.1, 5.6, 4.7);
+      ctx.quadraticCurveTo(2.8, 4.2, -0.4, 4.9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle lower lip & chin crease beneath mustache
+      ctx.strokeStyle = '#8b5732';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(1.8, 5.8);
+      ctx.quadraticCurveTo(3.6, 6.2, 5.0, 5.7);
+      ctx.stroke();
+      break;
+    }
+
+    case 'oni_mask': {
+      // Legendary Samurai Oni Mask with animated rainbow metallic horn & crest accents
+      const prism = resolveSkinColor('rainbow', t * 0.65);
+      const prism2 = resolveSkinColor('rainbow', t * 0.65 + 0.35);
+
+      // Dark obsidian-crimson sculpted demonic faceplate
+      ctx.fillStyle = '#991b1b';
+      ctx.strokeStyle = '#18181b';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(-7.4, -4.5);
+      ctx.quadraticCurveTo(0.2, -8.5, 7.2, -4.5);
+      ctx.quadraticCurveTo(8.6, 0.4, 7.2, 5.8);
+      ctx.quadraticCurveTo(2.5, 9.2, -3.5, 7.8);
+      ctx.quadraticCurveTo(-8.2, 4.5, -7.4, -4.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Swept curved twin Oni horns with animated rainbow metallic sheen
+      ctx.fillStyle = prism;
+      ctx.strokeStyle = '#111827';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(-2.5, -6.5);
+      ctx.quadraticCurveTo(-5.8, -11.8, -1.6, -13.5);
+      ctx.quadraticCurveTo(-2.0, -9.8, 0.5, -6.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = prism2;
+      ctx.beginPath();
+      ctx.moveTo(2.8, -6.2);
+      ctx.quadraticCurveTo(7.4, -11.5, 5.2, -13.6);
+      ctx.quadraticCurveTo(4.6, -9.6, 1.2, -6.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Metallic forehead brow crest
+      ctx.strokeStyle = prism;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-4.8, -4.2);
+      ctx.quadraticCurveTo(1.2, -6.2, 6.4, -4.0);
+      ctx.stroke();
+
+      // Fierce glowing golden-white slanted eyes
+      ctx.fillStyle = '#09090b';
+      ctx.beginPath();
+      ctx.moveTo(-2.6, -2.5);
+      ctx.lineTo(1.0, -1.2);
+      ctx.lineTo(-1.8, -0.4);
+      ctx.closePath();
+      ctx.moveTo(2.5, -1.2);
+      ctx.lineTo(6.4, -2.6);
+      ctx.lineTo(5.6, -0.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(-1.1, -1.7, 1.3, 0.9);
+      ctx.fillRect(3.8, -1.8, 1.4, 0.9);
+
+      // Snarling dark mouth with curved ivory Oni fangs
+      ctx.fillStyle = '#111115';
+      ctx.beginPath();
+      ctx.moveTo(-2.2, 3.0);
+      ctx.quadraticCurveTo(2.4, 1.4, 6.6, 3.2);
+      ctx.quadraticCurveTo(5.4, 6.4, 1.6, 6.2);
+      ctx.quadraticCurveTo(-1.8, 6.0, -2.2, 3.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.moveTo(-0.5, 5.4);
+      ctx.lineTo(0.4, 1.8);
+      ctx.lineTo(1.5, 5.5);
+      ctx.moveTo(4.0, 5.4);
+      ctx.lineTo(5.0, 1.6);
+      ctx.lineTo(5.8, 5.2);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+
     default:
       break;
   }
@@ -1823,6 +2026,24 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.lineWidth = 2.2;
       line(ctx, [v(hx + f * 2, hy - 3.6), v(hx + f * (r + 5), hy - 3.1)]);
       break;
+    case 'backwards_cap':
+      // Generic baseball cap turned backwards (brim points behind, front snapback cutout)
+      clipHead(() => {
+        ctx.fillStyle = accent;
+        ctx.fillRect(hx - r, hy - r, r * 2, r * 0.62);
+      });
+      // Top button + front snapback strap slot
+      ctx.fillStyle = '#18181b';
+      ctx.beginPath();
+      ctx.arc(hx, hy - r - 0.5, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1f242c';
+      ctx.fillRect(f > 0 ? hx + 3.5 : hx - 6.5, hy - 4.4, 3.0, 1.8);
+      // Backward-pointing brim
+      ctx.strokeStyle = accent.startsWith('#') ? mixHex(accent, '#000000', 0.28) : '#1f242c';
+      ctx.lineWidth = 2.4;
+      line(ctx, [v(hx - f * 2, hy - 3.6), v(hx - f * (r + 5.2), hy - 2.9)]);
+      break;
     case 'beanie':
       ctx.fillStyle = accent;
       ctx.beginPath();
@@ -1832,6 +2053,266 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.fillStyle = '#1d222a';
       ctx.fillRect(hx - r - 0.5, hy - 4.4, r * 2 + 1, 2);
       break;
+    case 'folded_beanie':
+      // Ribbed knit skull-cap with thick contrasting folded cuff
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(hx, hy - 3.0, r + 0.9, Math.PI, Math.PI * 2);
+      ctx.closePath();
+      ctx.fill();
+      // Knit vertical rib highlights
+      ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+      ctx.lineWidth = 0.9;
+      for (const ox of [-4, 0, 4]) {
+        line(ctx, [v(hx + ox, hy - 10.5), v(hx + ox, hy - 5.2)]);
+      }
+      // Thick rolled knit cuff
+      ctx.fillStyle = accent.startsWith('#') ? mixHex(accent, '#000000', 0.25) : '#334155';
+      ctx.beginPath();
+      ctx.roundRect(hx - r - 1.2, hy - 5.6, (r + 1.2) * 2, 3.2, 1.4);
+      ctx.fill();
+      break;
+    case 'balaclava':
+      // Heist Balaclava: matte charcoal knit ski mask with peach eye-slit & mouth stitch
+      ctx.fillStyle = '#181b22';
+      ctx.beginPath();
+      ctx.arc(hx, hy, r + 0.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(hx - 5.2, hy + 5.5, 10.4, 4.2);
+      // Exposed eye slit around brow/eyes
+      ctx.fillStyle = '#f1c29b';
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx + 0.2 : hx - 7.4, hy - 3.4, 7.2, 3.2, 1.5);
+      ctx.fill();
+      // Focused dark eye inside slit
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.5, hy - 1.8, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle stitched mouth opening
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(f > 0 ? hx + 2.0 : hx - 5.2, hy + 2.6, 3.2, 1.4);
+      break;
+    case 'cowboy':
+      // Wide-brim saddle-brown cowboy Stetson with pinched crown & gold-buckled leather band
+      ctx.fillStyle = '#8b5a2b';
+      ctx.strokeStyle = '#4a2e14';
+      ctx.lineWidth = 1.05;
+      // Pinched high crown
+      ctx.beginPath();
+      ctx.moveTo(hx - 7.5, hy - 4.2);
+      ctx.lineTo(hx - 5.8, hy - 12.6);
+      ctx.quadraticCurveTo(hx, hy - 10.4, hx + 5.8, hy - 12.6);
+      ctx.lineTo(hx + 7.5, hy - 4.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Dark leather hatband + gold buckle
+      ctx.fillStyle = '#2c180a';
+      ctx.fillRect(hx - 7.2, hy - 6.6, 14.4, 2.2);
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(hx + f * 2.2 - 1.2, hy - 6.4, 2.4, 1.8);
+      // Sweeping upturned brim
+      ctx.strokeStyle = '#734820';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(hx - 13.5, hy - 5.4);
+      ctx.quadraticCurveTo(hx, hy - 2.6, hx + 13.5, hy - 5.4);
+      ctx.stroke();
+      break;
+    case 'cardboard_box':
+      // Corrugated kraft-brown cardboard box over head with tape seam & hand-cut eye holes
+      ctx.fillStyle = '#c28e54';
+      ctx.strokeStyle = '#6b4722';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(hx - 9.2, hy - 10.2, 18.4, 18.2);
+      ctx.strokeRect(hx - 9.2, hy - 10.2, 18.4, 18.2);
+      // Top packing tape stripe
+      ctx.fillStyle = '#e6cca4';
+      ctx.fillRect(hx - 9.0, hy - 10.0, 18.0, 2.4);
+      ctx.fillStyle = '#a3713c';
+      ctx.fillRect(hx - 9.0, hy + 5.2, 18.0, 2.6);
+      // Two crude cut-out dark eye holes + doodle mouth
+      ctx.fillStyle = '#111115';
+      ctx.beginPath();
+      ctx.arc(hx + f * 2.0, hy - 1.6, 1.75, 0, Math.PI * 2);
+      ctx.arc(hx + f * 6.2, hy - 1.6, 1.75, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#3f2812';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(hx + f * 1.6, hy + 2.8);
+      ctx.lineTo(hx + f * 6.4, hy + 2.4);
+      ctx.stroke();
+      break;
+    case 'gas_mask':
+      // Tactical rubber respirator hood, twin emerald lenses & protruding side filter canister
+      ctx.fillStyle = '#1f2429';
+      ctx.strokeStyle = '#0b0d10';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.arc(hx, hy, r + 0.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Protruding snout + ribbed round filter canister
+      ctx.fillStyle = '#2d343d';
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx + 3.5 : hx - 10.8, hy + 0.4, 7.3, 6.2, 2.0);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(f > 0 ? hx + 9.2 : hx - 11.4, hy + 1.4, 2.2, 4.2);
+      // Twin glowing emerald circular goggle lenses
+      ctx.fillStyle = '#10b981';
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.2, hy - 1.8, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.fillRect(hx + f * 4.2 - 1.1, hy - 3.2, 1.3, 1.1);
+      break;
+    case 'propeller_cap': {
+      // Multi-color beanie panels + animated spinning top propeller (faster with horizontal speed!)
+      const colors = ['#ef4444', '#facc15', '#3b82f6', '#22c55e'];
+      for (let i = 0; i < 4; i++) {
+        ctx.fillStyle = colors[i];
+        ctx.beginPath();
+        ctx.moveTo(hx, hy - 3.2);
+        ctx.arc(hx, hy - 3.2, r + 0.6, Math.PI + (i * Math.PI) / 4, Math.PI + ((i + 1) * Math.PI) / 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Small front bill
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = 2.0;
+      line(ctx, [v(hx + f * 3, hy - 3.4), v(hx + f * (r + 3.5), hy - 3.0)]);
+      // Brass stem + top hub
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 1.8;
+      line(ctx, [v(hx, hy - r - 2.6), v(hx, hy - r - 6.8)]);
+      // Animated propeller blade width oscillates smoothly faster as movement speed increases
+      const spinSpeed = 10 + Math.abs(pose.vx) * 0.09;
+      const bladeW = 2.2 + Math.abs(Math.cos(t * spinSpeed)) * 7.8;
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#991b1b';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(hx, hy - r - 7.0, bladeW, 1.75, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ef4444';
+      ctx.beginPath();
+      ctx.arc(hx, hy - r - 7.0, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'tricorne':
+      // Pirate Tricorne: dark 3-cornered captain hat with gold trim & white skull emblem
+      ctx.fillStyle = '#1c1411';
+      ctx.strokeStyle = '#f5b942';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(hx - 12.2, hy - 4.2);
+      ctx.quadraticCurveTo(hx - 6.5, hy - 14.2, hx + f * 1.5, hy - 11.4);
+      ctx.quadraticCurveTo(hx + 7.5, hy - 14.0, hx + 12.2, hy - 4.2);
+      ctx.quadraticCurveTo(hx, hy - 2.4, hx - 12.2, hy - 4.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Tiny white skull emblem on front
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(hx + f * 3.0, hy - 7.8, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(hx + f * 3.0 - 1.1, hy - 6.4, 2.2, 1.0);
+      break;
+    case 'knight_helm': {
+      // Steel medieval helm with cross-slit visor & animated flowing feather plume!
+      const plumeTrail = clamp((-f * pose.vx) / 200, -0.7, 1.5);
+      const wave = Math.sin(t * 9.5) * 1.8;
+      // Animated flowing red/accent crest plume behind crown
+      ctx.fillStyle = '#dc2626';
+      ctx.beginPath();
+      ctx.moveTo(hx - f * 1.5, hy - r - 1.5);
+      ctx.quadraticCurveTo(hx - f * (8 + plumeTrail * 4), hy - r - 7.2 + wave, hx - f * (13 + plumeTrail * 6), hy - r - 1.5 + wave * 1.3);
+      ctx.quadraticCurveTo(hx - f * (7 + plumeTrail * 3), hy - r - 2.2, hx - f * 1.0, hy - r + 1.0);
+      ctx.closePath();
+      ctx.fill();
+      // Forged steel armet dome & chinplate
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(hx, hy - 0.5, r + 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Specular steel highlight
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(hx - 4.5, hy - 7.2, 5.5, 2.2);
+      // Dark medieval T-cross visor slit
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(f > 0 ? hx + 0.5 : hx - 8.5, hy - 2.6, 8.0, 2.1);
+      ctx.fillRect(hx + f * 4.2 - 0.9, hy - 2.6, 1.8, 7.6);
+      break;
+    }
+    case 'hazmat_hood':
+      // Bright yellow biohazard containment hood + wide cyan curved shield
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#854d0e';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(hx, hy, r + 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillRect(hx - 6.0, hy + 5.8, 12.0, 3.8);
+      // Sealed dark rubber gasket + wide curved cyan faceplate
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx - 0.5 : hx - 8.9, hy - 5.0, 9.4, 8.6, 3.2);
+      ctx.fill();
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx + 0.6 : hx - 7.8, hy - 3.9, 7.2, 6.4, 2.4);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.fillRect(f > 0 ? hx + 2.2 : hx - 6.2, hy - 3.0, 3.4, 1.2);
+      break;
+    case 'astronaut':
+      // Oversized glossy white EVA space helmet with gold-reflective faceplate & comms antenna
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.3;
+      line(ctx, [v(hx - f * 7.5, hy - 4), v(hx - f * 9.5, hy - 13.5)]);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(hx - f * 9.5, hy - 13.5, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+      // White pressurized shell
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(hx, hy - 0.4, r + 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Metallic neck collar ring
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(hx - 6.6, hy + 6.8, 13.2, 2.6);
+      // Iconic curved gold-mirrored EVA visor
+      ctx.fillStyle = '#f59e0b';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx - 0.8 : hx - 9.4, hy - 5.4, 10.2, 8.8, 4.0);
+      ctx.fill();
+      ctx.stroke();
+      // Bright sun-glint arc on gold faceplate
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 5.2, hy - 2.6, 2.4, 1.2, -0.35 * f, 0, Math.PI * 2);
+      ctx.fill();
+      break;
     case 'beret':
       ctx.fillStyle = accent;
       ctx.beginPath();
@@ -1840,22 +2321,29 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.fillStyle = '#14171d';
       ctx.fillRect(hx - r, hy - 5.2, r * 2, 1.8);
       break;
-    case 'crown':
+    case 'crown': {
+      // Mythic Apex Crown — gleaming gold crown with imperial purple jewel centerpiece
       ctx.fillStyle = '#ffd44d';
       ctx.beginPath();
-      ctx.moveTo(hx - 6.5, hy - 5.5);
-      ctx.lineTo(hx - 7, hy - 12.5);
-      ctx.lineTo(hx - 3, hy - 8.5);
-      ctx.lineTo(hx, hy - 14);
-      ctx.lineTo(hx + 3, hy - 8.5);
-      ctx.lineTo(hx + 7, hy - 12.5);
-      ctx.lineTo(hx + 6.5, hy - 5.5);
+      ctx.moveTo(hx - 6.8, hy - 5.5);
+      ctx.lineTo(hx - 7.4, hy - 12.8);
+      ctx.lineTo(hx - 3.2, hy - 8.6);
+      ctx.lineTo(hx, hy - 14.5);
+      ctx.lineTo(hx + 3.2, hy - 8.6);
+      ctx.lineTo(hx + 7.4, hy - 12.8);
+      ctx.lineTo(hx + 6.8, hy - 5.5);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = '#9b6b08';
       ctx.lineWidth = 1;
       ctx.stroke();
+      // Imperial purple Mythic gem in center of crown
+      ctx.fillStyle = resolveSkinColor('royal_amethyst', t);
+      ctx.beginPath();
+      ctx.arc(hx, hy - 8.0, 1.5, 0, Math.PI * 2);
+      ctx.fill();
       break;
+    }
     case 'helmet':
     case 'nvg':
       // Raised rim so the visor slit underneath stays clearly readable
@@ -1897,12 +2385,17 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
     case 'ghostface':
     case 'blonde_girl':
     case 'trump':
+    case 'maduro':
+    case 'oni_mask':
       drawStickmanMask(ctx, look.skin.head, hx, hy, f, pose.vx, pose.vy ?? 0, t);
       break;
   }
 
   // 2. Draw VISOR / OPTICS ON TOP of headgear front edge so both stay clearly distinguishable
-  const rainbowVisor = look.skin.visor === 'rainbow_visor' ? resolveSkinColor('rainbow', t + 0.2) : accent;
+  const rainbowVisor =
+    look.skin.visor === 'rainbow_visor' || look.skin.visor === 'holo_prism'
+      ? resolveSkinColor('rainbow', t + 0.2)
+      : accent;
   switch (look.skin.visor) {
     case 'visor':
     case 'rainbow_visor':
@@ -1948,9 +2441,168 @@ function drawHeadGear(ctx: CanvasRenderingContext2D, pose: Pose, look: Look): vo
       ctx.fillStyle = 'rgba(255,255,255,0.58)';
       ctx.fillRect(f > 0 ? hx + 3 : hx - 6, hy - 2.8, 2.6, 0.9);
       break;
+    case 'aviators':
+      // Gold wire-frame teardrop tinted aviators
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 1.05;
+      line(ctx, [v(hx - f * 2.5, hy - 2.4), v(hx + f * 8.2, hy - 2.4)]);
+      ctx.fillStyle = '#14332a';
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 5.0, hy - 0.8, 3.2, 2.4, 0.15 * f, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(253,224,71,0.55)';
+      ctx.lineWidth = 0.9;
+      line(ctx, [v(hx + f * 3.4, hy - 1.8), v(hx + f * 5.4, hy + 0.4)]);
+      break;
+    case 'safety_glasses':
+      // Clear icy-blue polycarbonate wrap-around safety glasses
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.1;
+      line(ctx, [v(hx - f * 3.5, hy - 2.2), v(hx + f * 2.0, hy - 2.2)]);
+      ctx.fillStyle = 'rgba(186, 230, 253, 0.56)';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.roundRect(f > 0 ? hx + 0.4 : hx - 8.8, hy - 3.6, 8.4, 4.2, 1.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.fillRect(f > 0 ? hx + 2.4 : hx - 6.8, hy - 2.9, 3.4, 0.95);
+      break;
+    case 'pixel_shades':
+      // Iconic chunky stepped 8-bit black pixel thug shades with crisp white pixel glint squares
+      ctx.fillStyle = '#050506';
+      ctx.fillRect(f > 0 ? hx - 1.5 : hx - 8.8, hy - 3.4, 10.3, 2.2);
+      ctx.fillRect(f > 0 ? hx + 1.2 : hx - 8.2, hy - 1.2, 7.0, 2.0);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(f > 0 ? hx + 2.4 : hx - 7.0, hy - 2.6, 1.5, 1.4);
+      ctx.fillRect(f > 0 ? hx + 4.4 : hx - 5.0, hy - 1.2, 1.5, 1.4);
+      break;
+    case 'welding_goggles':
+      // Heavy bronze industrial welding cups + dark emerald glass + leather strap
+      ctx.fillStyle = '#3f2e21';
+      ctx.fillRect(hx - r - 0.3, hy - 2.8, r * 2 + 0.6, 2.4);
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(hx + f * 5.2, hy - 1.5, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#065f46';
+      ctx.beginPath();
+      ctx.arc(hx + f * 5.2, hy - 1.5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(hx + f * 5.2 - 1.0, hy - 2.7, 1.2, 1.0);
+      break;
+    case 'disguise':
+      // Classic Groucho novelty disguise: horn-rimmed glasses, bushy brow, bulbous nose & novelty stache
+      ctx.fillStyle = '#18181b';
+      ctx.fillRect(f > 0 ? hx + 1.0 : hx - 8.4, hy - 5.2, 7.4, 1.6); // bushy eyebrow
+      ctx.strokeStyle = '#111115';
+      ctx.lineWidth = 1.3;
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.8, hy - 1.8, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Bulbous comedic peach nose
+      ctx.fillStyle = '#f5b895';
+      ctx.strokeStyle = '#b46f4e';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 7.6, hy + 0.8, 2.6, 2.0, 0.2 * f, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Hanging dark novelty mustache
+      ctx.fillStyle = '#18181b';
+      ctx.beginPath();
+      ctx.ellipse(hx + f * 6.2, hy + 3.4, 3.6, 1.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case 'cyber_scan': {
+      // Sleek neon-cyan HUD targeting visor with animated sweeping scanner dot
+      ctx.fillStyle = '#09141f';
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(hx + f * 0.2, hy - 3.8);
+      ctx.lineTo(hx + f * 9.6, hy - 2.6);
+      ctx.lineTo(hx + f * 8.4, hy + 1.0);
+      ctx.lineTo(hx + f * 0.2, hy + 0.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      const scanPos = 0.5 + 0.5 * Math.sin(t * 7.5);
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillRect(hx + f * (1.4 + scanPos * 6.4) - 0.9, hy - 2.3, 1.8, 2.2);
+      break;
+    }
+    case 'laser_monocle': {
+      // Tactical cybernetic monocle with pulsing red laser emitter
+      const pulse = 0.65 + 0.35 * Math.sin(t * 9.0);
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.8, hy - 1.4, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgba(239, 68, 68, ${pulse})`;
+      ctx.beginPath();
+      ctx.arc(hx + f * 4.8, hy - 1.4, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle short red laser emitter glint out front
+      ctx.strokeStyle = `rgba(248, 113, 113, ${pulse * 0.6})`;
+      ctx.lineWidth = 1.1;
+      line(ctx, [v(hx + f * 6.5, hy - 1.4), v(hx + f * 15.5, hy - 1.4)]);
+      break;
+    }
+    case 'ski_mirror': {
+      // Wide curved athletic ski goggles with vibrant orange-magenta-cyan mirror sheen
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(hx - r - 0.4, hy - 2.8, r * 2 + 0.8, 2.6);
+      const gx = f > 0 ? hx - 0.6 : hx - 8.6;
+      const g = ctx.createLinearGradient(gx, hy - 4.2, gx + 9.2, hy + 1.2);
+      g.addColorStop(0, '#f97316');
+      g.addColorStop(0.5, '#ec4899');
+      g.addColorStop(1, '#22d3ee');
+      ctx.fillStyle = g;
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.roundRect(gx, hy - 4.2, 9.2, 5.2, 2.3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.fillRect(gx + 2.0, hy - 3.3, 4.4, 1.0);
+      break;
+    }
+    case 'holo_prism': {
+      // Legendary angular wrap shades with animated rainbow prismatic lens & holographic glow
+      const colA = resolveSkinColor('rainbow', t * 0.75);
+      const colB = resolveSkinColor('rainbow', t * 0.75 + 0.35);
+      const sx = f > 0 ? hx - 1.0 : hx - 9.2;
+      const grad = ctx.createLinearGradient(sx, hy - 3.6, sx + 10.2, hy + 0.8);
+      grad.addColorStop(0, colA);
+      grad.addColorStop(1, colB);
+      ctx.fillStyle = grad;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(hx - f * 1.0, hy - 3.6);
+      ctx.lineTo(hx + f * 9.8, hy - 3.2);
+      ctx.lineTo(hx + f * 8.2, hy + 0.8);
+      ctx.lineTo(hx + f * 0.8, hy + 0.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      ctx.fillRect(f > 0 ? hx + 3.2 : hx - 6.6, hy - 2.6, 3.2, 0.9);
+      break;
+    }
     default: {
-      // Full-face masks have their own custom eyes/features unless a visor/shades optic is layered over them
-      if (isFullFaceMask(look.skin.head)) break;
+      // Full-face masks & sealed helmets have their own custom eyes/features unless an optic is layered over them
+      if (hidesDefaultEye(look.skin.head)) break;
       // simple white eye for facing readability (dark outline so it pops on rainbow head too)
       ctx.fillStyle = '#0b0c0f';
       ctx.beginPath();

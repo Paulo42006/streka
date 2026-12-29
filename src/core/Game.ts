@@ -395,7 +395,7 @@ export class Game {
       },
       onCrateReveal: (rarity) => {
         this.audio.unlock();
-        this.audio.crateReveal(rarity);
+        this.audio.crateReveal(rarity === 'mythic' ? 'legendary' : rarity);
       },
       onOpenAdmin: () => {
         this.adminPanel.open();
@@ -3348,6 +3348,10 @@ export class Game {
           drawStickmanGhost(ctx, g.pose, p.skin.color, a);
         }
         const pose = computePose(p.poseInput());
+        p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, this.lastRawDt || 1 / 60, {
+          rolling: p.rolling,
+          recoil: p.recoil,
+        });
         const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
         drawStickman(ctx, pose, {
           skin: p.skin,
@@ -3357,6 +3361,7 @@ export class Game {
           hasJetpack: p.hasJetpack,
           jetpacking: p.jetpacking,
           carryingFlag: p.carryingFlag,
+          backSim: p.backSim,
         });
         if (this.state !== 'menu') {
           const isLocal = p.id === this.localId;

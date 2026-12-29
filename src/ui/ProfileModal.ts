@@ -1,6 +1,6 @@
 import type { BotPersonality } from '../ai/BotController';
 import { getKit } from '../data/kits';
-import { DEFAULT_SKIN, type SkinLoadout } from '../data/skins';
+import { DEFAULT_SKIN, highestEquippedRarity, type SkinLoadout } from '../data/skins';
 import { normalizeXpCarryover, xpForLevel, type Profile } from '../data/storage';
 import { computePose, drawStickman } from '../entities/Stickman';
 import { WEAPONS } from '../entities/Weapon';
@@ -557,15 +557,26 @@ export class ProfileModal {
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // Subtle dark tactical vignette plate behind stickman
+    // Subtle dark tactical vignette plate behind stickman (accented for Mythic / Legendary loadouts)
+    const topRar = highestEquippedRarity(skin);
     const grad = ctx.createRadialGradient(canvas.width / 2, canvas.height * 0.48, 6, canvas.width / 2, canvas.height * 0.5, 48);
-    grad.addColorStop(0, 'rgba(56, 189, 248, 0.14)');
-    grad.addColorStop(1, 'rgba(10, 14, 22, 0.02)');
+    if (topRar === 'mythic') {
+      grad.addColorStop(0, 'rgba(155, 48, 255, 0.34)');
+      grad.addColorStop(0.6, 'rgba(192, 132, 252, 0.14)');
+      grad.addColorStop(1, 'rgba(14, 6, 28, 0.04)');
+    } else if (topRar === 'legendary') {
+      grad.addColorStop(0, 'rgba(255, 212, 77, 0.24)');
+      grad.addColorStop(0.6, 'rgba(34, 211, 238, 0.14)');
+      grad.addColorStop(1, 'rgba(10, 14, 22, 0.02)');
+    } else {
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.14)');
+      grad.addColorStop(1, 'rgba(10, 14, 22, 0.02)');
+    }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     const pose = computePose({
-      x: canvas.width / 2,
+      x: canvas.width / 2 + 2,
       y: canvas.height - 14,
       facing: 1,
       aim: -0.06,
@@ -575,7 +586,7 @@ export class ProfileModal {
       runPhase: 0,
       speed: 0,
       grounded: true,
-      vx: 0,
+      vx: 70,
       vy: 0,
       wall: 0,
       ladder: false,
@@ -591,7 +602,7 @@ export class ProfileModal {
       wallDetach: -1,
       wallDetachDir: 1,
       wallDetachJump: false,
-      time: 0.4,
+      time: 0.7,
     });
     drawStickman(ctx, pose, { skin, team: 0 });
   }
