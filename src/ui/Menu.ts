@@ -2226,7 +2226,7 @@ export class Menu {
                   <button type="button" class="aa-seg-btn ${perfMode === 'performance' ? 'active' : ''}" data-perf-mode="performance">Performance</button>
                 </div>
               </div>
-              <div class="gp-assist-note">Auto dynamically scales render resolution &amp; particle budgets to keep 60+ FPS — zero impact on physics, aiming, or hitboxes.</div>
+              <div class="gp-assist-note">Auto keeps crisp native resolution &amp; 60 Hz cloth, trimming only excess particles under heavy CPU load. Performance is an opt-in low-spec preset.</div>
               <div class="settings-row settings-row-plain" style="margin-top:8px;">
                 <span>Camera Kick &amp; Shake</span>
                 <div class="aa-seg-group" role="group" aria-label="Camera Kick and Screen Shake">

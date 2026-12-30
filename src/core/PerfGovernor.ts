@@ -51,59 +51,58 @@ export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
   high: {
     tier: 'high',
     label: 'HIGH',
-    renderScale: 0.9,
-    particleCap: 180,
-    particleRate: 0.8,
+    renderScale: 1.0,
+    particleCap: 190,
+    particleRate: 0.85,
     enableGlow: true,
-    ambientRate: 0.65,
+    ambientRate: 0.75,
     clothStepEvery: 1,
-    maxClothNodes: 5,
+    maxClothNodes: 6,
     maxRagdolls: 10,
     ragdollIters: 6,
   },
   balanced: {
     tier: 'balanced',
     label: 'BALANCED',
-    renderScale: 0.8,
-    particleCap: 125,
-    particleRate: 0.55,
+    renderScale: 1.0,
+    particleCap: 140,
+    particleRate: 0.65,
     enableGlow: true,
-    ambientRate: 0.3,
-    clothStepEvery: 2,
-    maxClothNodes: 4,
-    maxRagdolls: 7,
+    ambientRate: 0.4,
+    clothStepEvery: 1,
+    maxClothNodes: 5,
+    maxRagdolls: 8,
     ragdollIters: 4,
   },
+  // LOW is strictly opt-in via the Settings "Performance" preset (never auto-engaged in Auto mode)
   low: {
     tier: 'low',
     label: 'LOW',
-    renderScale: 0.7,
-    particleCap: 75,
-    particleRate: 0.35,
+    renderScale: 1.0,
+    particleCap: 85,
+    particleRate: 0.45,
     enableGlow: false,
     ambientRate: 0.0,
-    clothStepEvery: 2,
+    clothStepEvery: 1,
     maxClothNodes: 4,
-    maxRagdolls: 5,
+    maxRagdolls: 6,
     ragdollIters: 4,
   },
 };
 
 export const PERF_THRESHOLDS = {
-  /** Sustained frame interval (ms) that triggers a step-down on 60Hz+ displays. */
-  stepDownFrameMs: 17.5,
-  /** Sustained JS+Canvas work time (ms) that triggers a step-down proactively. */
-  stepDownWorkMs: 13.5,
-  /** Seconds of sustained over-budget frames required before stepping down. */
-  stepDownDwellSec: 1.2,
-  /** Sustained frame interval (ms) required to consider stepping back up. */
-  stepUpFrameMs: 13.5,
-  /** Sustained JS+Canvas work time (ms) required to consider stepping back up. */
-  stepUpWorkMs: 9.5,
+  /** Sustained actual JS+Canvas work time (ms) required to step down (never driven by V-Sync frame interval!). */
+  stepDownWorkMs: 16.0,
+  /** Seconds of sustained over-budget work required before stepping down. */
+  stepDownDwellSec: 2.0,
+  /** Sustained actual JS+Canvas work time (ms) required to step back up cleanly to full ULTRA. */
+  stepUpWorkMs: 10.5,
   /** Seconds of sustained headroom required before stepping back up. */
-  stepUpDwellSec: 5.0,
+  stepUpDwellSec: 3.0,
   /** Cooldown between automatic tier transitions to prevent flicker. */
-  transitionCooldownSec: 2.5,
+  transitionCooldownSec: 3.0,
+  /** Auto mode never drops below BALANCED (index 2), preserving crisp resolution, glow, and 60Hz cloth. */
+  maxAutoTierIdx: 2,
 } as const;
 
 export interface DevProfileTimings {
@@ -268,17 +267,15 @@ export class PerfGovernor {
       return false;
     }
 
-    const overBudget =
-      this.frameMsEma > PERF_THRESHOLDS.stepDownFrameMs ||
-      this.workMsEma > PERF_THRESHOLDS.stepDownWorkMs;
-    const hasHeadroom =
-      this.frameMsEma < PERF_THRESHOLDS.stepUpFrameMs &&
-      this.workMsEma < PERF_THRESHOLDS.stepUpWorkMs;
+    // Drive Auto tier strictly from actual CPU/Canvas work time (`workMsEma`),
+    // NEVER V-Sync frame interval (`frameMsEma`), so 60 Hz displays never get trapped in low tiers!
+    const overBudget = this.workMsEma > PERF_THRESHOLDS.stepDownWorkMs;
+    const hasHeadroom = this.workMsEma < PERF_THRESHOLDS.stepUpWorkMs;
 
     if (overBudget) {
       this.overBudgetSec += dtSec;
       this.headroomSec = 0;
-      if (this.overBudgetSec >= PERF_THRESHOLDS.stepDownDwellSec && this.tierIdx < PERF_TIERS.length - 1) {
+      if (this.overBudgetSec >= PERF_THRESHOLDS.stepDownDwellSec && this.tierIdx < PERF_THRESHOLDS.maxAutoTierIdx) {
         this.tierIdx++;
         this.overBudgetSec = 0;
         this.headroomSec = 0;

@@ -402,7 +402,7 @@ export class Game {
       onPerfModeChange: () => {
         this.perf.setMode(this.profile.data.perfMode ?? 'auto');
         this.camera.shakeEnabled = this.profile.data.cameraShake ?? true;
-        this.applyPerfBudget();
+        this.applyPerfBudget(true);
       },
       onAnnouncerPreview: () => {
         this.audio.unlock();
@@ -1043,11 +1043,11 @@ export class Game {
     this.lastFlagCueAt = -99;
   }
 
-  /** Applies live PerfGovernor visual budget to render scale & particle caps without disturbing physics. */
-  private applyPerfBudget(): void {
+  /** Applies live PerfGovernor visual budget without mid-match canvas reallocation unless user explicitly switched preset. */
+  private applyPerfBudget(allowResize = false): void {
     const b = this.perf.budget;
     this.particles.applyBudget(b);
-    this.resize();
+    if (allowResize) this.resize();
   }
 
   private countActiveFighters(): number {
@@ -1060,10 +1060,10 @@ export class Game {
   }
 
   private resize(): void {
-    // Base DPR capped at 1.0, scaled cleanly by PerfGovernor (1.0 -> 0.9 -> 0.8 -> 0.7); CSS size & mouse coords stay exact
-    const baseDpr = Math.min(window.devicePixelRatio || 1, 1.0);
-    const scale = this.perf ? this.perf.budget.renderScale : 1.0;
-    this.dpr = baseDpr * scale;
+    // Crisp native DPR up to 2.0 in Auto & High (zero blurry scaling or mid-match canvas reallocation);
+    // explicit opt-in "Performance" preset caps DPR at 1.0 for very weak GPUs.
+    const maxDpr = this.perf && this.perf.currentMode === 'performance' ? 1.0 : 2.0;
+    this.dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     this.cssW = window.innerWidth;
     this.cssH = window.innerHeight;
     const targetW = Math.max(320, Math.round(this.cssW * this.dpr));
