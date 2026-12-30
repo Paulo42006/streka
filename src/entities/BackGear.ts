@@ -72,7 +72,7 @@ export class BackGearSim {
     vy: number,
     time: number,
     dt: number,
-    opts?: { rolling?: boolean; recoil?: number; previewBreeze?: number },
+    opts?: { rolling?: boolean; recoil?: number; previewBreeze?: number; maxNodes?: number; skipSim?: boolean },
   ): void {
     const g: BackGear = gear ?? 'none';
     if (g === 'none') {
@@ -90,6 +90,24 @@ export class BackGearSim {
     }
 
     const spec = CLOTH_SPECS[g];
+    const targetCount = spec ? Math.max(4, Math.min(spec.count, opts?.maxNodes ?? spec.count)) : 0;
+
+    // On alternate-frame skip (BALANCED/LOW PerfGovernor tiers), keep root pinned cleanly with zero detachment
+    if (opts?.skipSim && this.initialized) {
+      if (spec && this.nodes.length >= 2) {
+        const dx = anchorX - this.nodes[0].x;
+        const dy = anchorY - this.nodes[0].y;
+        this.nodes[0].x = anchorX;
+        this.nodes[0].y = anchorY;
+        this.nodes[0].px = anchorX;
+        this.nodes[0].py = anchorY;
+        for (let i = 1; i < this.nodes.length; i++) {
+          this.nodes[i].x += dx * 0.55;
+          this.nodes[i].y += dy * 0.55;
+        }
+      }
+      return;
+    }
 
     // ---- Secondary spring bounce / tilt for backpacks, tanks, sheaths, wings ----
     if (!this.initialized) {
@@ -131,12 +149,12 @@ export class BackGearSim {
     const ady = anchorY - this.prevAnchorY;
     const teleported =
       !this.initialized ||
-      this.nodes.length !== spec.count ||
+      this.nodes.length !== targetCount ||
       adx * adx + ady * ady > 14400;
 
     if (teleported) {
       this.nodes = [];
-      for (let i = 0; i < spec.count; i++) {
+      for (let i = 0; i < targetCount; i++) {
         const nx = anchorX - facing * i * spec.segLen * 0.72;
         const ny = anchorY + i * spec.segLen * 0.65;
         this.nodes.push({ x: nx, y: ny, px: nx, py: ny });

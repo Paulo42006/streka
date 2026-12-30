@@ -329,7 +329,15 @@ export class HUD {
       `<span class="hud-ping-mode">${mode.toUpperCase()}</span>${gpHtml}`;
   }
 
+  private deathTintActive = false;
+  private tabVisible = false;
+  private lastTabKey = '';
+  private kfHitScratch: KillFeedHitRect[] = [];
+  private _reticleState = { spread: 6, hitAlpha: 0, hitRed: false, hitKill: false };
+
   setDeathTint(active: boolean): void {
+    if (this.deathTintActive === active) return;
+    this.deathTintActive = active;
     this.deathTintEl.classList.toggle('active', active);
   }
 
@@ -354,13 +362,28 @@ export class HUD {
     transport: TransportMode = 'local',
     isHost = false,
   ): void {
-    this.tabEl.classList.toggle('active', show && !!world);
-    if (!show || !world) return;
+    const visible = show && !!world;
+    if (visible !== this.tabVisible) {
+      this.tabVisible = visible;
+      this.tabEl.classList.toggle('active', visible);
+      if (!visible) this.lastTabKey = '';
+    }
+    if (!visible || !world) return;
+    const secs = Math.max(0, Math.ceil(world.match.timeLeft));
+    const shownMs = isHost ? 0 : Math.max(0, Math.round(pingMs));
+    // Strict dirty-check before rebuilding Tab Scoreboard DOM
+    let sig = `${world.map.id}|${world.mode}|${world.match.round}|${secs}|${shownMs}`;
+    for (let i = 0; i < world.players.length; i++) {
+      const p = world.players[i];
+      sig += `;${p.id},${p.alive ? 1 : 0},${p.kills},${p.deaths},${p.headshots},${p.gunTier}`;
+    }
+    if (sig === this.lastTabKey) return;
+    this.lastTabKey = sig;
+
     const isGunGame = world.mode === 'gungame';
     const sorted = isGunGame
       ? [...world.players].sort((a, b) => b.gunTier - a.gunTier || b.kills - a.kills || a.deaths - b.deaths)
       : [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.damageDealt - a.damageDealt);
-    const secs = Math.max(0, Math.ceil(world.match.timeLeft));
     const mm = Math.floor(secs / 60);
     const ss = String(secs % 60).padStart(2, '0');
     const totalTiers = GUN_GAME_LADDER.length;
@@ -422,14 +445,14 @@ export class HUD {
     </div>`;
   }
 
-  /** Exposed so Game can sync the zero-lag GPU crosshair without per-frame canvas lag. */
+  /** Exposed so Game can sync the zero-lag GPU crosshair without per-frame allocations. */
   get reticleState(): { spread: number; hitAlpha: number; hitRed: boolean; hitKill: boolean } {
-    return {
-      spread: this.crosshairSpread,
-      hitAlpha: this.hitMarkerT > 0 ? Math.min(1, this.hitMarkerT / 0.14) : 0,
-      hitRed: this.hitMarkerHead || this.hitMarkerKill,
-      hitKill: this.hitMarkerKill,
-    };
+    const rs = this._reticleState;
+    rs.spread = this.crosshairSpread;
+    rs.hitAlpha = this.hitMarkerT > 0 ? Math.min(1, this.hitMarkerT / 0.14) : 0;
+    rs.hitRed = this.hitMarkerHead || this.hitMarkerKill;
+    rs.hitKill = this.hitMarkerKill;
+    return rs;
   }
 
   reset(): void {
@@ -860,7 +883,10 @@ export class HUD {
   private drawKillFeed(ctx: CanvasRenderingContext2D, cssW: number): void {
     let y = 40;
     const xRight = cssW - 18;
-    const hitRects: KillFeedHitRect[] | null = this.kfInteractive ? [] : null;
+    if (this.kfInteractive) {
+      this.kfHitScratch.length = 0;
+    }
+    const hitRects: KillFeedHitRect[] | null = this.kfInteractive ? this.kfHitScratch : null;
     ctx.save();
     for (const e of this.feed) {
       const alpha = Math.min(1, e.life / 1.0);

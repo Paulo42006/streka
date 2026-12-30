@@ -46,6 +46,7 @@ import { BestKillReplay } from './BestKillReplay';
 import { Camera } from './Camera';
 import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
+import { PerfGovernor } from './PerfGovernor';
 import { pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
@@ -172,8 +173,13 @@ export class Game {
   private ragdolls: Ragdoll[] = [];
   private hud: HUD;
   private potg: BestKillReplay;
+  private perf: PerfGovernor;
   private lastRawDt = FIXED_DT;
   private menuRenderAcc = 0;
+  private lastChX = -9999;
+  private lastChY = -9999;
+  private cmdScratch = new Map<number, PlayerCommand>();
+  private panVolScratch = { vol: 0, pan: 0 };
   private hudInputState = {
     gamepadConnected: false,
     inputMode: 'kbm' as 'kbm' | 'gamepad',
@@ -282,7 +288,10 @@ export class Game {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false })!;
     this.map = createMap(this.profile.data.map ?? 'industrial');
-    this.particles = new ParticleSystem(this.map.solids);
+    this.perf = new PerfGovernor(this.profile.data.perfMode ?? 'auto');
+    this.perf.mountDevOverlay(overlay);
+    this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
+    this.particles.applyBudget(this.perf.budget);
     this.syncAudioSettings();
     this.announcer.preload();
 
@@ -388,6 +397,10 @@ export class Game {
       onAudioSettingsChange: () => {
         this.audio.unlock();
         this.syncAudioSettings();
+      },
+      onPerfModeChange: () => {
+        this.perf.setMode(this.profile.data.perfMode ?? 'auto');
+        this.applyPerfBudget();
       },
       onAnnouncerPreview: () => {
         this.audio.unlock();
@@ -903,6 +916,7 @@ export class Game {
     this.chEl.remove();
     this.rotateOverlayEl.remove();
     this.potg.destroy();
+    this.perf.destroy();
     this.chat.destroy();
   }
 
@@ -1027,13 +1041,31 @@ export class Game {
     this.lastFlagCueAt = -99;
   }
 
+  /** Applies live PerfGovernor visual budget to render scale & particle caps without disturbing physics. */
+  private applyPerfBudget(): void {
+    const b = this.perf.budget;
+    this.particles.applyBudget(b);
+    this.resize();
+  }
+
+  private countActiveFighters(): number {
+    let n = 0;
+    const pl = this.world.players;
+    for (let i = 0; i < pl.length; i++) {
+      if (!pl[i].disconnected) n++;
+    }
+    return n;
+  }
+
   private resize(): void {
-    // Cap DPR at 1.0 for locked high FPS on integrated laptop GPUs; only resize GPU buffer on actual change
-    this.dpr = Math.min(window.devicePixelRatio || 1, 1.0);
+    // Base DPR capped at 1.0, scaled cleanly by PerfGovernor (1.0 -> 0.9 -> 0.8 -> 0.7); CSS size & mouse coords stay exact
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 1.0);
+    const scale = this.perf ? this.perf.budget.renderScale : 1.0;
+    this.dpr = baseDpr * scale;
     this.cssW = window.innerWidth;
     this.cssH = window.innerHeight;
-    const targetW = Math.round(this.cssW * this.dpr);
-    const targetH = Math.round(this.cssH * this.dpr);
+    const targetW = Math.max(320, Math.round(this.cssW * this.dpr));
+    const targetH = Math.max(180, Math.round(this.cssH * this.dpr));
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -1066,7 +1098,8 @@ export class Game {
           : 'industrial'
         : rawMapId;
     this.map = createMap(targetMapId);
-    this.particles = new ParticleSystem(this.map.solids);
+    this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
+    this.particles.applyBudget(this.perf.budget);
     const dur = 120;
     const world = new World(this.map, mode, dur);
     world.match.round = this.round;
@@ -1255,7 +1288,8 @@ export class Game {
           ? pick(PLAYABLE_MAPS)
           : room.map;
     this.map = createMap(resolvedMap);
-    this.particles = new ParticleSystem(this.map.solids);
+    this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
+    this.particles.applyBudget(this.perf.budget);
     const world = new World(this.map, room.mode, 120);
     world.match.round = this.round;
     this.bots = [];
@@ -1377,7 +1411,8 @@ export class Game {
     this.netInputTimer = 0;
     this.netIdleTimer = 0;
     this.map = createMap(resolvedMap);
-    this.particles = new ParticleSystem(this.map.solids);
+    this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
+    this.particles.applyBudget(this.perf.budget);
     const world = new World(this.map, room.mode, 120);
     world.resetClientPrediction();
     this.bots = [];
@@ -1657,9 +1692,12 @@ export class Game {
 
   // ================================================================ loop
   private loop = (now: number): void => {
-    const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
+    const workStart = performance.now();
+    const frameIntervalMs = Math.max(0, now - this.lastTime);
+    const rawDt = Math.min(0.05, frameIntervalMs / 1000);
     this.lastTime = now;
     this.lastRawDt = rawDt;
+    this.perf.beginFrame();
 
     // Poll Gamepad meta controls (auto input switch, Start/Options pause, View/Share scoreboard, spectate, sandbox)
     const gpMeta = this.gamepad.pollMeta(this.state === 'playing' || this.state === 'paused');
@@ -1796,6 +1834,14 @@ export class Game {
       this.menuRenderAcc = 0;
       this.render();
     }
+
+    const workMs = performance.now() - workStart;
+    const isActiveMatch = this.state === 'playing' && !this.potg.active && !document.hidden;
+    if (this.perf.endFrame(frameIntervalMs, workMs, isActiveMatch)) {
+      this.applyPerfBudget();
+    }
+    this.perf.updateDevOverlay(rawDt, this.state !== 'menu', this.particles.list.length, this.world.projectiles.length);
+
     this.raf = requestAnimationFrame(this.loop);
   };
 
@@ -1837,7 +1883,13 @@ export class Game {
 
     if (this.gamepad.activeMode === 'gamepad') {
       const pos = this.getReticleScreenPos();
-      this.chEl.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+      const rx = Math.round(pos.x * 2) / 2;
+      const ry = Math.round(pos.y * 2) / 2;
+      if (rx !== this.lastChX || ry !== this.lastChY) {
+        this.lastChX = rx;
+        this.lastChY = ry;
+        this.chEl.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+      }
     }
     const assistOn = this.gamepad.activeMode === 'gamepad' && this.gamepad.assistLocked;
     if (assistOn !== this.lastChAssist) {
@@ -1983,7 +2035,8 @@ export class Game {
         }
       }
     } else {
-      const commands = new Map<number, PlayerCommand>();
+      const commands = this.cmdScratch;
+      commands.clear();
 
       // Local player input (KBM pure manual aiming OR Gamepad with controller-only aim assist)
       if (local && this.state === 'playing' && this.world.match.phase !== 'ended') {
@@ -2026,15 +2079,20 @@ export class Game {
       }
 
       // Bots
-      for (const bot of this.bots) {
+      const aiT0 = this.perf.devEnabled ? performance.now() : 0;
+      for (let i = 0; i < this.bots.length; i++) {
+        const bot = this.bots[i];
         commands.set(bot.id, bot.update(this.world, dt));
       }
+      if (this.perf.devEnabled) this.perf.addAiMs(performance.now() - aiT0);
 
+      const updT0 = this.perf.devEnabled ? performance.now() : 0;
       this.world.step(dt, commands);
       if ((this.netRole === 'host' || this.soloBridged) && this.world.events.length > 0) {
         this.net.sendWorldEvents(this.world.events);
       }
       this.consumeEvents();
+      if (this.perf.devEnabled) this.perf.addUpdateMs(performance.now() - updT0);
 
       // Broadcast authoritative world snapshot at 24 Hz (~41.7 ms) when hosting or silently bridged to an Admin
       if (this.netRole === 'host' || this.soloBridged) {
@@ -2072,7 +2130,7 @@ export class Game {
           }
         }
       } else if (this.world.match.phase === 'live') {
-        if (!this.fightAnnounced && this.world.players.filter((p) => !p.disconnected).length >= 2) {
+        if (!this.fightAnnounced && this.countActiveFighters() >= 2) {
           this.fightAnnounced = true;
           this.announcer.play('fight');
         }
@@ -2080,7 +2138,7 @@ export class Game {
     }
 
     // Match pacing voice cues (30s & 10s remaining — once per match when timer is actively running)
-    const activeFightersNow = this.world.players.filter((p) => !p.disconnected).length;
+    const activeFightersNow = this.countActiveFighters();
     if (this.state === 'playing' && !this.endedHandled && this.world.match.phase === 'live' && activeFightersNow >= 2) {
       const tl = this.world.match.timeLeft;
       if (!this.announced30s && tl <= 30 && tl > 15) {
@@ -2778,10 +2836,12 @@ export class Game {
   }
 
   private panAndVol(x: number, y: number): { vol: number; pan: number } {
-    const d = Math.hypot(x - this.camera.x, y - this.camera.y);
-    const vol = this.state === 'menu' ? 0 : clamp(1 - d / 1350, 0, 1);
-    const pan = clamp((x - this.camera.x) / 600, -1, 1);
-    return { vol, pan };
+    const dx = x - this.camera.x;
+    const dy = y - this.camera.y;
+    const d = Math.sqrt(dx * dx + dy * dy);
+    this.panVolScratch.vol = this.state === 'menu' ? 0 : clamp(1 - d / 1350, 0, 1);
+    this.panVolScratch.pan = clamp(dx / 600, -1, 1);
+    return this.panVolScratch;
   }
 
   private consumeEvents(): void {
@@ -3363,6 +3423,7 @@ export class Game {
         localForAim.facing = aimW.x >= localForAim.x ? 1 : -1;
       }
 
+      const mapT0 = this.perf.devEnabled ? performance.now() : 0;
       this.map.renderBackground(ctx, this.camera);
       this.map.renderGeometry(ctx, t, this.camera);
 
@@ -3373,7 +3434,9 @@ export class Game {
       const vb = this.camera.top + this.camera.viewH + 160;
 
       this.particles.renderDecals(ctx, vl, vt, vr, vb);
+      if (this.perf.devEnabled) this.perf.addMapMs(performance.now() - mapT0);
 
+      const entT0 = this.perf.devEnabled ? performance.now() : 0;
       // CTF flag bases & planted/dropped flags
       for (const fl of this.world.flags) {
         drawFlagBase(ctx, fl, t);
@@ -3422,6 +3485,8 @@ export class Game {
       }
       const showTeam = this.world.mode === 'tdm' || this.world.mode === 'ctf';
       const clothDt = this.lastRawDt || FIXED_DT;
+      const perfB = this.perf.budget;
+      const skipClothThisFrame = perfB.clothStepEvery > 1 && (this.perf.frameCounter & 1) === 1;
       for (const p of this.world.players) {
         if (!p.alive) continue;
         if (p.x < vl || p.x > vr || p.y < vt || p.y > vb) continue;
@@ -3430,9 +3495,11 @@ export class Game {
           drawStickmanGhost(ctx, g.pose, p.skin.color, a);
         }
         const pose = computePose(p.poseInput());
-        p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, clothDt, {
+        p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, clothDt * (skipClothThisFrame ? 1 : perfB.clothStepEvery), {
           rolling: p.rolling,
           recoil: p.recoil,
+          maxNodes: perfB.maxClothNodes,
+          skipSim: skipClothThisFrame && p.id !== this.localId,
         });
         const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
         drawStickman(ctx, pose, {
@@ -3466,12 +3533,16 @@ export class Game {
 
       // Dense Smoke Grenade clouds rendered AFTER stickmen & name-tags so they physically block line of sight
       for (const sc of this.world.smokes) drawSmokeCloud(ctx, sc, t);
+      if (this.perf.devEnabled) this.perf.addEntitiesMs(performance.now() - entT0);
 
+      const fxT0 = this.perf.devEnabled ? performance.now() : 0;
       this.particles.render(ctx, vl, vt, vr, vb);
       this.particles.renderGlow(ctx, vl, vt, vr, vb);
       this.particles.renderText(ctx);
+      if (this.perf.devEnabled) this.perf.addParticlesMs(performance.now() - fxT0);
 
       // 2. Screen space (HUD) — crosshair is GPU-composited DOM element for zero lag
+      const hudT0 = this.perf.devEnabled ? performance.now() : 0;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       if (this.state !== 'menu') {
         const isPureSpec = !local && this.netRole !== 'offline';
@@ -3516,6 +3587,7 @@ export class Game {
           ctx.restore();
         }
       }
+      if (this.perf.devEnabled) this.perf.addHudMs(performance.now() - hudT0);
     } finally {
       if (localRef && (vox !== 0 || voy !== 0)) {
         localRef.x -= vox;

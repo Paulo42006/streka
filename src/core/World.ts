@@ -766,7 +766,7 @@ export class World {
       const spread = computeWeaponSpread(p);
       for (let i = 0; i < d.pellets; i++) {
         const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
-        this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d));
+        this.projectiles.push(Projectile.acquire(p.id, p.team, sh.x, sh.y, a, d));
       }
       p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
       p.recoil = computeShotRecoil(p);
@@ -897,7 +897,9 @@ export class World {
     }
     let writeIdx = 0;
     for (let i = 0; i < this.projectiles.length; i++) {
-      if (this.projectiles[i].alive) this.projectiles[writeIdx++] = this.projectiles[i];
+      const pr = this.projectiles[i];
+      if (pr.alive) this.projectiles[writeIdx++] = pr;
+      else Projectile.release(pr);
     }
     this.projectiles.length = writeIdx;
   }
@@ -1011,7 +1013,7 @@ export class World {
     const rewindSec = this.playerRewindSec.get(p.id) ?? 0;
     for (let i = 0; i < d.pellets; i++) {
       const a = d.pellets > 1 ? p.aim + (Math.random() * 2 - 1) * spread : p.aim + (Math.random() + Math.random() - 1) * spread;
-      this.projectiles.push(new Projectile(p.id, p.team, sh.x, sh.y, a, d, rewindSec));
+      this.projectiles.push(Projectile.acquire(p.id, p.team, sh.x, sh.y, a, d, rewindSec));
     }
     p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
     p.recoil = computeShotRecoil(p);
@@ -2101,7 +2103,9 @@ export class World {
     }
     let writeIdx = 0;
     for (let i = 0; i < this.projectiles.length; i++) {
-      if (this.projectiles[i].alive) this.projectiles[writeIdx++] = this.projectiles[i];
+      const pr = this.projectiles[i];
+      if (pr.alive) this.projectiles[writeIdx++] = pr;
+      else Projectile.release(pr);
     }
     this.projectiles.length = writeIdx;
   }
@@ -2904,7 +2908,7 @@ export class World {
     const remoteProjs = snap.projectiles
       .filter((pr) => pr.o !== localId)
       .map((pr) => {
-        const proj = new Projectile(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
+        const proj = Projectile.acquire(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
         proj.vx = pr.vx;
         proj.vy = pr.vy;
         return proj;

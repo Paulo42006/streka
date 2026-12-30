@@ -1,3 +1,4 @@
+import type { PerfBudget } from '../core/PerfGovernor';
 import { pointInSolid, type Rect, type Solid } from '../core/Physics';
 import { rand } from '../core/types';
 import type { WeaponKind } from './Weapon';
@@ -26,33 +27,72 @@ export interface Particle {
   resting?: boolean;
 }
 
-interface Decal {
-  x: number;
-  y: number;
-  life: number;
-  max: number;
-  blobs: { dx: number; dy: number; r: number }[];
-}
+const MAX_PARTICLES_HARD = 240;
 
-const MAX_PARTICLES = 240;
-const MAX_DECALS = 36;
-
-/** Client-side visual effects: never affects simulation. Uses object pooling to avoid GC spikes. */
+/**
+ * Client-side visual effects: never affects simulation.
+ * - Uses object pooling to avoid GC spikes during heavy firefights.
+ * - Uses a dedicated offscreen persistent decal canvas for O(1) blood/scorch rendering.
+ * - Respects live PerfGovernor visual budgets (caps, spawn rate, glow/ambient toggles).
+ */
 export class ParticleSystem {
   list: Particle[] = [];
-  decals: Decal[] = [];
   private pool: Particle[] = [];
   private solids: Solid[];
   private glowSprites = new Map<string, HTMLCanvasElement>();
 
-  constructor(solids: Solid[]) {
+  // Persistent offscreen decal layer (blood splatters & explosion scorch marks -> O(1) blit per frame)
+  private decalCanvas: HTMLCanvasElement | null = null;
+  private decalCtx: CanvasRenderingContext2D | null = null;
+  private decalW = 2400;
+  private decalH = 1350;
+  private hasDecals = false;
+
+  // Live PerfGovernor budgets (default = ULTRA)
+  private maxParticles = MAX_PARTICLES_HARD;
+  private spawnRate = 1.0;
+  private enableGlow = true;
+  private ambientRate = 1.0;
+
+  constructor(solids: Solid[], mapW = 2400, mapH = 1350) {
     this.solids = solids;
+    this.decalW = mapW;
+    this.decalH = mapH;
     // Pre-warm common dynamic glow sprites once at load
     this.getGlowSprite('255,190,90');
     this.getGlowSprite('255,200,120');
     this.getGlowSprite('255,120,40');
     this.getGlowSprite('255,50,65');
     this.getGlowSprite('56,189,248');
+  }
+
+  /** Applies live PerfGovernor visual budgets without disrupting active gameplay. */
+  applyBudget(b: PerfBudget): void {
+    this.maxParticles = b.particleCap;
+    this.spawnRate = b.particleRate;
+    this.enableGlow = b.enableGlow;
+    this.ambientRate = b.ambientRate;
+    // Trim excess low-priority particles cleanly if cap stepped down
+    while (this.list.length > this.maxParticles) {
+      const removed = this.list.pop()!;
+      if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(removed);
+    }
+  }
+
+  private ensureDecalLayer(): CanvasRenderingContext2D | null {
+    if (!this.decalCanvas && typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = this.decalW;
+      c.height = this.decalH;
+      this.decalCanvas = c;
+      this.decalCtx = c.getContext('2d');
+    }
+    return this.decalCtx;
+  }
+
+  private scaledCount(n: number, min = 1): number {
+    if (this.spawnRate >= 0.99) return n;
+    return Math.max(min, Math.round(n * this.spawnRate));
   }
 
   private getGlowSprite(rgb: string): HTMLCanvasElement {
@@ -75,10 +115,13 @@ export class ParticleSystem {
 
   clear(): void {
     for (let i = 0; i < this.list.length; i++) {
-      if (this.pool.length < MAX_PARTICLES) this.pool.push(this.list[i]);
+      if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(this.list[i]);
     }
     this.list.length = 0;
-    this.decals.length = 0;
+    if (this.decalCtx && this.hasDecals) {
+      this.decalCtx.clearRect(0, 0, this.decalW, this.decalH);
+      this.hasDecals = false;
+    }
   }
 
   add(p: Partial<Particle> & { kind: PKind; x: number; y: number }): Particle {
@@ -105,9 +148,9 @@ export class ParticleSystem {
     part.big = p.big;
     part.resting = false;
 
-    if (this.list.length >= MAX_PARTICLES) {
+    if (this.list.length >= this.maxParticles) {
       const evicted = this.list[0];
-      if (this.pool.length < MAX_PARTICLES) this.pool.push(evicted);
+      if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(evicted);
       this.list[0] = part;
       return part;
     }
@@ -148,6 +191,7 @@ export class ParticleSystem {
 
   shell(x: number, y: number, facing: number, kind: WeaponKind): void {
     if (kind === 'knife' || kind === 'flamer' || kind === 'launcher') return;
+    if (this.spawnRate < 1 && Math.random() > this.spawnRate) return;
     const shotgun = kind === 'shotgun';
     this.add({
       kind: 'shell',
@@ -166,7 +210,8 @@ export class ParticleSystem {
 
   impact(x: number, y: number, nx: number, ny: number): void {
     const base = Math.atan2(ny, nx);
-    for (let i = 0; i < 7; i++) {
+    const sparkN = this.scaledCount(7, 2);
+    for (let i = 0; i < sparkN; i++) {
       const a = base + rand(-1.1, 1.1);
       const sp = rand(180, 520);
       this.add({
@@ -181,8 +226,11 @@ export class ParticleSystem {
         grav: 900,
       });
     }
-    this.add({ kind: 'glow', x, y, life: 0.06, size: 26, color: '255,200,120' });
-    for (let i = 0; i < 2; i++) {
+    if (this.enableGlow && this.spawnRate >= 0.75) {
+      this.add({ kind: 'glow', x, y, life: 0.06, size: 26, color: '255,200,120' });
+    }
+    const smokeN = this.scaledCount(2, 0);
+    for (let i = 0; i < smokeN; i++) {
       this.add({
         kind: 'smoke',
         x: x + nx * 3,
@@ -199,7 +247,8 @@ export class ParticleSystem {
 
   blood(x: number, y: number, dx: number, dy: number, amount: number): void {
     const base = Math.atan2(dy, dx);
-    for (let i = 0; i < amount; i++) {
+    const n = this.scaledCount(amount, 3);
+    for (let i = 0; i < n; i++) {
       const a = base + rand(-0.6, 0.6);
       const sp = rand(90, 420);
       this.add({
@@ -234,7 +283,7 @@ export class ParticleSystem {
   /** High-impact headshot arterial splatter burst, crimson mist, and crisp spark flash. */
   headshotBurst(x: number, y: number, dx: number, dy: number, lethal: boolean): void {
     const base = Math.atan2(dy, dx);
-    const count = lethal ? 36 : 26;
+    const count = this.scaledCount(lethal ? 32 : 22, 8);
     for (let i = 0; i < count; i++) {
       const omni = i % 4 === 0;
       const a = omni ? rand(0, Math.PI * 2) : base + rand(-0.78, 0.78);
@@ -459,8 +508,9 @@ export class ParticleSystem {
 
   /** Mid-to-long range pressurized flame cone puffs aligned to the Flamethrower's 540 px reach. */
   flameStream(x: number, y: number, angle: number): void {
-    this.add({ kind: 'glow', x, y, life: 0.08, size: 70, color: '255,120,40' });
-    for (let i = 0; i < 4; i++) {
+    if (this.enableGlow) this.add({ kind: 'glow', x, y, life: 0.08, size: 70, color: '255,120,40' });
+    const count = this.scaledCount(4, 2);
+    for (let i = 0; i < count; i++) {
       const a = angle + rand(-0.24, 0.24);
       const sp = rand(980, 1420);
       this.add({
@@ -545,10 +595,12 @@ export class ParticleSystem {
     });
   }
 
-  /** Grenade blast sparks, smoke, and cached glow sprite. */
+  /** Grenade blast sparks, smoke, cached glow sprite, and persistent offscreen scorch decal. */
   explosion(x: number, y: number): void {
-    this.add({ kind: 'glow', x, y, life: 0.22, size: 120, color: '255,120,40' });
-    for (let i = 0; i < 18; i++) {
+    this.addScorch(x, y, 36);
+    if (this.enableGlow) this.add({ kind: 'glow', x, y, life: 0.22, size: 120, color: '255,120,40' });
+    const sparkN = this.scaledCount(18, 6);
+    for (let i = 0; i < sparkN; i++) {
       const a = rand(0, Math.PI * 2);
       const sp = rand(180, 560);
       this.add({
@@ -563,7 +615,8 @@ export class ParticleSystem {
         grav: 850,
       });
     }
-    for (let i = 0; i < 7; i++) {
+    const smokeN = this.scaledCount(7, 2);
+    for (let i = 0; i < smokeN; i++) {
       this.add({
         kind: 'smoke',
         x: x + rand(-12, 12),
@@ -601,7 +654,8 @@ export class ParticleSystem {
   }
 
   lavaAmbient(lava: Rect, dt: number): void {
-    if (Math.random() < dt * 7) {
+    if (this.ambientRate <= 0) return;
+    if (Math.random() < dt * 7 * this.ambientRate) {
       this.add({
         kind: 'ember',
         x: rand(lava.x, lava.x + lava.w),
@@ -618,7 +672,8 @@ export class ParticleSystem {
   }
 
   motes(view: Rect, dt: number): void {
-    if (Math.random() < dt * 2.5) {
+    if (this.ambientRate <= 0 || !this.enableGlow) return;
+    if (Math.random() < dt * 2.5 * this.ambientRate) {
       this.add({
         kind: 'mote',
         x: rand(view.x, view.x + view.w),
@@ -632,23 +687,44 @@ export class ParticleSystem {
     }
   }
 
+  /** Stamps a persistent blood splatter directly onto the offscreen decal layer (O(1) render cost). */
   private addDecal(x: number, y: number): void {
-    // merge into a nearby decal to keep counts low
-    for (const d of this.decals) {
-      if (Math.abs(d.x - x) < 10 && Math.abs(d.y - y) < 10 && d.blobs.length < 14) {
-        d.blobs.push({ dx: x - d.x, dy: y - d.y, r: rand(1.2, 3) });
-        d.life = d.max;
-        return;
-      }
-    }
-    if (this.decals.length >= MAX_DECALS) {
-      this.decals[0] = this.decals[this.decals.length - 1];
-      this.decals.pop();
-    }
-    const blobs = [];
+    const dctx = this.ensureDecalLayer();
+    if (!dctx) return;
+    dctx.fillStyle = 'rgba(143, 13, 23, 0.72)';
     const n = 2 + Math.floor(Math.random() * 3);
-    for (let i = 0; i < n; i++) blobs.push({ dx: rand(-3, 3), dy: rand(-2, 2), r: rand(1.2, 3.4) });
-    this.decals.push({ x, y, life: 9, max: 9, blobs });
+    dctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const bx = x + rand(-3.5, 3.5);
+      const by = y + rand(-2.5, 2.5);
+      const r = rand(1.2, 3.3);
+      dctx.moveTo(bx + r, by);
+      dctx.arc(bx, by, r, 0, Math.PI * 2);
+    }
+    dctx.fill();
+    this.hasDecals = true;
+  }
+
+  /** Stamps a persistent explosion scorch mark onto the offscreen decal layer when near solid geometry. */
+  addScorch(x: number, y: number, radius = 34): void {
+    const dctx = this.ensureDecalLayer();
+    if (!dctx) return;
+    const nearFloor = pointInSolid(this.solids, x, y + 18, false) || pointInSolid(this.solids, x, y + 6, false);
+    const nearWall =
+      pointInSolid(this.solids, x - 18, y, false) ||
+      pointInSolid(this.solids, x + 18, y, false);
+    if (!nearFloor && !nearWall) return;
+    dctx.save();
+    dctx.fillStyle = 'rgba(12, 10, 10, 0.34)';
+    dctx.beginPath();
+    dctx.ellipse(x, nearFloor ? y + 6 : y, radius * 0.85, nearFloor ? radius * 0.28 : radius * 0.65, 0, 0, Math.PI * 2);
+    dctx.fill();
+    dctx.fillStyle = 'rgba(28, 18, 14, 0.22)';
+    dctx.beginPath();
+    dctx.ellipse(x, nearFloor ? y + 6 : y, radius * 0.45, nearFloor ? radius * 0.16 : radius * 0.36, 0, 0, Math.PI * 2);
+    dctx.fill();
+    dctx.restore();
+    this.hasDecals = true;
   }
 
   update(dt: number): void {
@@ -658,7 +734,7 @@ export class ParticleSystem {
       const p = this.list[i];
       p.life -= dt;
       if (p.life <= 0) {
-        if (this.pool.length < MAX_PARTICLES) this.pool.push(p);
+        if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(p);
         continue;
       }
       if (p.drag) {
@@ -689,7 +765,7 @@ export class ParticleSystem {
         const ny = p.y + p.vy * dt;
         if (pointInSolid(solids, nx, ny)) {
           this.addDecal(nx, ny);
-          if (this.pool.length < MAX_PARTICLES) this.pool.push(p);
+          if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(p);
           continue;
         }
         p.x = nx;
@@ -702,29 +778,19 @@ export class ParticleSystem {
       this.list[w++] = p;
     }
     this.list.length = w;
-
-    let d = 0;
-    for (let i = 0; i < this.decals.length; i++) {
-      const dc = this.decals[i];
-      dc.life -= dt;
-      if (dc.life > 0) this.decals[d++] = dc;
-    }
-    this.decals.length = d;
   }
 
-  renderDecals(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
-    ctx.fillStyle = '#8f0d17';
-    for (const d of this.decals) {
-      if (d.x < vl || d.x > vr || d.y < vt || d.y > vb) continue;
-      ctx.globalAlpha = Math.min(1, d.life / 2) * 0.85;
-      ctx.beginPath();
-      for (const b of d.blobs) {
-        ctx.moveTo(d.x + b.dx + b.r, d.y + b.dy);
-        ctx.arc(d.x + b.dx, d.y + b.dy, b.r, 0, Math.PI * 2);
-      }
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
+  /** Single O(1) viewport-cropped blit of the persistent offscreen blood/scorch decal layer. */
+  renderDecals(ctx: CanvasRenderingContext2D, vl = 0, vt = 0, vr = this.decalW, vb = this.decalH): void {
+    if (!this.hasDecals || !this.decalCanvas) return;
+    const x0 = Math.max(0, Math.floor(vl));
+    const y0 = Math.max(0, Math.floor(vt));
+    const x1 = Math.min(this.decalW, Math.ceil(vr));
+    const y1 = Math.min(this.decalH, Math.ceil(vb));
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w <= 0 || h <= 0) return;
+    ctx.drawImage(this.decalCanvas, x0, y0, w, h, x0, y0, w, h);
   }
 
   /** Normal-blended particles (smoke, blood, shells) with zero per-frame string allocations & viewport culling. */
@@ -810,6 +876,7 @@ export class ParticleSystem {
           break;
         }
         case 'glow': {
+          if (!this.enableGlow) break;
           ctx.globalAlpha = t;
           const spr = this.getGlowSprite(p.color);
           ctx.drawImage(spr, p.x - p.size, p.y - p.size, p.size * 2, p.size * 2);

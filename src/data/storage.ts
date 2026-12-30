@@ -1,4 +1,5 @@
 import type { AimAssistMode } from '../core/GamepadInput';
+import { parsePerfMode, type PerfMode } from '../core/PerfGovernor';
 import type { BotDifficulty, GameMode, KitId, MapId, MatchDuration } from '../core/types';
 import { KITS, normalizeKitId } from './kits';
 import {
@@ -80,6 +81,7 @@ export interface SaveData {
   sfxVolume: number;
   announcerVolume: number;
   aimAssist: AimAssistMode;
+  perfMode: PerfMode;
   marketListings: MarketListing[];
   marketRefreshedAt: number;
   marketFullResetAt: number;
@@ -192,6 +194,7 @@ export function createGuestSaveData(): SaveData {
     sfxVolume: 1,
     announcerVolume: 1,
     aimAssist: 'strong',
+    perfMode: 'auto',
     marketListings: [],
     marketRefreshedAt: 0,
     marketFullResetAt: 0,
@@ -295,6 +298,7 @@ export class Profile {
       merged.sfxVolume = clampUnit(parsed.sfxVolume, 1);
       merged.announcerVolume = clampUnit(parsed.announcerVolume, 1);
       merged.aimAssist = parseAimAssist(parsed.aimAssist);
+      merged.perfMode = parsePerfMode(parsed.perfMode);
       return merged;
     } catch {
       return d;
@@ -308,6 +312,7 @@ export class Profile {
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
+    const perfMode = this.data.perfMode;
     const botDifficulty = this.data.botDifficulty;
     const cached = Profile.load();
     this.isGuest = true;
@@ -319,6 +324,7 @@ export class Profile {
     this.data.sfxVolume = sfxVolume;
     this.data.announcerVolume = announcerVolume;
     this.data.aimAssist = aimAssist;
+    this.data.perfMode = perfMode;
     this.data.botDifficulty = botDifficulty;
     // Restore local Guest XP, Level, Free Crates & Daily Missions across reloads
     try {
@@ -396,6 +402,7 @@ export class Profile {
     const sfxVolume = this.data.sfxVolume;
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
+    const perfMode = this.data.perfMode;
     const botDifficulty = this.data.botDifficulty;
     const mode = this.data.mode;
     const map = this.data.map;
@@ -540,6 +547,7 @@ export class Profile {
       sfxVolume,
       announcerVolume,
       aimAssist,
+      perfMode,
       unlockedKits,
       unlockedSkins,
       skinCounts,
@@ -587,6 +595,7 @@ export class Profile {
         sfxVolume: this.data.sfxVolume,
         announcerVolume: this.data.announcerVolume,
         aimAssist: this.data.aimAssist,
+        perfMode: this.data.perfMode,
         botDifficulty: this.data.botDifficulty,
       };
       localStorage.setItem(KEY, JSON.stringify(next));

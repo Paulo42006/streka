@@ -1,4 +1,5 @@
 import type { AimAssistMode, ControllerBrand } from '../core/GamepadInput';
+import type { PerfMode } from '../core/PerfGovernor';
 import { MODE_INFO, type BotDifficulty, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
@@ -56,6 +57,7 @@ export interface MenuCallbacks {
   onStartOnline: () => void;
   onToggleMute: () => boolean;
   onAudioSettingsChange: () => void;
+  onPerfModeChange?: () => void;
   onAnnouncerPreview: () => void;
   onUiSound: () => void;
   onCoinSound: () => void;
@@ -1583,6 +1585,17 @@ export class Menu {
         this.render();
       });
     });
+    r.querySelectorAll<HTMLElement>('[data-perf-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.perfMode as PerfMode;
+        if (mode !== 'auto' && mode !== 'high' && mode !== 'performance') return;
+        this.profile.data.perfMode = mode;
+        this.profile.saveAudioPrefs();
+        this.cb.onPerfModeChange?.();
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
     r.querySelectorAll<HTMLElement>('[data-controls-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.controlsTab;
@@ -2093,6 +2106,7 @@ export class Menu {
     const sfxPct = Math.round((d.sfxVolume ?? 1) * 100);
     const annPct = Math.round((d.announcerVolume ?? 1) * 100);
     const assist: AimAssistMode = d.aimAssist ?? 'strong';
+    const perfMode: PerfMode = d.perfMode ?? 'auto';
     const gpLabel = this.gamepadConnected
       ? `${this.gamepadBrand === 'playstation' ? 'PlayStation' : this.gamepadBrand === 'xbox' ? 'Xbox' : 'Gamepad'} Connected`
       : 'No Controller Detected — Press any button';
@@ -2185,6 +2199,23 @@ export class Menu {
                 </div>
               </div>
               <div class="gp-assist-note">Active strictly when using a PlayStation / Xbox controller — Mouse &amp; Keyboard aiming is completely unaffected.</div>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-sec-head">
+              <div class="settings-sec-title" style="margin-bottom:0;">Graphics &amp; Performance Shield</div>
+            </div>
+            <div class="settings-audio-box">
+              <div class="settings-row settings-row-plain">
+                <span>Performance Preset</span>
+                <div class="aa-seg-group" role="group" aria-label="Graphics Performance Mode">
+                  <button type="button" class="aa-seg-btn ${perfMode === 'auto' ? 'active' : ''}" data-perf-mode="auto">Auto</button>
+                  <button type="button" class="aa-seg-btn ${perfMode === 'high' ? 'active' : ''}" data-perf-mode="high">High</button>
+                  <button type="button" class="aa-seg-btn ${perfMode === 'performance' ? 'active' : ''}" data-perf-mode="performance">Performance</button>
+                </div>
+              </div>
+              <div class="gp-assist-note">Auto dynamically scales render resolution &amp; particle budgets to keep 60+ FPS — zero impact on physics, aiming, or hitboxes.</div>
             </div>
           </div>
 
