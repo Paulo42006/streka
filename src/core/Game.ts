@@ -46,7 +46,7 @@ import { BestKillReplay } from './BestKillReplay';
 import { Camera } from './Camera';
 import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
-import { PerfGovernor } from './PerfGovernor';
+import { PerfGovernor, resolveEffectiveDpr } from './PerfGovernor';
 import { pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
 import { World } from './World';
@@ -248,11 +248,11 @@ export class Game {
   private raf = 0;
   private round = 1;
 
-  // Always-visible smoothed FPS counter (~3 updates/sec)
+  // Always-visible smoothed FPS + workMs counter (~3 updates/sec, dirty-checked)
   private fpsEl: HTMLDivElement;
   private fpsAccum = 0;
   private fpsFrames = 0;
-  private lastFpsShown = -1;
+  private lastFpsText = '';
 
   // Death camera spectating & hold-Tab scoreboard
   private spectateId = -1;
@@ -288,9 +288,9 @@ export class Game {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false })!;
     this.map = createMap(this.profile.data.map ?? 'industrial');
-    this.perf = new PerfGovernor(this.profile.data.perfMode ?? 'auto');
+    this.perf = new PerfGovernor(this.profile.data.graphics);
     this.perf.mountDevOverlay(overlay);
-    this.camera.shakeEnabled = this.profile.data.cameraShake ?? true;
+    this.camera.shakeEnabled = this.profile.data.graphics.cameraShake;
     this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
     this.particles.applyBudget(this.perf.budget);
     this.syncAudioSettings();
@@ -400,9 +400,9 @@ export class Game {
         this.syncAudioSettings();
       },
       onPerfModeChange: () => {
-        this.perf.setMode(this.profile.data.perfMode ?? 'auto');
-        this.camera.shakeEnabled = this.profile.data.cameraShake ?? true;
-        this.applyPerfBudget(true);
+        const resChanged = this.perf.setGraphics(this.profile.data.graphics);
+        this.camera.shakeEnabled = this.profile.data.graphics.cameraShake;
+        this.applyPerfBudget(resChanged);
       },
       onAnnouncerPreview: () => {
         this.audio.unlock();
@@ -1043,10 +1043,13 @@ export class Game {
     this.lastFlagCueAt = -99;
   }
 
-  /** Applies live PerfGovernor visual budget without mid-match canvas reallocation unless user explicitly switched preset. */
+  /** Applies user-chosen GraphicsSettings cleanly (only resizes canvas when Resolution Scale changes). */
   private applyPerfBudget(allowResize = false): void {
     const b = this.perf.budget;
     this.particles.applyBudget(b);
+    if (this.ragdolls.length > b.maxRagdolls) {
+      this.ragdolls.splice(0, this.ragdolls.length - b.maxRagdolls);
+    }
     if (allowResize) this.resize();
   }
 
@@ -1060,10 +1063,8 @@ export class Game {
   }
 
   private resize(): void {
-    // Crisp native DPR up to 2.0 in Auto & High (zero blurry scaling or mid-match canvas reallocation);
-    // explicit opt-in "Performance" preset caps DPR at 1.0 for very weak GPUs.
-    const maxDpr = this.perf && this.perf.currentMode === 'performance' ? 1.0 : 2.0;
-    this.dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    // Strictly obeys the user's Resolution Scale setting (75% / 100% / 125% / Native HD up to 2.0x)
+    this.dpr = resolveEffectiveDpr(this.perf ? this.perf.budget.resolution : '100', window.devicePixelRatio || 1);
     this.cssW = window.innerWidth;
     this.cssH = window.innerHeight;
     const targetW = Math.max(320, Math.round(this.cssW * this.dpr));
@@ -1762,14 +1763,16 @@ export class Game {
       }
     }
 
-    // Smoothed FPS readout updated ~3x per second
+    // Smoothed FPS + actual JS/Canvas workMs readout updated ~3x per second (strictly dirty-checked)
     this.fpsAccum += rawDt;
     this.fpsFrames++;
     if (this.fpsAccum >= 0.33) {
       const fps = Math.round(this.fpsFrames / this.fpsAccum);
-      if (fps !== this.lastFpsShown) {
-        this.lastFpsShown = fps;
-        this.fpsEl.textContent = `${fps} FPS`;
+      const workStr = this.perf.workMsEma.toFixed(1);
+      const nextText = `${fps} FPS · ${workStr}ms`;
+      if (nextText !== this.lastFpsText) {
+        this.lastFpsText = nextText;
+        this.fpsEl.textContent = nextText;
       }
       this.fpsAccum = 0;
       this.fpsFrames = 0;
@@ -1838,11 +1841,15 @@ export class Game {
     }
 
     const workMs = performance.now() - workStart;
-    const isActiveMatch = this.state === 'playing' && !this.potg.active && !document.hidden;
-    if (this.perf.endFrame(frameIntervalMs, workMs, isActiveMatch)) {
-      this.applyPerfBudget();
-    }
-    this.perf.updateDevOverlay(rawDt, this.state !== 'menu', this.particles.list.length, this.world.projectiles.length);
+    this.perf.endFrame(frameIntervalMs, workMs);
+    this.perf.updateDevOverlay(
+      rawDt,
+      this.state !== 'menu',
+      this.particles.list.length,
+      this.world.projectiles.length,
+      this.canvas.width,
+      this.canvas.height,
+    );
 
     this.raf = requestAnimationFrame(this.loop);
   };
@@ -2975,14 +2982,16 @@ export class Game {
         const victim = this.world.get(e.victimId);
         const killer = e.killerId >= 0 ? this.world.get(e.killerId) : undefined;
         if (victim) {
-          const pose = computePose(victim.poseInput());
           const maxRags = this.perf.budget.maxRagdolls;
-          if (this.ragdolls.length >= maxRags) {
-            this.ragdolls.shift();
+          if (maxRags > 0) {
+            const pose = computePose(victim.poseInput());
+            if (this.ragdolls.length >= maxRags) {
+              this.ragdolls.shift();
+            }
+            this.ragdolls.push(
+              new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot, e.cause),
+            );
           }
-          this.ragdolls.push(
-            new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot, e.cause),
-          );
           if (e.cause !== 'lava') {
             if (e.headshot) {
               this.particles.headshotBurst(victim.x, victim.y - 34, e.dirX, e.dirY, true);

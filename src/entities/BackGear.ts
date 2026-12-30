@@ -98,7 +98,7 @@ export class BackGearSim {
     }
 
     const spec = CLOTH_SPECS[g];
-    const targetCount = spec ? Math.max(4, Math.min(spec.count, opts?.maxNodes ?? spec.count)) : 0;
+    const targetCount = spec ? Math.max(3, Math.min(spec.count, opts?.maxNodes ?? spec.count)) : 0;
 
     // On alternate-frame skip (BALANCED/LOW PerfGovernor tiers), keep root pinned cleanly with zero detachment
     if (opts?.skipSim && this.initialized) {

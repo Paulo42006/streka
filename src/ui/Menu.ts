@@ -1,5 +1,14 @@
 import type { AimAssistMode, ControllerBrand } from '../core/GamepadInput';
-import type { PerfMode } from '../core/PerfGovernor';
+import {
+  createPresetGraphics,
+  detectGraphicsPreset,
+  type ClothSetting,
+  type DecalsSetting,
+  type GraphicsPreset,
+  type ParticlesSetting,
+  type RagdollLimitSetting,
+  type ResolutionScaleSetting,
+} from '../core/PerfGovernor';
 import { MODE_INFO, type BotDifficulty, type GameMode, type KitId, type MapId } from '../core/types';
 import {
   buyMarketListing,
@@ -1585,21 +1594,70 @@ export class Menu {
         this.render();
       });
     });
-    r.querySelectorAll<HTMLElement>('[data-perf-mode]').forEach((btn) => {
+    r.querySelectorAll<HTMLElement>('[data-gfx-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.perfMode as PerfMode;
-        if (mode !== 'auto' && mode !== 'high' && mode !== 'performance') return;
-        this.profile.data.perfMode = mode;
+        const preset = btn.dataset.gfxPreset as Exclude<GraphicsPreset, 'custom'>;
+        if (preset !== 'low' && preset !== 'balanced' && preset !== 'hd' && preset !== 'ultra') return;
+        this.profile.data.graphics = createPresetGraphics(preset, this.profile.data.graphics.cameraShake);
         this.profile.saveAudioPrefs();
         this.cb.onPerfModeChange?.();
         this.cb.onUiSound();
         this.render();
       });
     });
+    const applyCustomGfx = (patch: Partial<typeof this.profile.data.graphics>) => {
+      const next = { ...this.profile.data.graphics, ...patch };
+      next.preset = detectGraphicsPreset(next);
+      this.profile.data.graphics = next;
+      this.profile.saveAudioPrefs();
+      this.cb.onPerfModeChange?.();
+      this.cb.onUiSound();
+      this.render();
+    };
+    r.querySelectorAll<HTMLElement>('[data-gfx-res]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.gfxRes as ResolutionScaleSetting;
+        if (v !== '75' && v !== '100' && v !== '125' && v !== 'native') return;
+        applyCustomGfx({ resolution: v });
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-gfx-particles]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.gfxParticles as ParticlesSetting;
+        if (v !== 'low' && v !== 'medium' && v !== 'high' && v !== 'max') return;
+        applyCustomGfx({ particles: v });
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-gfx-glow]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyCustomGfx({ glow: btn.dataset.gfxGlow === 'on' });
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-gfx-cloth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.gfxCloth as ClothSetting;
+        if (v !== 'simple' && v !== 'standard' && v !== 'full') return;
+        applyCustomGfx({ cloth: v });
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-gfx-decals]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.gfxDecals as DecalsSetting;
+        if (v !== 'off' && v !== 'low' && v !== 'full') return;
+        applyCustomGfx({ decals: v });
+      });
+    });
+    r.querySelectorAll<HTMLElement>('[data-gfx-ragdolls]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = Number(btn.dataset.gfxRagdolls) as RagdollLimitSetting;
+        if (n !== 0 && n !== 4 && n !== 8 && n !== 12) return;
+        applyCustomGfx({ ragdollLimit: n });
+      });
+    });
     r.querySelectorAll<HTMLElement>('[data-camera-shake]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const on = btn.dataset.cameraShake === 'on';
-        this.profile.data.cameraShake = on;
+        const next = { ...this.profile.data.graphics, cameraShake: btn.dataset.cameraShake === 'on' };
+        this.profile.data.graphics = next;
         this.profile.saveAudioPrefs();
         this.cb.onPerfModeChange?.();
         this.cb.onUiSound();
@@ -2116,8 +2174,15 @@ export class Menu {
     const sfxPct = Math.round((d.sfxVolume ?? 1) * 100);
     const annPct = Math.round((d.announcerVolume ?? 1) * 100);
     const assist: AimAssistMode = d.aimAssist ?? 'strong';
-    const perfMode: PerfMode = d.perfMode ?? 'auto';
-    const camShake = d.cameraShake ?? true;
+    const gfx = d.graphics;
+    const presetLabelMap: Record<GraphicsPreset, string> = {
+      low: 'LOW',
+      balanced: 'BALANCED',
+      hd: 'HD',
+      ultra: 'ULTRA',
+      custom: 'CUSTOM',
+    };
+    const gfxPresetBadge = presetLabelMap[gfx.preset] ?? 'CUSTOM';
     const gpLabel = this.gamepadConnected
       ? `${this.gamepadBrand === 'playstation' ? 'PlayStation' : this.gamepadBrand === 'xbox' ? 'Xbox' : 'Gamepad'} Connected`
       : 'No Controller Detected — Press any button';
@@ -2215,26 +2280,78 @@ export class Menu {
 
           <div class="settings-section">
             <div class="settings-sec-head">
-              <div class="settings-sec-title" style="margin-bottom:0;">Graphics &amp; Performance Shield</div>
+              <div class="settings-sec-title" style="margin-bottom:0;">Graphics Settings</div>
+              <span class="gfx-preset-badge ${gfx.preset === 'custom' ? 'is-custom' : ''}">${gfxPresetBadge}</span>
             </div>
-            <div class="settings-audio-box">
+            <div class="settings-audio-box gfx-settings-box">
               <div class="settings-row settings-row-plain">
-                <span>Performance Preset</span>
-                <div class="aa-seg-group" role="group" aria-label="Graphics Performance Mode">
-                  <button type="button" class="aa-seg-btn ${perfMode === 'auto' ? 'active' : ''}" data-perf-mode="auto">Auto</button>
-                  <button type="button" class="aa-seg-btn ${perfMode === 'high' ? 'active' : ''}" data-perf-mode="high">High</button>
-                  <button type="button" class="aa-seg-btn ${perfMode === 'performance' ? 'active' : ''}" data-perf-mode="performance">Performance</button>
+                <span>Quick Preset</span>
+                <div class="aa-seg-group" role="group" aria-label="Graphics Quick Presets">
+                  <button type="button" class="aa-seg-btn ${gfx.preset === 'low' ? 'active' : ''}" data-gfx-preset="low">Low (Max FPS)</button>
+                  <button type="button" class="aa-seg-btn ${gfx.preset === 'balanced' ? 'active' : ''}" data-gfx-preset="balanced">Balanced</button>
+                  <button type="button" class="aa-seg-btn ${gfx.preset === 'hd' ? 'active' : ''}" data-gfx-preset="hd">HD (High)</button>
+                  <button type="button" class="aa-seg-btn ${gfx.preset === 'ultra' ? 'active' : ''}" data-gfx-preset="ultra">Ultra</button>
                 </div>
               </div>
-              <div class="gp-assist-note">Auto keeps crisp native resolution &amp; 60 Hz cloth, trimming only excess particles under heavy CPU load. Performance is an opt-in low-spec preset.</div>
-              <div class="settings-row settings-row-plain" style="margin-top:8px;">
+              <div class="gfx-divider"></div>
+              <div class="settings-row settings-row-plain">
+                <span>Resolution Scale</span>
+                <div class="aa-seg-group" role="group" aria-label="Resolution Scale">
+                  <button type="button" class="aa-seg-btn ${gfx.resolution === '75' ? 'active' : ''}" data-gfx-res="75">75%</button>
+                  <button type="button" class="aa-seg-btn ${gfx.resolution === '100' ? 'active' : ''}" data-gfx-res="100">100% (1.0×)</button>
+                  <button type="button" class="aa-seg-btn ${gfx.resolution === '125' ? 'active' : ''}" data-gfx-res="125">125%</button>
+                  <button type="button" class="aa-seg-btn ${gfx.resolution === 'native' ? 'active' : ''}" data-gfx-res="native">Native HD</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
+                <span>Particles &amp; FX</span>
+                <div class="aa-seg-group" role="group" aria-label="Particles and Effects">
+                  <button type="button" class="aa-seg-btn ${gfx.particles === 'low' ? 'active' : ''}" data-gfx-particles="low">Low</button>
+                  <button type="button" class="aa-seg-btn ${gfx.particles === 'medium' ? 'active' : ''}" data-gfx-particles="medium">Medium</button>
+                  <button type="button" class="aa-seg-btn ${gfx.particles === 'high' ? 'active' : ''}" data-gfx-particles="high">High</button>
+                  <button type="button" class="aa-seg-btn ${gfx.particles === 'max' ? 'active' : ''}" data-gfx-particles="max">Max</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
+                <span>Glow &amp; Muzzle FX</span>
+                <div class="aa-seg-group" role="group" aria-label="Glow and Muzzle Effects">
+                  <button type="button" class="aa-seg-btn ${!gfx.glow ? 'active' : ''}" data-gfx-glow="off">Off</button>
+                  <button type="button" class="aa-seg-btn ${gfx.glow ? 'active' : ''}" data-gfx-glow="on">On</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
+                <span>Cloth Physics</span>
+                <div class="aa-seg-group" role="group" aria-label="BackGear Cloth Physics">
+                  <button type="button" class="aa-seg-btn ${gfx.cloth === 'simple' ? 'active' : ''}" data-gfx-cloth="simple">Simple (3)</button>
+                  <button type="button" class="aa-seg-btn ${gfx.cloth === 'standard' ? 'active' : ''}" data-gfx-cloth="standard">Standard (4)</button>
+                  <button type="button" class="aa-seg-btn ${gfx.cloth === 'full' ? 'active' : ''}" data-gfx-cloth="full">Full (6)</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
+                <span>Blood &amp; Scorch Decals</span>
+                <div class="aa-seg-group" role="group" aria-label="Blood and Scorch Decals">
+                  <button type="button" class="aa-seg-btn ${gfx.decals === 'off' ? 'active' : ''}" data-gfx-decals="off">Off</button>
+                  <button type="button" class="aa-seg-btn ${gfx.decals === 'low' ? 'active' : ''}" data-gfx-decals="low">Low</button>
+                  <button type="button" class="aa-seg-btn ${gfx.decals === 'full' ? 'active' : ''}" data-gfx-decals="full">Full</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
+                <span>Ragdoll Limit</span>
+                <div class="aa-seg-group" role="group" aria-label="Ragdoll Limit">
+                  <button type="button" class="aa-seg-btn ${gfx.ragdollLimit === 0 ? 'active' : ''}" data-gfx-ragdolls="0">Off</button>
+                  <button type="button" class="aa-seg-btn ${gfx.ragdollLimit === 4 ? 'active' : ''}" data-gfx-ragdolls="4">4</button>
+                  <button type="button" class="aa-seg-btn ${gfx.ragdollLimit === 8 ? 'active' : ''}" data-gfx-ragdolls="8">8</button>
+                  <button type="button" class="aa-seg-btn ${gfx.ragdollLimit === 12 ? 'active' : ''}" data-gfx-ragdolls="12">12</button>
+                </div>
+              </div>
+              <div class="settings-row settings-row-plain">
                 <span>Camera Kick &amp; Shake</span>
                 <div class="aa-seg-group" role="group" aria-label="Camera Kick and Screen Shake">
-                  <button type="button" class="aa-seg-btn ${camShake ? 'active' : ''}" data-camera-shake="on">On</button>
-                  <button type="button" class="aa-seg-btn ${!camShake ? 'active' : ''}" data-camera-shake="off">Off</button>
+                  <button type="button" class="aa-seg-btn ${!gfx.cameraShake ? 'active' : ''}" data-camera-shake="off">Off</button>
+                  <button type="button" class="aa-seg-btn ${gfx.cameraShake ? 'active' : ''}" data-camera-shake="on">On</button>
                 </div>
               </div>
-              <div class="gp-assist-note">Subtle, clamped recoil kick &amp; blast feedback. Turn Off for a completely locked competitive camera.</div>
+              <div class="gp-assist-note">100% (1.0×) keeps 1:1 sharpness without 2×–4× HiDPI fill-rate drops. Zero hidden automatic downgrades — every visual option stays exactly where you set it.</div>
             </div>
           </div>
 

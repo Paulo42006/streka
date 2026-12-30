@@ -74,11 +74,13 @@ export class ParticleSystem {
   private scorchCount = 0;
   private scorchWrite = 0;
 
-  // Live PerfGovernor budgets (default = ULTRA)
+  // Live PerfGovernor budgets (default = BALANCED/FULL)
   private maxParticles = MAX_PARTICLES_HARD;
   private spawnRate = 1.0;
   private enableGlow = true;
   private ambientRate = 1.0;
+  private maxBloodDecals = MAX_BLOOD_DECALS;
+  private maxScorchDecals = MAX_SCORCH_DECALS;
 
   constructor(solids: Solid[], _mapW = 2400, _mapH = 1350) {
     this.solids = solids;
@@ -104,12 +106,22 @@ export class ParticleSystem {
     this.getGlowSprite('56,189,248');
   }
 
-  /** Applies live PerfGovernor visual budgets without disrupting active gameplay. */
+  /** Applies live user GraphicsSettings budgets without disrupting active gameplay. */
   applyBudget(b: PerfBudget): void {
     this.maxParticles = b.particleCap;
     this.spawnRate = b.particleRate;
     this.enableGlow = b.enableGlow;
     this.ambientRate = b.ambientRate;
+    this.maxBloodDecals = Math.min(MAX_BLOOD_DECALS, Math.max(0, b.maxBloodDecals));
+    this.maxScorchDecals = Math.min(MAX_SCORCH_DECALS, Math.max(0, b.maxScorchDecals));
+    if (this.bloodCount > this.maxBloodDecals) {
+      this.bloodCount = this.maxBloodDecals;
+      this.bloodWrite = this.maxBloodDecals > 0 ? this.bloodWrite % this.maxBloodDecals : 0;
+    }
+    if (this.scorchCount > this.maxScorchDecals) {
+      this.scorchCount = this.maxScorchDecals;
+      this.scorchWrite = this.maxScorchDecals > 0 ? this.scorchWrite % this.maxScorchDecals : 0;
+    }
     // Trim excess low-priority particles cleanly if cap stepped down
     while (this.list.length > this.maxParticles) {
       const removed = this.list.pop()!;
@@ -794,9 +806,10 @@ export class ParticleSystem {
 
   /** Records a lightweight blood splatter in the pre-allocated ring buffer (zero GC, zero GPU texture upload). */
   private addDecal(x: number, y: number): void {
+    if (this.maxBloodDecals <= 0) return;
     const d = this.bloodRing[this.bloodWrite];
-    this.bloodWrite = (this.bloodWrite + 1) % MAX_BLOOD_DECALS;
-    if (this.bloodCount < MAX_BLOOD_DECALS) this.bloodCount++;
+    this.bloodWrite = (this.bloodWrite + 1) % this.maxBloodDecals;
+    if (this.bloodCount < this.maxBloodDecals) this.bloodCount++;
     d.x = x;
     d.y = y;
     d.count = Math.random() < 0.5 ? 2 : 3;
@@ -815,14 +828,15 @@ export class ParticleSystem {
 
   /** Records an explosion scorch mark in the pre-allocated ring buffer when near solid geometry. */
   addScorch(x: number, y: number, radius = 34): void {
+    if (this.maxScorchDecals <= 0) return;
     const nearFloor = pointInSolid(this.solids, x, y + 18, false) || pointInSolid(this.solids, x, y + 6, false);
     const nearWall =
       pointInSolid(this.solids, x - 18, y, false) ||
       pointInSolid(this.solids, x + 18, y, false);
     if (!nearFloor && !nearWall) return;
     const s = this.scorchRing[this.scorchWrite];
-    this.scorchWrite = (this.scorchWrite + 1) % MAX_SCORCH_DECALS;
-    if (this.scorchCount < MAX_SCORCH_DECALS) this.scorchCount++;
+    this.scorchWrite = (this.scorchWrite + 1) % this.maxScorchDecals;
+    if (this.scorchCount < this.maxScorchDecals) this.scorchCount++;
     s.x = x;
     s.y = nearFloor ? y + 6 : y;
     s.rx = radius * 0.85;

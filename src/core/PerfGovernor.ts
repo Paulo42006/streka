@@ -1,109 +1,232 @@
 /**
- * Self-adapting FPS & Performance Shield Governor + lightweight DEV frame-time profiler.
+ * User-controlled Graphics Settings config applier + lightweight DEV frame-time profiler.
  *
- * Strictly adjusts visual polish budgets ONLY (internal render scale, particle/casing caps,
- * glow/ambient density, cloth update cadence). Never alters gameplay physics, hitboxes,
- * weapon stats, aiming accuracy, or network synchronization.
+ * ZERO hidden automatic downgrades: every setting (Resolution Scale, Particles, Glow,
+ * Cloth Physics, Decals, Ragdoll Limit, Camera Shake) is explicitly controlled by the user.
+ * Never alters gameplay physics, hitboxes, weapon stats, aiming accuracy, or network sync.
  */
 
+export type GraphicsPreset = 'low' | 'balanced' | 'hd' | 'ultra' | 'custom';
+export type ResolutionScaleSetting = '75' | '100' | '125' | 'native';
+export type ParticlesSetting = 'low' | 'medium' | 'high' | 'max';
+export type ClothSetting = 'simple' | 'standard' | 'full';
+export type DecalsSetting = 'off' | 'low' | 'full';
+export type RagdollLimitSetting = 0 | 4 | 8 | 12;
+
+/** Legacy type kept only for clean storage migration. */
 export type PerfMode = 'auto' | 'high' | 'performance';
-export type PerfTier = 'ultra' | 'high' | 'balanced' | 'low';
+
+export interface GraphicsSettings {
+  preset: GraphicsPreset;
+  resolution: ResolutionScaleSetting;
+  particles: ParticlesSetting;
+  glow: boolean;
+  cloth: ClothSetting;
+  decals: DecalsSetting;
+  ragdollLimit: RagdollLimitSetting;
+  cameraShake: boolean;
+}
 
 export interface PerfBudget {
-  readonly tier: PerfTier;
   readonly label: string;
-  /** Internal canvas backing-store scale multiplier (CSS size & mouse coords stay identical). */
-  readonly renderScale: number;
+  readonly resolution: ResolutionScaleSetting;
   /** Maximum live particles retained simultaneously. */
   readonly particleCap: number;
-  /** Spawn multiplier (0..1) for non-essential burst particles (sparks, shells, smoke puffs). */
+  /** Spawn multiplier (0..1) for burst particles (sparks, shells, smoke puffs). */
   readonly particleRate: number;
-  /** Enable dynamic radial glow sprites & ambient dust motes. */
+  /** Enable dynamic radial glow sprites & muzzle bloom. */
   readonly enableGlow: boolean;
   /** Ambient lava embers & floating dust spawn multiplier (0..1). */
   readonly ambientRate: number;
-  /** BackGear Verlet cloth simulation step divider (1 = every frame, 2 = alternate frames). */
+  /** BackGear Verlet cloth simulation step divider (always 1 = smooth 60 Hz). */
   readonly clothStepEvery: number;
-  /** Maximum Verlet cloth nodes simulated per cape/scarf (4..6). */
+  /** Maximum Verlet cloth nodes simulated per cape/scarf (3 / 4 / 6). */
   readonly maxClothNodes: number;
-  /** Maximum simultaneous active ragdolls retained. */
+  /** Maximum persistent blood splatters retained in ring buffer (0 = off). */
+  readonly maxBloodDecals: number;
+  /** Maximum persistent explosion scorch decals retained (0 = off). */
+  readonly maxScorchDecals: number;
+  /** Maximum simultaneous active ragdolls retained (0 = off). */
   readonly maxRagdolls: number;
   /** Constraint solver iterations per ragdoll tick (4..6). */
   readonly ragdollIters: number;
 }
 
-export const PERF_TIERS: readonly PerfTier[] = ['ultra', 'high', 'balanced', 'low'] as const;
-
-export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
-  ultra: {
-    tier: 'ultra',
-    label: 'ULTRA',
-    renderScale: 1.0,
-    particleCap: 240,
-    particleRate: 1.0,
-    enableGlow: true,
-    ambientRate: 1.0,
-    clothStepEvery: 1,
-    maxClothNodes: 6,
-    maxRagdolls: 12,
-    ragdollIters: 6,
-  },
-  high: {
-    tier: 'high',
-    label: 'HIGH',
-    renderScale: 1.0,
-    particleCap: 190,
-    particleRate: 0.85,
-    enableGlow: true,
-    ambientRate: 0.75,
-    clothStepEvery: 1,
-    maxClothNodes: 6,
-    maxRagdolls: 10,
-    ragdollIters: 6,
+export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPreset, 'custom'>, Omit<GraphicsSettings, 'cameraShake'>> = {
+  low: {
+    preset: 'low',
+    resolution: '75',
+    particles: 'low',
+    glow: false,
+    cloth: 'simple',
+    decals: 'low',
+    ragdollLimit: 4,
   },
   balanced: {
-    tier: 'balanced',
-    label: 'BALANCED',
-    renderScale: 1.0,
-    particleCap: 140,
-    particleRate: 0.65,
-    enableGlow: true,
-    ambientRate: 0.4,
-    clothStepEvery: 1,
-    maxClothNodes: 5,
-    maxRagdolls: 8,
-    ragdollIters: 4,
+    preset: 'balanced',
+    resolution: '100',
+    particles: 'medium',
+    glow: true,
+    cloth: 'standard',
+    decals: 'low',
+    ragdollLimit: 8,
   },
-  // LOW is strictly opt-in via the Settings "Performance" preset (never auto-engaged in Auto mode)
-  low: {
-    tier: 'low',
-    label: 'LOW',
-    renderScale: 1.0,
-    particleCap: 85,
-    particleRate: 0.45,
-    enableGlow: false,
-    ambientRate: 0.0,
-    clothStepEvery: 1,
-    maxClothNodes: 4,
-    maxRagdolls: 6,
-    ragdollIters: 4,
+  hd: {
+    preset: 'hd',
+    resolution: '125',
+    particles: 'high',
+    glow: true,
+    cloth: 'full',
+    decals: 'full',
+    ragdollLimit: 8,
+  },
+  ultra: {
+    preset: 'ultra',
+    resolution: 'native',
+    particles: 'max',
+    glow: true,
+    cloth: 'full',
+    decals: 'full',
+    ragdollLimit: 12,
   },
 };
 
-export const PERF_THRESHOLDS = {
-  /** Sustained actual JS+Canvas work time (ms) required to step down (never driven by V-Sync frame interval!). */
-  stepDownWorkMs: 16.0,
-  /** Seconds of sustained over-budget work required before stepping down. */
-  stepDownDwellSec: 2.0,
-  /** Sustained actual JS+Canvas work time (ms) required to step back up cleanly to full ULTRA. */
-  stepUpWorkMs: 10.5,
-  /** Seconds of sustained headroom required before stepping back up. */
-  stepUpDwellSec: 3.0,
-  /** Cooldown between automatic tier transitions to prevent flicker. */
-  transitionCooldownSec: 3.0,
-  /** Auto mode never drops below BALANCED (index 2), preserving crisp resolution, glow, and 60Hz cloth. */
-  maxAutoTierIdx: 2,
-} as const;
+export function createPresetGraphics(
+  preset: Exclude<GraphicsPreset, 'custom'>,
+  cameraShake = true,
+): GraphicsSettings {
+  return { ...GRAPHICS_PRESETS[preset], cameraShake };
+}
+
+export function defaultGraphicsSettings(): GraphicsSettings {
+  return createPresetGraphics('balanced', true);
+}
+
+/** Detects whether a settings object matches one of the 4 named presets; otherwise returns 'custom'. */
+export function detectGraphicsPreset(g: GraphicsSettings): GraphicsPreset {
+  const keys: Exclude<GraphicsPreset, 'custom'>[] = ['low', 'balanced', 'hd', 'ultra'];
+  for (const k of keys) {
+    const p = GRAPHICS_PRESETS[k];
+    if (
+      g.resolution === p.resolution &&
+      g.particles === p.particles &&
+      g.glow === p.glow &&
+      g.cloth === p.cloth &&
+      g.decals === p.decals &&
+      g.ragdollLimit === p.ragdollLimit
+    ) {
+      return k;
+    }
+  }
+  return 'custom';
+}
+
+export function parseGraphicsSettings(
+  raw: unknown,
+  legacyPerfMode?: unknown,
+  legacyCameraShake?: unknown,
+): GraphicsSettings {
+  const fallbackShake = typeof legacyCameraShake === 'boolean' ? legacyCameraShake : true;
+  if (!raw || typeof raw !== 'object') {
+    if (legacyPerfMode === 'performance') return createPresetGraphics('low', fallbackShake);
+    if (legacyPerfMode === 'high') return createPresetGraphics('hd', fallbackShake);
+    return createPresetGraphics('balanced', fallbackShake);
+  }
+  const r = raw as Record<string, unknown>;
+  const resolution: ResolutionScaleSetting =
+    r.resolution === '75' || r.resolution === '100' || r.resolution === '125' || r.resolution === 'native'
+      ? r.resolution
+      : '100';
+  const particles: ParticlesSetting =
+    r.particles === 'low' || r.particles === 'medium' || r.particles === 'high' || r.particles === 'max'
+      ? r.particles
+      : 'medium';
+  const glow = typeof r.glow === 'boolean' ? r.glow : true;
+  const cloth: ClothSetting =
+    r.cloth === 'simple' || r.cloth === 'standard' || r.cloth === 'full' ? r.cloth : 'standard';
+  const decals: DecalsSetting =
+    r.decals === 'off' || r.decals === 'low' || r.decals === 'full' ? r.decals : 'low';
+  const ragdollLimit: RagdollLimitSetting =
+    r.ragdollLimit === 0 || r.ragdollLimit === 4 || r.ragdollLimit === 8 || r.ragdollLimit === 12
+      ? r.ragdollLimit
+      : 8;
+  const cameraShake = typeof r.cameraShake === 'boolean' ? r.cameraShake : fallbackShake;
+  const out: GraphicsSettings = {
+    preset: 'custom',
+    resolution,
+    particles,
+    glow,
+    cloth,
+    decals,
+    ragdollLimit,
+    cameraShake,
+  };
+  out.preset = detectGraphicsPreset(out);
+  return out;
+}
+
+/**
+ * Computes the exact canvas backing-store DPR multiplier for the user's Resolution Scale choice.
+ * - '75':     0.75× CSS pixels (lowest GPU fill-rate for max FPS)
+ * - '100':    1.0× CSS pixels (crisp 1:1, avoids 2.25×–4× Windows HiDPI fill-rate drops)
+ * - '125':    up to 1.5× native HiDPI (at least 1.25× on standard 1.0 DPR displays)
+ * - 'native': full native DPR up to 2.0×
+ */
+export function resolveEffectiveDpr(res: ResolutionScaleSetting, deviceDpr: number): number {
+  const dpr = Number.isFinite(deviceDpr) && deviceDpr > 0 ? deviceDpr : 1;
+  switch (res) {
+    case '75':
+      return 0.75;
+    case '100':
+      return 1.0;
+    case '125':
+      return dpr > 1.25 ? Math.min(dpr, 1.5) : 1.25;
+    case 'native':
+      return Math.min(dpr, 2.0);
+  }
+}
+
+export function buildPerfBudget(g: GraphicsSettings): PerfBudget {
+  const partMap: Record<ParticlesSetting, { cap: number; rate: number; ambient: number }> = {
+    low: { cap: 75, rate: 0.4, ambient: 0.0 },
+    medium: { cap: 140, rate: 0.7, ambient: 0.35 },
+    high: { cap: 200, rate: 0.9, ambient: 0.75 },
+    max: { cap: 260, rate: 1.0, ambient: 1.0 },
+  };
+  const clothNodesMap: Record<ClothSetting, number> = {
+    simple: 3,
+    standard: 4,
+    full: 6,
+  };
+  const decalMap: Record<DecalsSetting, { blood: number; scorch: number }> = {
+    off: { blood: 0, scorch: 0 },
+    low: { blood: 18, scorch: 6 },
+    full: { blood: 42, scorch: 14 },
+  };
+  const pm = partMap[g.particles];
+  const dm = decalMap[g.decals];
+  const labelMap: Record<GraphicsPreset, string> = {
+    low: 'LOW',
+    balanced: 'BALANCED',
+    hd: 'HD',
+    ultra: 'ULTRA',
+    custom: 'CUSTOM',
+  };
+  return {
+    label: labelMap[g.preset],
+    resolution: g.resolution,
+    particleCap: pm.cap,
+    particleRate: pm.rate,
+    enableGlow: g.glow,
+    ambientRate: g.glow ? pm.ambient : 0,
+    clothStepEvery: 1,
+    maxClothNodes: clothNodesMap[g.cloth],
+    maxBloodDecals: dm.blood,
+    maxScorchDecals: dm.scorch,
+    maxRagdolls: g.ragdollLimit,
+    ragdollIters: g.ragdollLimit <= 4 ? 4 : 6,
+  };
+}
 
 export interface DevProfileTimings {
   update: number;
@@ -116,28 +239,17 @@ export interface DevProfileTimings {
   frameMs: number;
 }
 
-export function parsePerfMode(v: unknown): PerfMode {
-  if (v === 'auto' || v === 'high' || v === 'performance') return v;
-  return 'auto';
-}
-
 /**
- * Zero-allocation rolling EMA performance governor & DEV-only phase profiler.
+ * Pure user-config graphics applier + zero-allocation frame timing tracker & DEV phase profiler.
+ * Never performs hidden automatic quality downgrades.
  */
 export class PerfGovernor {
-  private mode: PerfMode = 'auto';
-  private tierIdx = 0; // 0=ultra, 1=high, 2=balanced, 3=low
+  private settings: GraphicsSettings;
+  private _budget: PerfBudget;
 
-  // Rolling EMAs (milliseconds)
-  frameMsEma = 16.0;
-  workMsEma = 5.0;
-
-  // Hysteresis dwell timers (seconds)
-  private overBudgetSec = 0;
-  private headroomSec = 0;
-  private cooldownSec = 0;
-
-  /** Frame counter used for alternate-frame cloth stepping on BALANCED / LOW tiers. */
+  // Rolling EMAs (milliseconds) for FPS/workMs readout & DEV profiler
+  frameMsEma = 16.6;
+  workMsEma = 3.0;
   frameCounter = 0;
 
   /** DEV-only phase timing EMAs (zero allocations; untouched in production). */
@@ -153,7 +265,6 @@ export class PerfGovernor {
     frameMs: 16.6,
   };
 
-  // Accumulators for the current frame (reused scalars, zero GC)
   private curUpdate = 0;
   private curAi = 0;
   private curMap = 0;
@@ -164,38 +275,25 @@ export class PerfGovernor {
   private devPrintAcc = 0;
   private lastDevText = '';
 
-  constructor(mode: PerfMode = 'auto') {
-    this.setMode(mode);
+  constructor(settings: GraphicsSettings = defaultGraphicsSettings()) {
+    this.settings = { ...settings };
+    this._budget = buildPerfBudget(this.settings);
   }
 
-  get currentMode(): PerfMode {
-    return this.mode;
-  }
-
-  get tier(): PerfTier {
-    return PERF_TIERS[this.tierIdx];
+  get currentSettings(): GraphicsSettings {
+    return this.settings;
   }
 
   get budget(): PerfBudget {
-    return PERF_BUDGETS[PERF_TIERS[this.tierIdx]];
+    return this._budget;
   }
 
-  /** Switches user preference (`auto` | `high` | `performance`). Returns true if active tier changed. */
-  setMode(mode: PerfMode): boolean {
-    this.mode = mode;
-    const prev = this.tierIdx;
-    if (mode === 'high') {
-      this.tierIdx = 0;
-    } else if (mode === 'performance') {
-      this.tierIdx = 3;
-    } else {
-      // Auto starts optimistic at ULTRA and adapts smoothly
-      this.tierIdx = 0;
-      this.overBudgetSec = 0;
-      this.headroomSec = 0;
-      this.cooldownSec = 1.5;
-    }
-    return this.tierIdx !== prev;
+  /** Applies user-chosen GraphicsSettings immediately. Returns true if canvas resolution changed. */
+  setGraphics(settings: GraphicsSettings): boolean {
+    const resChanged = this.settings.resolution !== settings.resolution;
+    this.settings = { ...settings, preset: detectGraphicsPreset(settings) };
+    this._budget = buildPerfBudget(this.settings);
+    return resChanged;
   }
 
   /** Begins a frame's DEV timing accumulators (no-op in production). */
@@ -229,20 +327,16 @@ export class PerfGovernor {
     if (this.devEnabled) this.curHud += ms;
   }
 
-  /**
-   * Records frame interval & work duration and evaluates tier hysteresis.
-   * Returns `true` if the active quality tier changed (caller should refresh render scale & particle budgets).
-   */
-  endFrame(frameIntervalMs: number, workMs: number, isActiveMatch: boolean): boolean {
-    // Ignore giant tab-switch gaps (>100ms) so backgrounding never falsely trips LOW tier
+  /** Records frame interval & actual JS+Canvas work duration (never auto-downgrades quality). */
+  endFrame(frameIntervalMs: number, workMs: number): void {
     const clampedFrame = frameIntervalMs > 100 ? 16.6 : frameIntervalMs;
     const clampedWork = workMs > 100 ? 16.6 : workMs;
 
-    this.frameMsEma += (clampedFrame - this.frameMsEma) * 0.08;
-    this.workMsEma += (clampedWork - this.workMsEma) * 0.12;
+    this.frameMsEma += (clampedFrame - this.frameMsEma) * 0.1;
+    this.workMsEma += (clampedWork - this.workMsEma) * 0.14;
 
     if (this.devEnabled) {
-      const a = 0.12;
+      const a = 0.14;
       const tm = this.timings;
       tm.update += (this.curUpdate - tm.update) * a;
       tm.ai += (this.curAi - tm.ai) * a;
@@ -253,51 +347,6 @@ export class PerfGovernor {
       tm.total += (clampedWork - tm.total) * a;
       tm.frameMs = this.frameMsEma;
     }
-
-    // Only auto-adjust tiers during active gameplay (never while lobby throttles attract rendering to 30Hz)
-    if (this.mode !== 'auto' || !isActiveMatch) {
-      this.overBudgetSec = 0;
-      this.headroomSec = 0;
-      return false;
-    }
-
-    const dtSec = clampedFrame * 0.001;
-    if (this.cooldownSec > 0) {
-      this.cooldownSec = Math.max(0, this.cooldownSec - dtSec);
-      return false;
-    }
-
-    // Drive Auto tier strictly from actual CPU/Canvas work time (`workMsEma`),
-    // NEVER V-Sync frame interval (`frameMsEma`), so 60 Hz displays never get trapped in low tiers!
-    const overBudget = this.workMsEma > PERF_THRESHOLDS.stepDownWorkMs;
-    const hasHeadroom = this.workMsEma < PERF_THRESHOLDS.stepUpWorkMs;
-
-    if (overBudget) {
-      this.overBudgetSec += dtSec;
-      this.headroomSec = 0;
-      if (this.overBudgetSec >= PERF_THRESHOLDS.stepDownDwellSec && this.tierIdx < PERF_THRESHOLDS.maxAutoTierIdx) {
-        this.tierIdx++;
-        this.overBudgetSec = 0;
-        this.headroomSec = 0;
-        this.cooldownSec = PERF_THRESHOLDS.transitionCooldownSec;
-        return true;
-      }
-    } else if (hasHeadroom) {
-      this.headroomSec += dtSec;
-      this.overBudgetSec = Math.max(0, this.overBudgetSec - dtSec * 2);
-      if (this.headroomSec >= PERF_THRESHOLDS.stepUpDwellSec && this.tierIdx > 0) {
-        this.tierIdx--;
-        this.overBudgetSec = 0;
-        this.headroomSec = 0;
-        this.cooldownSec = PERF_THRESHOLDS.transitionCooldownSec;
-        return true;
-      }
-    } else {
-      this.overBudgetSec = Math.max(0, this.overBudgetSec - dtSec);
-      this.headroomSec = Math.max(0, this.headroomSec - dtSec * 0.5);
-    }
-
-    return false;
   }
 
   /** Attaches the unobtrusive DEV-only frame breakdown pill to the overlay (strictly no-op in prod). */
@@ -310,7 +359,14 @@ export class PerfGovernor {
   }
 
   /** Updates the DEV-only timing readout at ~4 Hz with strict dirty-checking (strictly no-op in prod). */
-  updateDevOverlay(dtSec: number, show: boolean, particleCount: number, projCount: number): void {
+  updateDevOverlay(
+    dtSec: number,
+    show: boolean,
+    particleCount: number,
+    projCount: number,
+    canvasW: number,
+    canvasH: number,
+  ): void {
     if (!this.devEnabled || !this.devPanelEl) return;
     if (!show) {
       if (this.lastDevText !== '') {
@@ -324,9 +380,9 @@ export class PerfGovernor {
     this.devPrintAcc = 0;
 
     const tm = this.timings;
-    const b = this.budget;
+    const b = this._budget;
     const txt =
-      `${b.label} ${Math.round(b.renderScale * 100)}% | ` +
+      `${b.label} (${canvasW}×${canvasH}) | ` +
       `work ${tm.total.toFixed(1)}ms (dt ${tm.frameMs.toFixed(1)}ms)\n` +
       `upd ${tm.update.toFixed(1)} ai ${tm.ai.toFixed(1)} map ${tm.map.toFixed(1)} ` +
       `ent ${tm.entities.toFixed(1)} fx ${tm.particles.toFixed(1)} hud ${tm.hud.toFixed(1)} | ` +

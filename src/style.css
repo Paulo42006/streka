@@ -6221,3 +6221,33 @@ body.mobile-device .potg-killer-row {
   transform-origin: left center;
   background: linear-gradient(90deg, #f5b942, #fde68a);
 }
+
+.gfx-preset-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fde68a;
+  background: rgba(245, 185, 66, 0.14);
+  border: 1px solid rgba(245, 185, 66, 0.36);
+}
+
+.gfx-preset-badge.is-custom {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.gfx-settings-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gfx-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: 2px 0;
+}
