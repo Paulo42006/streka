@@ -19,6 +19,7 @@ export class Camera {
   private adsOffX = 0;
   private adsOffY = 0;
   private t = 0;
+  shakeEnabled = true;
   offX = 0;
   offY = 0;
 
@@ -82,26 +83,39 @@ export class Camera {
     this.x = clamp(this.x, this.viewW / 2, Math.max(this.viewW / 2, mapW - this.viewW / 2));
     this.y = clamp(this.y, this.viewH / 2, Math.max(this.viewH / 2, mapH - this.viewH / 2));
 
-    // spring back the directional kick
-    this.kvx += (-this.kickX * 260 - this.kvx * 22) * dt;
-    this.kvy += (-this.kickY * 260 - this.kvy * 22) * dt;
-    this.kickX += this.kvx * dt;
-    this.kickY += this.kvy * dt;
+    // spring back the directional kick (clamped so competitive aiming stays rock-steady)
+    this.kvx += (-this.kickX * 300 - this.kvx * 24) * dt;
+    this.kvy += (-this.kickY * 300 - this.kvy * 24) * dt;
+    this.kickX = clamp(this.kickX + this.kvx * dt, -11, 11);
+    this.kickY = clamp(this.kickY + this.kvy * dt, -11, 11);
 
-    this.trauma = Math.max(0, this.trauma - dt * 1.8);
-    const s = this.trauma * this.trauma * 14;
-    this.offX = this.kickX + s * (Math.sin(this.t * 71) + Math.sin(this.t * 37.3)) * 0.5;
-    this.offY = this.kickY + s * (Math.sin(this.t * 63.1 + 1) + Math.sin(this.t * 29.7)) * 0.5;
+    this.trauma = Math.max(0, this.trauma - dt * 2.1);
+    if (!this.shakeEnabled) {
+      this.kickX = 0;
+      this.kickY = 0;
+      this.kvx = 0;
+      this.kvy = 0;
+      this.trauma = 0;
+      this.offX = 0;
+      this.offY = 0;
+      return;
+    }
+    const s = this.trauma * this.trauma * 11.5;
+    this.offX = clamp(this.kickX + s * (Math.sin(this.t * 71) + Math.sin(this.t * 37.3)) * 0.5, -14, 14);
+    this.offY = clamp(this.kickY + s * (Math.sin(this.t * 63.1 + 1) + Math.sin(this.t * 29.7)) * 0.5, -14, 14);
   }
 
-  /** Directional micro-shake: dir is the push direction. */
+  /** Directional micro-shake: dir is the push direction (clamped for crisp, non-disorienting feel). */
   kick(dirX: number, dirY: number, amount: number): void {
-    this.kvx += dirX * amount * 60;
-    this.kvy += dirY * amount * 60;
+    if (!this.shakeEnabled) return;
+    const clamped = clamp(amount, 0, 5.2);
+    this.kvx = clamp(this.kvx + dirX * clamped * 54, -220, 220);
+    this.kvy = clamp(this.kvy + dirY * clamped * 54, -220, 220);
   }
 
   shake(amount: number): void {
-    this.trauma = Math.min(1, this.trauma + amount);
+    if (!this.shakeEnabled) return;
+    this.trauma = Math.min(0.88, this.trauma + amount * 0.85);
   }
 
   get left(): number {

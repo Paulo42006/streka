@@ -72,7 +72,15 @@ export class BackGearSim {
     vy: number,
     time: number,
     dt: number,
-    opts?: { rolling?: boolean; recoil?: number; previewBreeze?: number; maxNodes?: number; skipSim?: boolean },
+    opts?: {
+      rolling?: boolean;
+      recoil?: number;
+      previewBreeze?: number;
+      maxNodes?: number;
+      skipSim?: boolean;
+      squash?: number;
+      jetpacking?: boolean;
+    },
   ): void {
     const g: BackGear = gear ?? 'none';
     if (g === 'none') {
@@ -122,17 +130,19 @@ export class BackGearSim {
     const dVx = vx - this.prevVx;
     const flipped = facing !== this.prevFacing;
     const recoilKick = (opts?.recoil ?? 0) * 0.9;
+    const squash = opts?.squash ?? 0;
+    const jetpacking = Boolean(opts?.jetpacking);
 
-    // Spring-damper vertical bounce (reacts to jump takeoff, landing impulse, running bob)
-    const targetBounce = clamp(vy * 0.0032, -2.2, 2.4);
-    this.bounceVy += (-dVy * 0.045 + (targetBounce - this.bounceY) * 140 - this.bounceVy * 11) * stepDt;
-    this.bounceY = clamp(this.bounceY + this.bounceVy * stepDt, -3.2, 3.2);
+    // Spring-damper vertical bounce (reacts to jump takeoff, landing squash impulse, jetpack lift, running bob)
+    const targetBounce = clamp(vy * 0.0032 + squash * 4.2 + (jetpacking ? 1.1 : 0), -2.4, 2.8);
+    this.bounceVy += (-dVy * 0.048 + squash * 18 + (targetBounce - this.bounceY) * 145 - this.bounceVy * 10.5) * stepDt;
+    this.bounceY = clamp(this.bounceY + this.bounceVy * stepDt, -3.5, 3.6);
 
-    // Spring-damper tilt sway (reacts to horizontal movement, turning, recoil)
-    const targetTilt = clamp((-facing * vx) * 0.00038 + recoilKick * 0.06, -0.18, 0.18);
-    const flipKick = flipped ? -facing * 0.9 : 0;
-    this.tiltV += ((-facing * dVx) * 0.0006 + flipKick + (targetTilt - this.tilt) * 110 - this.tiltV * 9.5) * stepDt;
-    this.tilt = clamp(this.tilt + this.tiltV * stepDt, -0.24, 0.24);
+    // Spring-damper tilt sway (reacts to horizontal movement, turning, jetpack vector, recoil)
+    const targetTilt = clamp((-facing * vx) * 0.00042 + recoilKick * 0.075 + (jetpacking ? -facing * 0.08 : 0), -0.22, 0.22);
+    const flipKick = flipped ? -facing * 0.95 : 0;
+    this.tiltV += ((-facing * dVx) * 0.00065 + flipKick + (targetTilt - this.tilt) * 115 - this.tiltV * 9.2) * stepDt;
+    this.tilt = clamp(this.tilt + this.tiltV * stepDt, -0.28, 0.28);
 
     if (!spec) {
       this.initialized = true;
@@ -181,7 +191,12 @@ export class BackGearSim {
 
     // Directional flip imparts a snappy whip impulse behind the new facing direction
     const flipWhip = flipped ? -facing * 320 : 0;
-    const recoilWhip = -facing * recoilKick * 120;
+    const recoilWhip = -facing * recoilKick * 145;
+    // Landing squash billows cloth briefly back & upward; jetpack thruster blasts cloth downward/behind
+    const squashBillowX = squash > 0.03 ? -facing * squash * 380 : 0;
+    const squashBillowY = squash > 0.03 ? -squash * 520 : squash < -0.03 ? -squash * 260 : 0;
+    const jetWashX = jetpacking ? -facing * 170 : 0;
+    const jetWashY = jetpacking ? 460 : 0;
 
     for (let i = 1; i < this.nodes.length; i++) {
       const n = this.nodes[i];
@@ -190,18 +205,20 @@ export class BackGearSim {
       n.px = n.x;
       n.py = n.y;
 
-      const phase = time * 5.8 - i * 0.85;
-      const flutter = Math.sin(phase) * spec.breezeAmp * breezeScale;
+      const phase = time * (jetpacking ? 16.5 : 5.8) - i * 0.85;
+      const flutter = Math.sin(phase) * spec.breezeAmp * breezeScale * (jetpacking ? 1.85 : 1);
       const gust = Math.cos(time * 2.3 + i * 0.5) * (spec.breezeAmp * 0.55) * breezeScale;
 
       // Air drag pushes cloth opposite velocity; subtle back-bias keeps silhouette behind torso
       const ax =
-        -vx * 1.45 -
+        -vx * 1.48 -
         facing * (spec.windBias * (0.45 + 0.3 * breezeScale)) +
         flipWhip +
         recoilWhip +
+        squashBillowX +
+        jetWashX +
         gust;
-      const ay = spec.gravity - vy * 0.38 + flutter * 0.72;
+      const ay = spec.gravity - vy * 0.4 + squashBillowY + jetWashY + flutter * 0.72;
 
       n.x += ivx + ax * dt2;
       n.y += ivy + ay * dt2;

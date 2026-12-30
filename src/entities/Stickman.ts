@@ -191,6 +191,55 @@ export class Stickman implements Body {
   time = 0;
   backSim = new BackGearSim();
 
+  // Purely visual procedural animation state (zero impact on physics, hitboxes, or netcode)
+  visualSquash = 0; // <0 = jump stretch, >0 = landing squash
+  private squashV = 0;
+  leanSmooth = 0;
+  visualRecoil = 0;
+  private visualRecoilV = 0;
+  private prevVisualRecoilSrc = 0;
+  private prevAnimGrounded = true;
+  private prevAnimVy = 0;
+  jetpackSmooth = 0;
+  deployT = 0; // 0.34 -> 0 turret deploy crouch/plant gesture
+  throwT = 0; // 0.28 -> 0 grenade / knife throw follow-through
+  private readonly _poseIn: PoseInput = {
+    x: 0,
+    y: 0,
+    facing: 1,
+    aim: 0,
+    crouch: false,
+    roll: -1,
+    rollDir: 1,
+    rollRecover: 0,
+    wallDetach: 0,
+    wallDetachDir: 0,
+    wallDetachJump: false,
+    runPhase: 0,
+    speed: 0,
+    grounded: true,
+    vy: 0,
+    wall: 0,
+    ladder: false,
+    holster: false,
+    climbPhase: 0,
+    weapon: 'ar',
+    heldGrenade: null,
+    slash: -1,
+    recoil: 0,
+    visualRecoil: 0,
+    reload: -1,
+    switching: 0,
+    jumpsUsed: 0,
+    time: 0,
+    vx: 0,
+    squash: 0,
+    lean: 0,
+    jetpack: 0,
+    deploy: 0,
+    throwProg: 0,
+  };
+
   kills = 0;
   deaths = 0;
   headshots = 0;
@@ -294,6 +343,17 @@ export class Stickman implements Body {
     this.burnT = 0;
     this.burnTickT = 0;
     this.burnAttackerId = -1;
+    this.visualSquash = -0.14;
+    this.squashV = 0;
+    this.leanSmooth = 0;
+    this.visualRecoil = 0;
+    this.visualRecoilV = 0;
+    this.prevVisualRecoilSrc = 0;
+    this.prevAnimGrounded = false;
+    this.prevAnimVy = 0;
+    this.jetpackSmooth = 0;
+    this.deployT = 0;
+    this.throwT = 0;
     this.backSim.reset();
     if (this.gunGame) {
       this.shield = 0;
@@ -666,7 +726,7 @@ export class Stickman implements Body {
       this.jetpacking = false;
       this.wallDetachT = 0;
       if (this.onLadder && cmd.down) this.onLadder = false;
-      if (!wasGrounded && prevVy > 500) emit({ type: 'land', id: this.id, speed: prevVy });
+      if (!wasGrounded && prevVy > 340) emit({ type: 'land', id: this.id, speed: prevVy });
     } else if (this.coyote <= 0 && this.jumpsUsed === 0 && !this.onLadder && this.onWall === 0) {
       this.jumpsUsed = 1;
     }
@@ -709,39 +769,127 @@ export class Stickman implements Body {
     emit({ type: 'switch', id: this.id });
   }
 
+  /**
+   * Advances purely visual procedural motion springs (squash/stretch, velocity lean,
+   * snappy per-weapon recoil spring, jetpack tilt, turret deploy & throw arcs).
+   * Safe to run for local, bot, and remote stickmen; zero allocations, zero hitbox impact.
+   */
+  stepVisualAnim(dt: number): void {
+    const sDt = clamp(dt, 1 / 240, 1 / 25);
+
+    // Detect jump takeoff & landing transitions automatically (works for local, bots & remote snapshots)
+    if (this.prevAnimGrounded && !this.grounded && this.vy < -180 && !this.onLadder && this.onWall === 0) {
+      // Elastic vertical stretch on jump takeoff
+      this.visualSquash = Math.min(this.visualSquash, -0.2);
+      this.squashV = Math.min(this.squashV, -1.7);
+    } else if (!this.prevAnimGrounded && this.grounded && this.prevAnimVy > 160) {
+      // Landing squash scaled by impact velocity
+      const impact = clamp((this.prevAnimVy - 140) / 860, 0.07, 0.34);
+      this.visualSquash = Math.max(this.visualSquash, impact);
+      this.squashV = Math.max(this.squashV, impact * 5.5);
+    } else if (!this.grounded && this.jumpsUsed >= 2 && this.prevAnimVy > -120 && this.vy < -420) {
+      // Double-jump air kick stretch
+      this.visualSquash = -0.22;
+      this.squashV = -1.9;
+    }
+    this.prevAnimGrounded = this.grounded;
+    this.prevAnimVy = this.vy;
+
+    // Damped elastic spring back to neutral squash=0
+    this.squashV += (-this.visualSquash * 210 - this.squashV * 17) * sDt;
+    this.visualSquash = clamp(this.visualSquash + this.squashV * sDt, -0.32, 0.38);
+    if (Math.abs(this.visualSquash) < 0.002 && Math.abs(this.squashV) < 0.01) {
+      this.visualSquash = 0;
+      this.squashV = 0;
+    }
+
+    // Smooth torso lean tracking horizontal velocity (including air momentum & jetpack vector)
+    const speedNorm = clamp(this.vx / RUN_SPEED, -1.25, 1.25);
+    const targetLean = this.onLadder || this.onWall !== 0 || this.crouching || this.rolling
+      ? 0
+      : this.jetpacking
+        ? speedNorm * 1.45
+        : this.grounded
+          ? speedNorm
+          : speedNorm * 0.72;
+    const leanK = 1 - Math.exp(-sDt * (this.grounded ? 14 : 9));
+    this.leanSmooth += (targetLean - this.leanSmooth) * leanK;
+
+    // Smooth jetpack thrust posture blend
+    const jpTarget = this.jetpacking ? 1 : 0;
+    this.jetpackSmooth += (jpTarget - this.jetpackSmooth) * (1 - Math.exp(-sDt * 13));
+    if (this.jetpackSmooth < 0.005 && jpTarget === 0) this.jetpackSmooth = 0;
+
+    // Per-weapon visual recoil spring (auto-detects shots via recoil rise for both local & remote players)
+    const rProf = weaponRecoilVisual(this.weapon.def.id);
+    if (this.recoil > this.prevVisualRecoilSrc + 0.04) {
+      const kick = clamp(this.recoil, 0.35, 1.15);
+      this.visualRecoil = Math.min(1.4, this.visualRecoil * 0.45 + kick);
+      this.visualRecoilV = Math.max(this.visualRecoilV, kick * 10);
+    }
+    this.prevVisualRecoilSrc = this.recoil;
+    this.visualRecoilV += (-this.visualRecoil * rProf.stiffness - this.visualRecoilV * rProf.damping) * sDt;
+    this.visualRecoil = clamp(this.visualRecoil + this.visualRecoilV * sDt, -0.18, 1.45);
+    if (Math.abs(this.visualRecoil) < 0.003 && Math.abs(this.visualRecoilV) < 0.02 && this.recoil <= 0) {
+      this.visualRecoil = 0;
+      this.visualRecoilV = 0;
+    }
+
+    if (this.deployT > 0) this.deployT = Math.max(0, this.deployT - sDt);
+    if (this.throwT > 0) this.throwT = Math.max(0, this.throwT - sDt);
+  }
+
+  /** Trigger snappy Sentry Turret crouch-and-plant gesture. */
+  triggerDeployAnim(): void {
+    this.deployT = 0.34;
+    this.visualSquash = Math.max(this.visualSquash, 0.16);
+    this.squashV = Math.max(this.squashV, 2.2);
+  }
+
+  /** Trigger snappy grenade / throwing-knife arm follow-through gesture. */
+  triggerThrowAnim(): void {
+    this.throwT = 0.28;
+  }
+
   poseInput(): PoseInput {
     const w = this.weapon;
     const drawDur = this.isHoldingGrenade ? 0.15 : w.def.draw;
-    return {
-      x: this.x,
-      y: this.y,
-      facing: this.facing,
-      aim: this.aim,
-      crouch: this.crouching,
-      roll: this.rolling ? 1 - this.rollT / ROLL_TIME : -1,
-      rollDir: this.rollDir,
-      rollRecover: this.rollRecoverT > 0 ? clamp(this.rollRecoverT / ROLL_RECOVER_TIME, 0, 1) : 0,
-      wallDetach: this.wallDetachT > 0 ? clamp(this.wallDetachT / this.wallDetachDur, 0, 1) : 0,
-      wallDetachDir: this.wallDetachDir,
-      wallDetachJump: this.wallDetachJump,
-      runPhase: this.runPhase,
-      speed: clamp(Math.abs(this.vx) / RUN_SPEED, 0, 1.3),
-      grounded: this.grounded,
-      vy: this.vy,
-      wall: this.onWall,
-      ladder: this.onLadder,
-      holster: this.holstered,
-      climbPhase: this.climbPhase,
-      weapon: w.def.id,
-      heldGrenade: !this.holstered && !this.rolling ? this.heldGrenadeKind : null,
-      slash: this.slashT,
-      recoil: this.recoil,
-      reload: !this.isHoldingGrenade && w.reloading ? w.reloadProgress : -1,
-      switching: this.switchT > 0 ? clamp(this.switchT / drawDur, 0, 1) : 0,
-      jumpsUsed: this.jumpsUsed,
-      time: this.time,
-      vx: this.vx,
-    };
+    const p = this._poseIn;
+    p.x = this.x;
+    p.y = this.y;
+    p.facing = this.facing;
+    p.aim = this.aim;
+    p.crouch = this.crouching;
+    p.roll = this.rolling ? 1 - this.rollT / ROLL_TIME : -1;
+    p.rollDir = this.rollDir;
+    p.rollRecover = this.rollRecoverT > 0 ? clamp(this.rollRecoverT / ROLL_RECOVER_TIME, 0, 1) : 0;
+    p.wallDetach = this.wallDetachT > 0 ? clamp(this.wallDetachT / this.wallDetachDur, 0, 1) : 0;
+    p.wallDetachDir = this.wallDetachDir;
+    p.wallDetachJump = this.wallDetachJump;
+    p.runPhase = this.runPhase;
+    p.speed = clamp(Math.abs(this.vx) / RUN_SPEED, 0, 1.3);
+    p.grounded = this.grounded;
+    p.vy = this.vy;
+    p.wall = this.onWall;
+    p.ladder = this.onLadder;
+    p.holster = this.holstered;
+    p.climbPhase = this.climbPhase;
+    p.weapon = w.def.id;
+    p.heldGrenade = !this.holstered && !this.rolling ? this.heldGrenadeKind : null;
+    p.slash = this.slashT;
+    p.recoil = this.recoil;
+    p.visualRecoil = this.visualRecoil > 0 || this.visualRecoil < -0.005 ? this.visualRecoil : this.recoil;
+    p.reload = !this.isHoldingGrenade && w.reloading ? w.reloadProgress : -1;
+    p.switching = this.switchT > 0 ? clamp(this.switchT / drawDur, 0, 1) : 0;
+    p.jumpsUsed = this.jumpsUsed;
+    p.time = this.time;
+    p.vx = this.vx;
+    p.squash = this.visualSquash;
+    p.lean = this.leanSmooth;
+    p.jetpack = this.jetpackSmooth;
+    p.deploy = this.deployT > 0 ? clamp(1 - this.deployT / 0.34, 0, 1) : 0;
+    p.throwProg = this.throwT > 0 ? clamp(1 - this.throwT / 0.28, 0, 1) : 0;
+    return p;
   }
 
   rect(): Rect {
@@ -775,11 +923,48 @@ export interface PoseInput {
   heldGrenade?: GrenadeKind | null;
   slash: number;
   recoil: number;
+  visualRecoil?: number;
   reload: number;
   switching: number;
   jumpsUsed: number;
   time: number;
   vx: number;
+  squash?: number; // <0 jump stretch, >0 landing squash
+  lean?: number; // smooth horizontal velocity lean (-1.3..1.3)
+  jetpack?: number; // 0..1 active jetpack thrust blend
+  deploy?: number; // 0..1 turret deploy gesture progress (0 = inactive)
+  throwProg?: number; // 0..1 grenade/knife throw follow-through progress (0 = inactive)
+}
+
+interface WeaponRecoilVisual {
+  kickPx: number;
+  riseRad: number;
+  shoulderPush: number;
+  stiffness: number;
+  damping: number;
+}
+
+const DEFAULT_RECOIL_VIS: WeaponRecoilVisual = { kickPx: 4.6, riseRad: 0.14, shoulderPush: 1.2, stiffness: 280, damping: 19 };
+
+const WEAPON_RECOIL_VIS: Partial<Record<WeaponId, WeaponRecoilVisual>> = {
+  pistol: { kickPx: 4.6, riseRad: 0.22, shoulderPush: 0.7, stiffness: 325, damping: 20 },
+  lpistol: { kickPx: 3.6, riseRad: 0.17, shoulderPush: 0.5, stiffness: 350, damping: 21 },
+  mpistol: { kickPx: 3.4, riseRad: 0.15, shoulderPush: 0.65, stiffness: 360, damping: 22 },
+  smg: { kickPx: 3.4, riseRad: 0.12, shoulderPush: 0.85, stiffness: 355, damping: 22 },
+  ar: { kickPx: 4.8, riseRad: 0.14, shoulderPush: 1.35, stiffness: 285, damping: 19 },
+  lmg: { kickPx: 5.2, riseRad: 0.15, shoulderPush: 1.7, stiffness: 255, damping: 18 },
+  dmr: { kickPx: 6.4, riseRad: 0.22, shoulderPush: 1.9, stiffness: 235, damping: 17 },
+  revolver: { kickPx: 6.0, riseRad: 0.34, shoulderPush: 1.65, stiffness: 215, damping: 16 },
+  deagle: { kickPx: 6.4, riseRad: 0.36, shoulderPush: 1.8, stiffness: 220, damping: 16 },
+  shotgun: { kickPx: 8.4, riseRad: 0.29, shoulderPush: 2.9, stiffness: 185, damping: 15 },
+  sniper: { kickPx: 9.2, riseRad: 0.31, shoulderPush: 3.1, stiffness: 170, damping: 14 },
+  gl: { kickPx: 8.2, riseRad: 0.24, shoulderPush: 2.8, stiffness: 175, damping: 15 },
+  rpg: { kickPx: 9.2, riseRad: 0.2, shoulderPush: 3.4, stiffness: 160, damping: 14 },
+  flamer: { kickPx: 1.5, riseRad: 0.04, shoulderPush: 0.65, stiffness: 260, damping: 22 },
+};
+
+function weaponRecoilVisual(id: WeaponId): WeaponRecoilVisual {
+  return WEAPON_RECOIL_VIS[id] ?? DEFAULT_RECOIL_VIS;
 }
 
 export interface Pose {
@@ -812,7 +997,8 @@ const v = (x: number, y: number): Vec2 => ({ x, y });
 export function ik(a: Vec2, b: Vec2, l1: number, l2: number, bend: number): Vec2 {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
-  let d = Math.hypot(dx, dy);
+  const dSq = dx * dx + dy * dy;
+  let d = dSq > 1e-8 ? Math.sqrt(dSq) : 0.01;
   d = clamp(d, 0.01, l1 + l2 - 0.01);
   const ang = Math.atan2(dy, dx);
   const c = clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1);
@@ -823,9 +1009,10 @@ export function ik(a: Vec2, b: Vec2, l1: number, l2: number, bend: number): Vec2
 function reach(a: Vec2, b: Vec2, max: number): Vec2 {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
-  const d = Math.hypot(dx, dy);
-  if (d <= max) return b;
-  return v(a.x + (dx / d) * max, a.y + (dy / d) * max);
+  const dSq = dx * dx + dy * dy;
+  if (dSq <= max * max) return b;
+  const inv = max / Math.sqrt(dSq);
+  return v(a.x + dx * inv, a.y + dy * inv);
 }
 
 function smoothstep(e0: number, e1: number, x: number): number {
@@ -950,6 +1137,12 @@ export function computePose(p: PoseInput): Pose {
   const { x, y } = p;
   const dir = v(Math.cos(p.aim), Math.sin(p.aim));
   const def = WEAPONS[p.weapon];
+  const rProf = weaponRecoilVisual(p.weapon);
+  const vRec = p.visualRecoil ?? p.recoil;
+  const sq = p.squash ?? 0;
+  const jp = p.jetpack ?? 0;
+  const deploy = p.deploy ?? 0;
+  const throwProg = p.throwProg ?? 0;
 
   // ---- full-size parkour shoulder dodge roll (20% dive-in -> 360° open roll -> 25% smooth unroll)
   if (p.roll >= 0) {
@@ -976,9 +1169,10 @@ export function computePose(p: PoseInput): Pose {
     const d = p.wall !== 0 ? p.wall : 0;
     const side = d !== 0 ? d : f;
     const c = Math.sin(p.climbPhase);
+    const recPushX = -dir.x * vRec * rProf.shoulderPush * 0.65;
     const hip = v(x - d * 1, y - 25);
-    const neck = v(x + d * 1.5, y - 44);
-    const head = v(x + d * 2 + (d === 0 ? f * 0.5 : 0), y - 52);
+    const neck = v(x + d * 1.5 + recPushX, y - 44);
+    const head = v(x + d * 2 + recPushX * 0.8 + (d === 0 ? f * 0.5 : 0), y - 52);
     const shoulder = v(neck.x, neck.y + 3);
     const reachX = d !== 0 ? d * 10 : 0;
     const footL = v(x + reachX * 0.8 - (d === 0 ? 5 : 0), y - 4 - 7 * Math.max(0, c));
@@ -1015,13 +1209,16 @@ export function computePose(p: PoseInput): Pose {
     } else {
       // Back arm grips & climbs the wall/ladder while front arm aims & fires 360° cleanly aligned with muzzle()
       handB = v(x + reachX - (d === 0 ? f * 5 : 0), y - 56 + 5 * c);
-      let grip = def.grip - p.recoil * 4;
-      let ang = p.aim - p.recoil * 0.14 * armBend;
+      let grip = def.grip - vRec * rProf.kickPx * 0.85;
+      let ang = p.aim - vRec * rProf.riseRad * 0.85 * armBend;
       if (p.reload >= 0) {
-        ang = p.aim - Math.sin(p.reload * Math.PI) * 0.6 * armBend;
+        ang = p.aim - Math.sin(p.reload * Math.PI) * 0.62 * armBend;
         grip = def.grip - 3;
       }
-      if (p.switching > 0) ang = p.aim + p.switching * 1.2 * armBend;
+      if (p.switching > 0) {
+        const sw = p.switching * p.switching;
+        ang = p.aim + sw * 1.15 * armBend;
+      }
       gunAngle = ang;
       gun = v(shoulder.x + Math.cos(ang) * grip, shoulder.y + Math.sin(ang) * grip);
       handF = gun;
@@ -1052,44 +1249,107 @@ export function computePose(p: PoseInput): Pose {
     };
   }
 
-  // ---- standing / crouching / airborne
+  // ---- standing / crouching / airborne (with smooth momentum lean, squash/stretch, air blend & jetpack tilt)
   let hip: Vec2;
   let neck: Vec2;
   let head: Vec2;
   let footL: Vec2;
   let footR: Vec2;
+
+  const deployDip = deploy > 0 ? Math.sin(deploy * Math.PI) : 0;
+  const recPushX = -dir.x * vRec * rProf.shoulderPush;
+  const recPushY = -dir.y * vRec * rProf.shoulderPush * 0.45;
+
   if (p.crouch) {
-    hip = v(x - f * 1, y - 9);
-    neck = v(x + f * 3, y - 18);
-    head = v(x + f * 4, y - 24);
-    footL = v(x + f * 9, y);
-    footR = v(x - f * 11, y);
-  } else {
-    const bob = p.grounded ? Math.abs(Math.sin(p.runPhase)) * 1.6 * Math.min(1, p.speed) : 0;
-    const lean = p.grounded ? Math.sign(p.vx) * Math.min(1, p.speed) * 3 : 0;
-    hip = v(x, y - 25 + bob * 0.5);
-    neck = v(x + lean, y - 44 + bob);
-    head = v(x + lean + f * 1, y - 52 + bob);
-    if (p.grounded) {
-      if (p.speed > 0.08) {
-        const m = Math.sign(p.vx) || f;
-        const amp = 12 * Math.min(1, p.speed * 1.3);
-        const ph = p.runPhase * 2;
-        footL = v(x + m * Math.sin(ph) * amp, y - Math.max(0, Math.cos(ph)) * 8 * Math.min(1, p.speed));
-        footR = v(x - m * Math.sin(ph) * amp, y - Math.max(0, -Math.cos(ph)) * 8 * Math.min(1, p.speed));
-      } else {
-        footL = v(x + f * 6, y);
-        footR = v(x - f * 5, y);
-      }
-    } else if (p.jumpsUsed >= 2 && p.vy < 100) {
-      footL = v(x + f * 8, y - 13);
-      footR = v(x - f * 1, y - 10);
-    } else if (p.vy < 0) {
-      footL = v(x + f * 8, y - 8);
-      footR = v(x - f * 6, y - 1);
+    const cBob = p.grounded && p.speed > 0.05 ? Math.abs(Math.sin(p.runPhase * 2)) * 1.1 : Math.sin(p.time * 3.1) * 0.35;
+    const cLean = clamp(p.vx / RUN_SPEED, -0.6, 0.6) * 2.5;
+    const sqDrop = Math.max(0, sq) * 3.2;
+    hip = v(x - f * 1, y - 9 + sqDrop * 0.5 + cBob * 0.4);
+    neck = v(x + f * 3 + cLean + recPushX * 0.6, y - 18 + sqDrop + cBob + recPushY * 0.5);
+    head = v(neck.x + f * 1.2 + recPushX * 0.25, neck.y - 6);
+    if (p.grounded && p.speed > 0.06) {
+      const m = Math.sign(p.vx) || f;
+      const ph = p.runPhase * 2.2;
+      footL = v(x + f * 6 + m * Math.sin(ph) * 4.5, y - Math.max(0, Math.cos(ph)) * 2.5);
+      footR = v(x - f * 8 - m * Math.sin(ph) * 4.5, y - Math.max(0, -Math.cos(ph)) * 2.5);
     } else {
-      footL = v(x + f * 5, y - 1);
-      footR = v(x - f * 5, y + 1);
+      footL = v(x + f * 9, y);
+      footR = v(x - f * 11, y);
+    }
+  } else {
+    const speedC = Math.min(1.25, p.speed);
+    const runEnv = p.grounded ? smoothstep(0.05, 0.25, speedC) : 0;
+    const strideBob = runEnv * Math.abs(Math.sin(p.runPhase * 2)) * 2.35 * Math.min(1.1, speedC);
+    const idleBreath = (1 - runEnv) * (p.grounded ? Math.sin(p.time * 3.0) * 0.55 : 0);
+    const bob = strideBob + idleBreath;
+
+    // Elastic squash (>0 compresses down & widens stance) & jump stretch (<0 elongates)
+    const sqHipY = sq > 0 ? sq * 7.2 : sq * 4.5;
+    const sqNeckY = sq > 0 ? sq * 11.2 : sq * 8.2;
+    const deployHipY = deployDip * 8.5;
+    const deployNeckY = deployDip * 11.5;
+
+    // Smooth velocity lean (forward sprint tilt, mid-air momentum follow-through, jetpack thrust vector)
+    const leanSrc = p.lean ?? (p.grounded ? Math.sign(p.vx) * Math.min(1, p.speed) : clamp(p.vx / RUN_SPEED, -0.7, 0.7));
+    const leanX = leanSrc * 5.0 + jp * clamp(p.vx / 260, -1, 1) * 4.2 + deployDip * f * 4.5;
+    const jpLift = jp * 2.4;
+
+    hip = v(x - leanSrc * 0.8, y - 25 + bob * 0.45 + sqHipY + deployHipY - jpLift);
+    neck = v(x + leanX + recPushX, y - 44 + bob + sqNeckY + deployNeckY - jpLift + recPushY);
+    // Subtle head bob & forward counterbalance follow-through
+    const headBob = runEnv * Math.sin(p.runPhase * 4 - 0.5) * 0.55;
+    head = v(neck.x + f * 1.1 + leanSrc * 0.7 + recPushX * 0.3, neck.y - 8 + headBob);
+
+    if (p.grounded) {
+      if (p.speed > 0.06) {
+        const m = Math.sign(p.vx) || f;
+        const amp = 13.0 * Math.min(1.12, p.speed * 1.25);
+        const ph = p.runPhase * 2;
+        const liftL = Math.max(0, Math.cos(ph));
+        const liftR = Math.max(0, -Math.cos(ph));
+        const strideLift = 9.4 * Math.min(1.08, p.speed);
+        // Snappy high-knee run cycle with clean ground contact
+        footL = v(x + m * Math.sin(ph) * amp, y - Math.pow(liftL, 0.85) * strideLift);
+        footR = v(x - m * Math.sin(ph) * amp, y - Math.pow(liftR, 0.85) * strideLift);
+      } else {
+        const stanceWide = 1 + Math.max(0, sq) * 0.55 + deployDip * 0.45;
+        footL = v(x + f * (6.2 * stanceWide), y);
+        footR = v(x - f * (5.2 * stanceWide), y);
+      }
+    } else {
+      // Fluid vy-driven air pose (tucked ascent -> poised apex -> landing-prep descent) + jetpack leg trail
+      const airDir = clamp(p.vx / 260, -1, 1);
+      const trailX = -airDir * 4.5;
+      const ascT = smoothstep(80, -520, p.vy);
+      const descT = smoothstep(60, 640, p.vy);
+
+      // Base apex pose blended smoothly toward ascent tuck & descent landing extension
+      let lx = x + f * (6.5 + 2.5 * ascT - 1.5 * descT) + trailX * (0.4 + 0.45 * ascT);
+      let ly = y - (4.5 + 6.5 * ascT - 3.8 * descT);
+      let rx = x - f * (4.5 - 1.5 * ascT + 1.0 * descT) + trailX * (0.7 + 0.4 * ascT);
+      let ry = y - (3.0 + 3.2 * ascT - 3.6 * descT);
+
+      // Double-jump athletic knee tuck
+      if (p.jumpsUsed >= 2 && p.vy < 140 && jp < 0.3) {
+        const djT = smoothstep(140, -240, p.vy);
+        lx += f * 2.5 * djT;
+        ly -= 5.2 * djT;
+        rx += f * 3.0 * djT;
+        ry -= 6.0 * djT;
+      }
+
+      // Jetpack active: dynamic trailing legs fluttering slightly in thruster wash
+      if (jp > 0.01) {
+        const flut = Math.sin(p.time * 20) * 1.6 * jp;
+        const jTrail = -f * 4.5 - airDir * 6.5;
+        lx += (x + jTrail + f * 3.5 + flut - lx) * jp;
+        ly += (y - 3.5 - Math.abs(airDir) * 3.5 - ly) * jp;
+        rx += (x + jTrail - f * 4.5 - flut - rx) * jp;
+        ry += (y - 1.5 - Math.abs(airDir) * 2.5 - ry) * jp;
+      }
+
+      footL = reach(hip, v(lx, ly), 26.2);
+      footR = reach(hip, v(rx, ry), 26.2);
     }
   }
   const shoulder = v(neck.x, neck.y + 3);
@@ -1101,33 +1361,64 @@ export function computePose(p: PoseInput): Pose {
   let showGun = true;
   const armBend = Math.cos(p.aim) >= 0 ? 1 : -1;
 
-  if (p.heldGrenade) {
+  if (deploy > 0) {
+    // Brief tactical turret-plant arm swing toward the ground while keeping gun tucked cleanly
+    showGun = deploy > 0.65;
+    const plant = Math.sin(deploy * Math.PI);
+    handF = v(shoulder.x + f * (10 + 7 * plant), shoulder.y + 4 + 13 * plant);
+    handB = v(shoulder.x + f * (4 + 5 * plant), shoulder.y + 7 + 8 * plant);
+    gun = v(shoulder.x + dir.x * (def.grip - 3), shoulder.y + dir.y * (def.grip - 3));
+    gunAngle = p.aim + (1 - deploy) * 0.6 * armBend;
+  } else if (throwProg > 0 && !p.heldGrenade) {
+    // Crisp overhand throw follow-through arc (grenade / throwing knife)
+    const whip = smoothstep(0, 0.45, throwProg);
+    const recover = smoothstep(0.55, 1.0, throwProg);
+    const throwAng = p.aim + (-1.35 + 2.15 * whip) * armBend;
+    const tHand = v(shoulder.x + Math.cos(throwAng) * 19.5, shoulder.y + Math.sin(throwAng) * 19.5);
+    const readyHand = v(shoulder.x + dir.x * def.grip, shoulder.y + dir.y * def.grip);
+    handF = lerpV(tHand, readyHand, recover);
+    handB = lerpV(v(shoulder.x - dir.x * 8, shoulder.y + 6), readyHand, recover);
+    gun = readyHand;
+    showGun = recover > 0.45;
+    gunAngle = p.aim + (1 - recover) * 0.45 * armBend;
+  } else if (p.heldGrenade) {
     showGun = false;
     // Throwing hand cocked back holding the grenade; lead hand sighting along throw vector
-    handF = v(shoulder.x - dir.x * 5 - f * 5, shoulder.y - 7 - dir.y * 3);
-    handB = v(shoulder.x + dir.x * 16, shoulder.y + dir.y * 16);
+    const sway = Math.sin(p.time * 5.2) * 0.8;
+    handF = v(shoulder.x - dir.x * 6 - f * 5, shoulder.y - 7.5 - dir.y * 3 + sway);
+    handB = v(shoulder.x + dir.x * 16.5, shoulder.y + dir.y * 16.5);
     gun = handF;
   } else if (def.kind === 'knife') {
     if (p.slash >= 0) {
-      const e = 1 - Math.pow(1 - p.slash, 3);
-      const sa = p.aim + (-1.7 + 3.2 * e) * armBend;
-      handF = v(shoulder.x + Math.cos(sa) * 20, shoulder.y + Math.sin(sa) * 20);
+      // Snappy wind-up anticipation + rapid slash follow-through
+      const e = p.slash < 0.16 ? -0.25 * smoothstep(0, 0.16, p.slash) : 1 - Math.pow(1 - (p.slash - 0.16) / 0.84, 3);
+      const sa = p.aim + (-1.75 + 3.45 * e) * armBend;
+      handF = v(shoulder.x + Math.cos(sa) * 20.5, shoulder.y + Math.sin(sa) * 20.5);
       gunAngle = sa;
     } else {
-      handF = v(shoulder.x + dir.x * 14, shoulder.y + dir.y * 14 + 2);
+      const sway = Math.sin(p.time * 4.5) * 0.7;
+      handF = v(shoulder.x + dir.x * 14, shoulder.y + dir.y * 14 + 2 + sway);
       gunAngle = p.aim - 0.5 * armBend;
     }
     gun = handF;
-    handB = v(hip.x - f * 5, hip.y - 3);
+    // Counter-swinging balance arm during sprints / slashes
+    const armSwing = p.grounded && p.speed > 0.1 ? -Math.sign(p.vx) * Math.sin(p.runPhase * 2) * 6 * Math.min(1, p.speed) : 0;
+    handB = v(hip.x - f * 5 + armSwing, hip.y - 2.5);
   } else {
-    let grip = def.grip - p.recoil * 4;
-    let ang = p.aim - p.recoil * 0.14 * armBend;
+    let grip = def.grip - vRec * rProf.kickPx;
+    let ang = p.aim - vRec * rProf.riseRad * armBend;
     if (p.reload >= 0) {
-      // tilt the weapon up while reloading
-      ang = p.aim - Math.sin(p.reload * Math.PI) * 0.6 * armBend;
-      grip = def.grip - 3;
+      // Clear 3-phase tactical reload gesture: tilt up -> mag dip to hip -> seat mag & rack
+      const tilt = Math.sin(p.reload * Math.PI);
+      ang = p.aim - tilt * 0.68 * armBend;
+      grip = def.grip - 3.2 - tilt * 1.2;
     }
-    if (p.switching > 0) ang = p.aim + p.switching * 1.2 * armBend;
+    if (p.switching > 0) {
+      // Eased draw-from-sling arc
+      const sw = p.switching * p.switching;
+      ang = p.aim + sw * 1.25 * armBend;
+      grip = def.grip - sw * 3.5;
+    }
     gunAngle = ang;
     const gd = v(Math.cos(ang), Math.sin(ang));
     gun = v(shoulder.x + gd.x * grip, shoulder.y + gd.y * grip);
@@ -1135,11 +1426,28 @@ export function computePose(p: PoseInput): Pose {
     if (def.fore > 0) {
       handF = v(gun.x + gd.x * def.fore, gun.y + gd.y * def.fore);
       if (p.reload >= 0) {
-        const r = Math.sin(p.reload * Math.PI * 2);
-        handF = v(gun.x + gd.x * 4 - gd.y * 6 * r, gun.y + 8 + gd.y * 4);
+        const u = p.reload;
+        if (u < 0.38) {
+          // Drop spent mag / reach down toward belt pouch
+          const t1 = smoothstep(0, 0.38, u);
+          handF = lerpV(handF, v(hip.x + f * 3, hip.y - 2), t1);
+        } else if (u < 0.78) {
+          // Bring fresh mag cleanly up into receiver
+          const t2 = smoothstep(0.38, 0.78, u);
+          handF = lerpV(v(hip.x + f * 3, hip.y - 2), v(gun.x + gd.x * 5, gun.y + gd.y * 5 + 3), t2);
+        } else {
+          // Snappy bolt-rack / return to foregrip
+          const t3 = smoothstep(0.78, 1.0, u);
+          const rack = Math.sin(t3 * Math.PI) * 3.5;
+          handF = lerpV(v(gun.x + gd.x * (5 - rack), gun.y + gd.y * (5 - rack)), handF, t3);
+        }
       }
     } else {
       handF = v(gun.x + gd.x * 1 - gd.y * 1.5, gun.y + gd.y * 1 + 1.5);
+      if (p.reload >= 0) {
+        const dip = Math.sin(p.reload * Math.PI);
+        handF = lerpV(handF, v(hip.x + f * 2, hip.y - 1), dip * 0.85);
+      }
     }
   }
 
@@ -1307,11 +1615,28 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
   const wFill = look.skin.weapon && look.skin.weapon !== 'default' ? resolveSkinColor(look.skin.weapon, pose.time) : '#15171c';
   // Legendary rainbow applies boldly to the entire stickman body; Royal Amethyst gives a deep imperial cosmic body tint
   const baseBody = isRainbowBody ? accent : isMythicBody ? '#1d0836' : BODY;
-  const body = look.body ?? (look.flash && look.flash > 0 ? mixHex('#0b0c0f', '#ff5a5a', look.flash) : baseBody);
+  const flashAmt = look.flash && look.flash > 0 ? clamp(look.flash, 0, 1) : 0;
+  const body =
+    look.body ??
+    (flashAmt > 0.55
+      ? mixHex('#ff5a5a', '#ffffff', (flashAmt - 0.55) / 0.45 * 0.72)
+      : flashAmt > 0
+        ? mixHex('#0b0c0f', '#ff5a5a', flashAmt / 0.55)
+        : baseBody);
   ctx.save();
   ctx.globalAlpha = look.alpha ?? 1;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  // Ultra-brief tactile impact silhouette micro-pop (purely visual, never moves hitboxes)
+  if (flashAmt > 0.35) {
+    const pop = 1 + ((flashAmt - 0.35) / 0.65) * 0.055;
+    const cx = (pose.hip.x + pose.neck.x) * 0.5;
+    const cy = (pose.hip.y + pose.neck.y) * 0.5;
+    ctx.translate(cx, cy);
+    ctx.scale(pop, pop);
+    ctx.translate(-cx, -cy);
+  }
 
   // Back / Neck Gear behind-torso layer (capes, scarves, packs, wings — never blocks weapon silhouette or crosshair)
   drawBackGearBehind(
@@ -1348,23 +1673,47 @@ export function drawStickman(ctx: CanvasRenderingContext2D, pose: Pose, look: Lo
     drawCarriedFlag(ctx, pose.neck, pose.hip, pose.facing, look.carryingFlag, pose.vx, pose.time);
   }
 
-  // tactical jetpack silhouette on back when equipped
+  // tactical jetpack silhouette aligned to torso tilt + dynamic dual-core flame cone
   if (look.hasJetpack) {
+    const jtx = pose.neck.x - pose.hip.x;
+    const jty = pose.neck.y - pose.hip.y;
+    const jAng = Math.atan2(jty, jtx) + Math.PI / 2;
     const px = (pose.hip.x + pose.neck.x) * 0.5 - pose.facing * 6.5;
     const py = (pose.hip.y + pose.neck.y) * 0.5;
-    ctx.fillStyle = '#2d3540';
-    ctx.fillRect(px - 3.5, py - 7, 7, 13);
-    ctx.fillStyle = '#22d3ee';
-    ctx.fillRect(px - 2.5, py - 3, 5, 2.5);
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(jAng);
+    ctx.fillStyle = '#262e39';
+    ctx.fillRect(-3.6, -7.2, 7.2, 13.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(-2.6, -6.2, 5.2, 2.2);
+    ctx.fillStyle = look.jetpacking ? '#38bdf8' : '#22d3ee';
+    ctx.fillRect(-2.6, -2.5, 5.2, 2.4);
+    // Thruster nozzle bell
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-2.8, 5.8, 5.6, 1.8);
     if (look.jetpacking) {
-      ctx.fillStyle = '#ff9838';
+      const pulse = 0.8 + 0.25 * Math.sin(pose.time * 48) + 0.12 * Math.cos(pose.time * 73);
+      const sway = Math.sin(pose.time * 36) * 1.1;
+      const flameLen = 13.5 * pulse;
+      // Outer orange-amber thruster plume
+      ctx.fillStyle = '#ff7b29';
       ctx.beginPath();
-      ctx.moveTo(px - 2.5, py + 6);
-      ctx.lineTo(px + 2.5, py + 6);
-      ctx.lineTo(px, py + 14 + Math.random() * 6);
+      ctx.moveTo(-2.7, 7.2);
+      ctx.lineTo(2.7, 7.2);
+      ctx.lineTo(sway, 7.2 + flameLen);
+      ctx.closePath();
+      ctx.fill();
+      // Hot cyan-white plasma core
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.moveTo(-1.4, 7.2);
+      ctx.lineTo(1.4, 7.2);
+      ctx.lineTo(sway * 0.5, 7.2 + flameLen * 0.55);
       ctx.closePath();
       ctx.fill();
     }
+    ctx.restore();
   }
   // belt accent
   ctx.strokeStyle = accent;

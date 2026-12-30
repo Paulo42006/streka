@@ -82,6 +82,7 @@ export interface SaveData {
   announcerVolume: number;
   aimAssist: AimAssistMode;
   perfMode: PerfMode;
+  cameraShake: boolean;
   marketListings: MarketListing[];
   marketRefreshedAt: number;
   marketFullResetAt: number;
@@ -195,6 +196,7 @@ export function createGuestSaveData(): SaveData {
     announcerVolume: 1,
     aimAssist: 'strong',
     perfMode: 'auto',
+    cameraShake: true,
     marketListings: [],
     marketRefreshedAt: 0,
     marketFullResetAt: 0,
@@ -299,6 +301,7 @@ export class Profile {
       merged.announcerVolume = clampUnit(parsed.announcerVolume, 1);
       merged.aimAssist = parseAimAssist(parsed.aimAssist);
       merged.perfMode = parsePerfMode(parsed.perfMode);
+      merged.cameraShake = typeof parsed.cameraShake === 'boolean' ? parsed.cameraShake : true;
       return merged;
     } catch {
       return d;
@@ -313,6 +316,7 @@ export class Profile {
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
     const perfMode = this.data.perfMode;
+    const cameraShake = this.data.cameraShake;
     const botDifficulty = this.data.botDifficulty;
     const cached = Profile.load();
     this.isGuest = true;
@@ -325,6 +329,7 @@ export class Profile {
     this.data.announcerVolume = announcerVolume;
     this.data.aimAssist = aimAssist;
     this.data.perfMode = perfMode;
+    this.data.cameraShake = cameraShake;
     this.data.botDifficulty = botDifficulty;
     // Restore local Guest XP, Level, Free Crates & Daily Missions across reloads
     try {
@@ -403,6 +408,7 @@ export class Profile {
     const announcerVolume = this.data.announcerVolume;
     const aimAssist = this.data.aimAssist;
     const perfMode = this.data.perfMode;
+    const cameraShake = this.data.cameraShake;
     const botDifficulty = this.data.botDifficulty;
     const mode = this.data.mode;
     const map = this.data.map;
@@ -548,6 +554,7 @@ export class Profile {
       announcerVolume,
       aimAssist,
       perfMode,
+      cameraShake,
       unlockedKits,
       unlockedSkins,
       skinCounts,
@@ -596,6 +603,7 @@ export class Profile {
         announcerVolume: this.data.announcerVolume,
         aimAssist: this.data.aimAssist,
         perfMode: this.data.perfMode,
+        cameraShake: this.data.cameraShake,
         botDifficulty: this.data.botDifficulty,
       };
       localStorage.setItem(KEY, JSON.stringify(next));

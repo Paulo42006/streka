@@ -26,6 +26,10 @@ export interface PerfBudget {
   readonly clothStepEvery: number;
   /** Maximum Verlet cloth nodes simulated per cape/scarf (4..6). */
   readonly maxClothNodes: number;
+  /** Maximum simultaneous active ragdolls retained. */
+  readonly maxRagdolls: number;
+  /** Constraint solver iterations per ragdoll tick (4..6). */
+  readonly ragdollIters: number;
 }
 
 export const PERF_TIERS: readonly PerfTier[] = ['ultra', 'high', 'balanced', 'low'] as const;
@@ -41,6 +45,8 @@ export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
     ambientRate: 1.0,
     clothStepEvery: 1,
     maxClothNodes: 6,
+    maxRagdolls: 12,
+    ragdollIters: 6,
   },
   high: {
     tier: 'high',
@@ -52,6 +58,8 @@ export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
     ambientRate: 0.65,
     clothStepEvery: 1,
     maxClothNodes: 5,
+    maxRagdolls: 10,
+    ragdollIters: 6,
   },
   balanced: {
     tier: 'balanced',
@@ -63,6 +71,8 @@ export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
     ambientRate: 0.3,
     clothStepEvery: 2,
     maxClothNodes: 4,
+    maxRagdolls: 7,
+    ragdollIters: 4,
   },
   low: {
     tier: 'low',
@@ -74,6 +84,8 @@ export const PERF_BUDGETS: Record<PerfTier, PerfBudget> = {
     ambientRate: 0.0,
     clothStepEvery: 2,
     maxClothNodes: 4,
+    maxRagdolls: 5,
+    ragdollIters: 4,
   },
 };
 

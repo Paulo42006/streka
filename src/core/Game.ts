@@ -290,6 +290,7 @@ export class Game {
     this.map = createMap(this.profile.data.map ?? 'industrial');
     this.perf = new PerfGovernor(this.profile.data.perfMode ?? 'auto');
     this.perf.mountDevOverlay(overlay);
+    this.camera.shakeEnabled = this.profile.data.cameraShake ?? true;
     this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
     this.particles.applyBudget(this.perf.budget);
     this.syncAudioSettings();
@@ -400,6 +401,7 @@ export class Game {
       },
       onPerfModeChange: () => {
         this.perf.setMode(this.profile.data.perfMode ?? 'auto');
+        this.camera.shakeEnabled = this.profile.data.cameraShake ?? true;
         this.applyPerfBudget();
       },
       onAnnouncerPreview: () => {
@@ -2202,7 +2204,17 @@ export class Game {
     if (this.map.hasLava) this.particles.lavaAmbient(this.map.lava, dt);
     this.particles.motes({ x: this.camera.left, y: this.camera.top, w: this.camera.viewW, h: this.camera.viewH }, dt);
     this.particles.update(dt);
-    for (const r of this.ragdolls) r.update(dt, this.map.solids, this.map.lava);
+    const ragIters = this.perf.budget.ragdollIters;
+    const rvl = this.camera.left - 220;
+    const rvr = this.camera.left + this.camera.viewW + 220;
+    const rvt = this.camera.top - 220;
+    const rvb = this.camera.top + this.camera.viewH + 220;
+    for (let i = 0; i < this.ragdolls.length; i++) {
+      const r = this.ragdolls[i];
+      const rp = r.pts[1];
+      const onScreen = !rp || (rp.x >= rvl && rp.x <= rvr && rp.y >= rvt && rp.y <= rvb);
+      r.update(dt, this.map.solids, this.map.lava, onScreen ? ragIters : 4);
+    }
     let ragWrite = 0;
     for (let i = 0; i < this.ragdolls.length; i++) {
       if (!this.ragdolls[i].dead) this.ragdolls[ragWrite++] = this.ragdolls[i];
@@ -2857,12 +2869,26 @@ export class Game {
         const def = WEAPONS[e.weaponId];
         const shooter = this.world.get(e.shooterId);
         this.particles.muzzle(e.x, e.y, e.angle, def.kind);
-        if (shooter) this.particles.shell(shooter.shoulder().x, shooter.shoulder().y, shooter.facing, def.kind);
+        if (shooter) {
+          const sh = shooter.shoulder();
+          const portDist = def.grip + (def.kind === 'pistol' ? 3 : 6);
+          const ejX = sh.x + Math.cos(e.angle) * portDist;
+          const ejY = sh.y + Math.sin(e.angle) * portDist - 2;
+          this.particles.shell(ejX, ejY, shooter.facing, def.kind, e.angle);
+        }
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.shot(e.weaponId, vol * 0.75, pan);
         if (e.shooterId === this.localId) {
-          this.camera.kick(-Math.cos(e.angle), -Math.sin(e.angle), def.shake * 8);
-          this.camera.shake(def.shake * 0.35);
+          const heavyKick =
+            e.weaponId === 'shotgun' ||
+            e.weaponId === 'sniper' ||
+            e.weaponId === 'deagle' ||
+            e.weaponId === 'revolver' ||
+            e.weaponId === 'rpg' ||
+            e.weaponId === 'gl';
+          const kickScale = heavyKick ? def.shake * 7.8 : def.shake * 4.2;
+          this.camera.kick(-Math.cos(e.angle), -Math.sin(e.angle), kickScale);
+          this.camera.shake(def.shake * (heavyKick ? 0.3 : 0.16));
           // Subtle dry metallic warning click on the last ~25% (or <= 2) rounds (skipped on continuous flamer stream)
           if (shooter && !shooter.weapon.isMelee && shooter.weapon.def.id !== 'flamer' && shooter.weapon.def.mag > 0) {
             const lowThresh = Math.max(2, Math.ceil(shooter.weapon.def.mag * 0.25));
@@ -2950,8 +2976,12 @@ export class Game {
         const killer = e.killerId >= 0 ? this.world.get(e.killerId) : undefined;
         if (victim) {
           const pose = computePose(victim.poseInput());
+          const maxRags = this.perf.budget.maxRagdolls;
+          if (this.ragdolls.length >= maxRags) {
+            this.ragdolls.shift();
+          }
           this.ragdolls.push(
-            new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot),
+            new Ragdoll(pose, { skin: victim.skin, team: victim.team }, victim.vx, victim.vy, e.dirX, e.dirY, e.force, e.headshot, e.cause),
           );
           if (e.cause !== 'lava') {
             if (e.headshot) {
@@ -3200,9 +3230,11 @@ export class Game {
       case 'land': {
         const p = this.world.get(e.id);
         if (p) {
-          this.particles.dust(p.x, p.y, 5);
-          const { vol, pan } = this.panAndVol(p.x, p.y);
-          this.audio.thud(vol * 0.6, pan);
+          this.particles.landingDust(p.x, p.y, e.speed);
+          if (e.speed > 500) {
+            const { vol, pan } = this.panAndVol(p.x, p.y);
+            this.audio.thud(vol * 0.6, pan);
+          }
         }
         break;
       }
@@ -3277,7 +3309,7 @@ export class Game {
         if (p?.jetpackOverheated) {
           this.particles.dust(e.x, e.y, 1, 0);
         } else {
-          this.particles.jetpackExhaust(e.x, e.y);
+          this.particles.jetpackExhaust(e.x, e.y, p?.vx ?? 0, p?.vy ?? 0);
           const { vol, pan } = this.panAndVol(e.x, e.y);
           this.audio.jetpack(vol, pan);
         }
@@ -3286,6 +3318,7 @@ export class Game {
       case 'knifethrow': {
         const p = this.world.get(e.id);
         if (p) {
+          p.triggerThrowAnim();
           const { vol, pan } = this.panAndVol(p.x, p.y);
           this.audio.whoosh(vol * 0.85, pan);
         }
@@ -3298,7 +3331,13 @@ export class Game {
         }
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.explosion(vol, pan);
-        if (vol > 0.1) this.camera.shake(vol * (e.r > 200 ? 0.85 : 0.6));
+        if (vol > 0.1) {
+          this.camera.shake(vol * (e.r > 200 ? 0.72 : 0.52));
+          const edx = this.camera.x - e.x;
+          const edy = this.camera.y - e.y;
+          const elen = Math.sqrt(edx * edx + edy * edy) || 1;
+          this.camera.kick(edx / elen, edy / elen, vol * (e.r > 200 ? 4.2 : 2.8));
+        }
         break;
       }
       case 'smokepop': {
@@ -3327,9 +3366,11 @@ export class Game {
         break;
       }
       case 'turretdeploy': {
+        const owner = this.world.get(e.ownerId);
+        owner?.triggerDeployAnim();
         const { vol, pan } = this.panAndVol(e.x, e.y);
         this.audio.turretDeploy(vol, pan);
-        this.particles.dust(e.x, e.y, 6, 0);
+        this.particles.turretDeployFX(e.x, e.y);
         break;
       }
       case 'turretshot': {
@@ -3489,6 +3530,7 @@ export class Game {
       const skipClothThisFrame = perfB.clothStepEvery > 1 && (this.perf.frameCounter & 1) === 1;
       for (const p of this.world.players) {
         if (!p.alive) continue;
+        p.stepVisualAnim(clothDt);
         if (p.x < vl || p.x > vr || p.y < vt || p.y > vb) continue;
         for (const g of p.rollGhosts) {
           const a = (g.life / g.maxLife) * 0.18;
@@ -3497,9 +3539,11 @@ export class Game {
         const pose = computePose(p.poseInput());
         p.backSim.step(p.skin.backGear, pose.neck, pose.hip, pose.facing, p.vx, p.vy, t, clothDt * (skipClothThisFrame ? 1 : perfB.clothStepEvery), {
           rolling: p.rolling,
-          recoil: p.recoil,
+          recoil: Math.max(p.recoil, p.visualRecoil),
           maxNodes: perfB.maxClothNodes,
           skipSim: skipClothThisFrame && p.id !== this.localId,
+          squash: p.visualSquash,
+          jetpacking: p.jetpacking,
         });
         const protectAlpha = p.spawnProtect > 0 ? 0.55 + 0.35 * Math.sin(t * 24) : 1;
         drawStickman(ctx, pose, {

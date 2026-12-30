@@ -798,6 +798,7 @@ export class BestKillReplay {
       clip.meta.dirY,
       Math.max(700, clip.meta.killForce),
       clip.meta.headshot,
+      clip.meta.cause,
     );
   }
 

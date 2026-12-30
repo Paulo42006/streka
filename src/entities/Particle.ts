@@ -163,47 +163,79 @@ export class ParticleSystem {
       this.flameStream(x, y, angle);
       return;
     }
-    const big = kind === 'shotgun' || kind === 'sniper' || kind === 'launcher';
-    this.add({ kind: 'flash', x, y, rot: angle, life: big ? 0.07 : 0.05, size: big ? 1.6 : kind === 'pistol' ? 0.85 : 1.1 });
-    this.add({ kind: 'glow', x, y, life: 0.08, size: big ? 90 : 60, color: '255,190,90' });
-    const n = big ? 4 : 2;
+    const heavy = kind === 'shotgun' || kind === 'sniper' || kind === 'launcher';
+    const rifle = kind === 'rifle';
+    // Deterministic per-shot flash variation stored in vr (scale) & drag (0=compact, 1=twin-vent, 2=starburst)
+    const flashStyle = heavy ? 2 : rifle ? 1 : 0;
+    const flashScale = (heavy ? 1.55 : kind === 'pistol' ? 0.84 : kind === 'smg' ? 0.94 : 1.15) * rand(0.84, 1.2);
+    this.add({
+      kind: 'flash',
+      x,
+      y,
+      rot: angle + rand(-0.07, 0.07),
+      vr: flashScale,
+      drag: flashStyle,
+      life: heavy ? 0.068 : 0.048,
+      size: flashScale,
+    });
+    if (this.enableGlow) {
+      this.add({ kind: 'glow', x, y, life: heavy ? 0.09 : 0.065, size: heavy ? 92 : 56, color: '255,190,90' });
+    }
+    const n = this.scaledCount(heavy ? 4 : 2, 1);
     for (let i = 0; i < n; i++) {
       this.add({
         kind: 'smoke',
         x,
         y,
-        vx: Math.cos(angle) * rand(30, 90) + rand(-15, 15),
-        vy: Math.sin(angle) * rand(30, 90) - rand(10, 30),
-        life: rand(0.4, 0.8),
-        size: rand(4, 7),
-        drag: 2,
+        vx: Math.cos(angle) * rand(30, 95) + rand(-15, 15),
+        vy: Math.sin(angle) * rand(30, 95) - rand(10, 30),
+        life: rand(0.36, 0.72),
+        size: rand(3.6, 6.5),
+        drag: 2.2,
         color: '200,200,205',
       });
     }
-    if (big) {
-      for (let i = 0; i < 5; i++) {
-        const a = angle + rand(-0.35, 0.35);
-        const sp = rand(300, 700);
+    if (heavy) {
+      const spk = this.scaledCount(5, 2);
+      for (let i = 0; i < spk; i++) {
+        const a = angle + rand(-0.38, 0.38);
+        const sp = rand(320, 720);
         this.add({ kind: 'spark', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(0.05, 0.12), size: 1.4, color: '#ffd27a' });
       }
     }
   }
 
-  shell(x: number, y: number, facing: number, kind: WeaponKind): void {
+  /** Barrel-synced shell casing ejection arc (ejects crisply up-and-back from receiver port). */
+  shell(x: number, y: number, facing: number, kind: WeaponKind, aimAngle?: number): void {
     if (kind === 'knife' || kind === 'flamer' || kind === 'launcher') return;
     if (this.spawnRate < 1 && Math.random() > this.spawnRate) return;
     const shotgun = kind === 'shotgun';
+    const heavy = kind === 'sniper';
+    // Eject back along receiver & slightly upward relative to barrel orientation
+    let evx: number;
+    let evy: number;
+    if (aimAngle !== undefined) {
+      const bx = Math.cos(aimAngle);
+      const by = Math.sin(aimAngle);
+      const backSpd = shotgun ? rand(75, 145) : heavy ? rand(90, 155) : rand(55, 130);
+      const upSpd = shotgun ? rand(185, 285) : rand(175, 290);
+      evx = -bx * backSpd - facing * rand(20, 55);
+      evy = -Math.abs(by) * 45 - upSpd;
+    } else {
+      evx = -facing * rand(65, 155);
+      evy = -rand(180, 310);
+    }
     this.add({
       kind: 'shell',
       x,
       y,
-      vx: -facing * rand(60, 160),
-      vy: -rand(180, 320),
-      life: 2.2,
-      size: shotgun ? 3.2 : 2.2,
-      color: shotgun ? '#d4372c' : '#e0b04a',
-      rot: rand(0, 6),
-      vr: rand(-25, 25),
+      vx: evx,
+      vy: evy,
+      life: 2.0,
+      size: shotgun ? 3.2 : heavy ? 2.7 : 2.1,
+      color: shotgun ? '#d4372c' : '#e4b84d',
+      rot: aimAngle ?? rand(0, 6),
+      vr: -facing * rand(14, 28),
       grav: 1500,
     });
   }
@@ -384,6 +416,47 @@ export class ParticleSystem {
         size: rand(3, 5.5),
         drag: 3,
         color: '165,160,155',
+      });
+    }
+  }
+
+  /** Twin-foot landing impact dust puff scaled cleanly by landing vertical velocity. */
+  landingDust(x: number, y: number, speed: number): void {
+    const hard = speed > 520;
+    const n = this.scaledCount(hard ? 6 : 3, 1);
+    for (let i = 0; i < n; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      this.add({
+        kind: 'smoke',
+        x: x + side * rand(3, 9),
+        y: y - 1.5,
+        vx: side * rand(hard ? 55 : 22, hard ? 135 : 65),
+        vy: -rand(8, hard ? 44 : 24),
+        life: rand(0.24, hard ? 0.5 : 0.36),
+        size: rand(2.6, hard ? 5.6 : 4.0),
+        drag: 3.4,
+        color: '172,168,162',
+      });
+    }
+  }
+
+  /** Crisp spark & dust burst when planting a Sentry Turret. */
+  turretDeployFX(x: number, y: number): void {
+    this.landingDust(x, y, 600);
+    const spk = this.scaledCount(7, 3);
+    for (let i = 0; i < spk; i++) {
+      const a = -Math.PI * 0.5 + rand(-1.25, 1.25);
+      const sp = rand(95, 260);
+      this.add({
+        kind: 'spark',
+        x: x + rand(-6, 6),
+        y: y - 4,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: rand(0.12, 0.25),
+        size: rand(1.2, 1.9),
+        color: i % 2 === 0 ? '#4ade80' : '#fef08a',
+        grav: 620,
       });
     }
   }
@@ -569,29 +642,34 @@ export class ParticleSystem {
     });
   }
 
-  /** Lightweight jetpack exhaust sparks + puff. */
-  jetpackExhaust(x: number, y: number): void {
-    this.add({
-      kind: 'ember',
-      x: x + rand(-3, 3),
-      y,
-      vx: rand(-35, 35),
-      vy: rand(120, 240),
-      life: rand(0.12, 0.24),
-      size: rand(2, 3.2),
-      color: Math.random() < 0.5 ? '#ffae42' : '#22d3ee',
-      grav: 180,
-    });
+  /** Reactive jetpack exhaust sparks + downwash smoke plume aligned to movement vector. */
+  jetpackExhaust(x: number, y: number, vx = 0, vy = 0): void {
+    const trailVx = -vx * 0.22;
+    const baseVy = Math.max(130, 180 - vy * 0.18);
+    const emberN = this.scaledCount(2, 1);
+    for (let i = 0; i < emberN; i++) {
+      this.add({
+        kind: 'ember',
+        x: x + rand(-2.5, 2.5),
+        y,
+        vx: trailVx + rand(-34, 34),
+        vy: baseVy + rand(20, 120),
+        life: rand(0.12, 0.24),
+        size: rand(2.1, 3.5),
+        color: i === 0 ? '#ffae42' : Math.random() < 0.55 ? '#38bdf8' : '#fef08a',
+        grav: 160,
+      });
+    }
     this.add({
       kind: 'smoke',
       x: x + rand(-3, 3),
-      y: y + 4,
-      vx: rand(-20, 20),
-      vy: rand(50, 110),
-      life: rand(0.22, 0.36),
-      size: rand(3, 5),
-      drag: 2.5,
-      color: '190,195,205',
+      y: y + 5,
+      vx: trailVx * 0.7 + rand(-24, 24),
+      vy: baseVy * 0.55 + rand(15, 60),
+      life: rand(0.24, 0.42),
+      size: rand(3.4, 5.8),
+      drag: 2.6,
+      color: '192,198,210',
     });
   }
 
@@ -883,27 +961,71 @@ export class ParticleSystem {
           break;
         }
         case 'flash': {
-          ctx.globalAlpha = 1;
+          ctx.globalAlpha = Math.min(1, t * 1.4);
           ctx.save();
           ctx.translate(p.x, p.y);
           ctx.rotate(p.rot);
-          const s = p.size * (0.75 + Math.random() * 0.45);
-          ctx.fillStyle = '#fff6d8';
-          ctx.beginPath();
-          ctx.moveTo(-1, 0);
-          ctx.lineTo(6 * s, -4 * s);
-          ctx.lineTo(22 * s, 0);
-          ctx.lineTo(6 * s, 4 * s);
-          ctx.closePath();
-          ctx.fill();
-          ctx.fillStyle = '#ffb030';
-          ctx.beginPath();
-          ctx.moveTo(2, 0);
-          ctx.lineTo(9 * s, -7 * s);
-          ctx.lineTo(14 * s, 0);
-          ctx.lineTo(9 * s, 7 * s);
-          ctx.closePath();
-          ctx.fill();
+          const s = p.size * (0.78 + 0.32 * t);
+          const style = p.drag; // 0=compact pistol/smg, 1=rifle twin-vent, 2=heavy starburst
+          if (style >= 2) {
+            // Wide fiery starburst for shotgun / sniper / launcher
+            ctx.fillStyle = '#ff9824';
+            ctx.beginPath();
+            ctx.moveTo(-1, 0);
+            ctx.lineTo(7 * s, -9.5 * s);
+            ctx.lineTo(13 * s, -3 * s);
+            ctx.lineTo(26 * s, 0);
+            ctx.lineTo(13 * s, 3 * s);
+            ctx.lineTo(7 * s, 9.5 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#fff9df';
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(6 * s, -4.5 * s);
+            ctx.lineTo(19 * s, 0);
+            ctx.lineTo(6 * s, 4.5 * s);
+            ctx.closePath();
+            ctx.fill();
+          } else if (style >= 1) {
+            // Rifle / DMR / LMG crisp compensator side-vents + forward spear
+            ctx.fillStyle = '#ffb030';
+            ctx.beginPath();
+            ctx.moveTo(1, 0);
+            ctx.lineTo(5 * s, -8.5 * s);
+            ctx.lineTo(9 * s, -2.5 * s);
+            ctx.lineTo(20 * s, 0);
+            ctx.lineTo(9 * s, 2.5 * s);
+            ctx.lineTo(5 * s, 8.5 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#fff7da';
+            ctx.beginPath();
+            ctx.moveTo(-1, 0);
+            ctx.lineTo(6 * s, -3.2 * s);
+            ctx.lineTo(17 * s, 0);
+            ctx.lineTo(6 * s, 3.2 * s);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            // Compact snappy cone for pistols / SMGs
+            ctx.fillStyle = '#ffb030';
+            ctx.beginPath();
+            ctx.moveTo(1, 0);
+            ctx.lineTo(7 * s, -5.8 * s);
+            ctx.lineTo(14 * s, 0);
+            ctx.lineTo(7 * s, 5.8 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#fff6d8';
+            ctx.beginPath();
+            ctx.moveTo(-1, 0);
+            ctx.lineTo(5 * s, -3.2 * s);
+            ctx.lineTo(16 * s, 0);
+            ctx.lineTo(5 * s, 3.2 * s);
+            ctx.closePath();
+            ctx.fill();
+          }
           ctx.restore();
           break;
         }

@@ -1596,6 +1596,16 @@ export class Menu {
         this.render();
       });
     });
+    r.querySelectorAll<HTMLElement>('[data-camera-shake]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const on = btn.dataset.cameraShake === 'on';
+        this.profile.data.cameraShake = on;
+        this.profile.saveAudioPrefs();
+        this.cb.onPerfModeChange?.();
+        this.cb.onUiSound();
+        this.render();
+      });
+    });
     r.querySelectorAll<HTMLElement>('[data-controls-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.controlsTab;
@@ -2107,6 +2117,7 @@ export class Menu {
     const annPct = Math.round((d.announcerVolume ?? 1) * 100);
     const assist: AimAssistMode = d.aimAssist ?? 'strong';
     const perfMode: PerfMode = d.perfMode ?? 'auto';
+    const camShake = d.cameraShake ?? true;
     const gpLabel = this.gamepadConnected
       ? `${this.gamepadBrand === 'playstation' ? 'PlayStation' : this.gamepadBrand === 'xbox' ? 'Xbox' : 'Gamepad'} Connected`
       : 'No Controller Detected — Press any button';
@@ -2216,6 +2227,14 @@ export class Menu {
                 </div>
               </div>
               <div class="gp-assist-note">Auto dynamically scales render resolution &amp; particle budgets to keep 60+ FPS — zero impact on physics, aiming, or hitboxes.</div>
+              <div class="settings-row settings-row-plain" style="margin-top:8px;">
+                <span>Camera Kick &amp; Shake</span>
+                <div class="aa-seg-group" role="group" aria-label="Camera Kick and Screen Shake">
+                  <button type="button" class="aa-seg-btn ${camShake ? 'active' : ''}" data-camera-shake="on">On</button>
+                  <button type="button" class="aa-seg-btn ${!camShake ? 'active' : ''}" data-camera-shake="off">Off</button>
+                </div>
+              </div>
+              <div class="gp-assist-note">Subtle, clamped recoil kick &amp; blast feedback. Turn Off for a completely locked competitive camera.</div>
             </div>
           </div>
 
