@@ -7,6 +7,7 @@ export type AnnouncerClip =
   | 'ctf'
   | 'lms'
   | 'gungame'
+  | 'mirror'
   // Multi-kills
   | 'first_blood'
   | 'double_kill'
@@ -38,6 +39,7 @@ export const ANNOUNCER_CLIPS: readonly AnnouncerClip[] = [
   'ctf',
   'lms',
   'gungame',
+  'mirror',
   'first_blood',
   'double_kill',
   'triple_kill',
@@ -77,6 +79,7 @@ const CLIP_PRIORITY: Record<AnnouncerClip, AnnouncerPriority> = {
   ctf: 3,
   lms: 3,
   gungame: 3,
+  mirror: 3,
   // Medium priority: queued in order without overlapping
   first_blood: 2,
   double_kill: 2,
@@ -98,7 +101,7 @@ const MATCH_END_CLIPS = new Set<AnnouncerClip>(['victory', 'defeat', 'draw']);
 const MODE_TO_CLIP: Record<GameMode, AnnouncerClip> = {
   tdm: 'tdm',
   ffa: 'dm',
-  mirror: 'dm',
+  mirror: 'mirror',
   ctf: 'ctf',
   lms: 'lms',
   gungame: 'gungame',

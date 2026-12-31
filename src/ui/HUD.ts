@@ -250,6 +250,9 @@ export class HUD {
       lms: '2:00 • ONE LIFE',
       gungame: `2:00 • ${GUN_GAME_LADDER.length}-TIER LADDER`,
     };
+    if (!this.startBannerEl.isConnected) {
+      this.overlay.appendChild(this.startBannerEl);
+    }
     this.startBannerEl.className = `match-start-banner mode-${mode}`;
     this.startBannerEl.innerHTML = `
       <div class="msb-glass">
@@ -267,7 +270,7 @@ export class HUD {
     this.startBannerTimer = window.setTimeout(() => {
       this.startBannerEl.classList.remove('active');
       this.startBannerTimer = 0;
-    }, 1850);
+    }, 2150);
   }
 
   /** Shows a crisp, compact translucent upper-center callout badge (multi-kills, streaks, special feats). */

@@ -4527,7 +4527,7 @@ button:disabled {
       rgba(8, 12, 20, 0) 100%
     );
   will-change: transform, opacity;
-  animation: matchBannerGlass 1.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: matchBannerGlass 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 .msb-glass::before,
 .msb-glass::after {
@@ -4833,7 +4833,11 @@ body.mobile-device .hud-callout-stack {
   transform-origin: top center;
 }
 body.mobile-device .match-start-banner {
-  transform: translate(-50%, -50%) scale(0.84);
+  padding-top: 12vh;
+}
+body.mobile-device .msb-glass {
+  min-width: min(440px, 90vw);
+  padding: 13px 28px 12px;
 }
 body.mobile-device .settings-card {
   max-height: 92vh;
