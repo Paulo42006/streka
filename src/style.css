@@ -4503,6 +4503,7 @@ button:disabled {
 .match-start-banner.mode-ctf { --msb-c1: #22d3ee; --msb-c2: #ffd166; }
 .match-start-banner.mode-lms { --msb-c1: #f43f5e; --msb-c2: #a855f7; }
 .match-start-banner.mode-gungame { --msb-c1: #a3e635; --msb-c2: #facc15; }
+.match-start-banner.mode-mirror { --msb-c1: #38bdf8; --msb-c2: #f5b942; }
 
 .match-start-banner.active {
   display: flex;
@@ -5654,6 +5655,84 @@ body.mobile-device .potg-killer-row {
   }
   .mv-key {
     display: none;
+  }
+}
+
+/* ==================== FFA MIRROR WEAPON VOTE ==================== */
+.wv-panel {
+  border-color: rgba(56, 189, 248, 0.28);
+  background: rgba(8, 15, 24, 0.78);
+}
+
+.wv-title {
+  color: #38bdf8;
+}
+
+.wv-prev-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.wv-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wv-card {
+  --mv-accent: #38bdf8;
+  padding: 6px 8px 6px 10px;
+  gap: 4px;
+}
+
+.wv-card:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.wv-card.voted {
+  border-color: #38bdf8;
+  background: rgba(14, 42, 66, 0.9);
+}
+
+.wv-fill {
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.26), rgba(56, 189, 248, 0.08));
+}
+
+.wv-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.wv-icon {
+  display: block;
+  width: 72px;
+  height: 24px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
+}
+
+.wv-bot {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+@media (max-width: 720px) {
+  .wv-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

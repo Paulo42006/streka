@@ -98,6 +98,7 @@ const MATCH_END_CLIPS = new Set<AnnouncerClip>(['victory', 'defeat', 'draw']);
 const MODE_TO_CLIP: Record<GameMode, AnnouncerClip> = {
   tdm: 'tdm',
   ffa: 'dm',
+  mirror: 'dm',
   ctf: 'ctf',
   lms: 'lms',
   gungame: 'gungame',

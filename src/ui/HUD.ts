@@ -1,10 +1,10 @@
 import type { GamepadGlyphs, InputMode } from '../core/GamepadInput';
 import type { MatchResult } from '../core/Match';
-import { TEAM_COLORS, clamp, type BotDifficulty, type GameMode, type KillCause, type KitId, type MapId, type PlayableMapId, type TeamId } from '../core/types';
+import { TEAM_COLORS, clamp, type BotDifficulty, type GameMode, type KillCause, type KitId, type MapId, type PlayableMapId, type TeamId, type WeaponId } from '../core/types';
 import type { World } from '../core/World';
 import { KITS } from '../data/kits';
 import { ROLL_CD, computeWeaponSpread, type Stickman } from '../entities/Stickman';
-import { GUN_GAME_LADDER, drawWeaponIcon } from '../entities/Weapon';
+import { GUN_GAME_LADDER, WEAPONS, drawWeaponIcon, mirrorWeaponShortName } from '../entities/Weapon';
 import { MAP_LIST } from '../maps/MapBase';
 import type { TransportMode } from '../network/NetworkClient';
 import { renderStyledNameHtml } from '../services/admin';
@@ -30,6 +30,16 @@ export interface MapVoteInit {
   totalVoters: number;
   canVote: boolean;
   onVote: (mapId: MapId) => void;
+}
+
+export interface WeaponVoteInit {
+  currentWeapon: WeaponId;
+  options: WeaponId[];
+  counts: Partial<Record<WeaponId, number>>;
+  localVote: WeaponId | null;
+  totalVoters: number;
+  canVote: boolean;
+  onVote: (weaponId: WeaponId) => void;
 }
 
 export interface KillFeedEntry {
@@ -144,6 +154,12 @@ export class HUD {
   private mapVoteCanVote = false;
   private mapVoteCb: ((mapId: MapId) => void) | null = null;
   private mapVoteKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private weaponVoteCards = new Map<WeaponId, HTMLButtonElement>();
+  private weaponVoteGridEl: HTMLElement | null = null;
+  private weaponVoteSummaryEl: HTMLElement | null = null;
+  private weaponVoteCanVote = false;
+  private weaponVoteCb: ((weaponId: WeaponId) => void) | null = null;
+  private weaponVoteOptionsKey = '';
   private kfHitLayerEl: HTMLDivElement;
   private kfInteractive = false;
   private lastKfHitKey = '';
@@ -212,7 +228,7 @@ export class HUD {
     this.overlay.appendChild(this.specLobbyBtnEl);
   }
 
-  showMatchStartBanner(mode: GameMode, mapName: string): void {
+  showMatchStartBanner(mode: GameMode, mapName: string, mirrorWeapon?: WeaponId | null): void {
     if (this.startBannerTimer) {
       clearTimeout(this.startBannerTimer);
       this.startBannerTimer = 0;
@@ -220,13 +236,16 @@ export class HUD {
     const labels: Record<GameMode, string> = {
       tdm: 'TEAM DEATHMATCH',
       ffa: 'DEATHMATCH',
+      mirror: 'FFA MIRROR',
       ctf: 'CAPTURE THE FLAG',
       lms: 'LAST MAN STANDING',
       gungame: 'GUN GAME',
     };
+    const mirrorLabel = mirrorWeapon ? mirrorWeaponShortName(mirrorWeapon) : 'SAME WEAPON';
     const ruleSub: Record<GameMode, string> = {
       tdm: '2:00 • TEAM ELIMINATION',
       ffa: '2:00 • FREE FOR ALL',
+      mirror: `2:00 • ALL ${mirrorLabel} • HP/SHIELD ONLY`,
       ctf: '2:00 • CAPTURE TO SCORE',
       lms: '2:00 • ONE LIFE',
       gungame: `2:00 • ${GUN_GAME_LADDER.length}-TIER LADDER`,
@@ -855,7 +874,7 @@ export class HUD {
       ctx.textAlign = 'center';
       const youTxt = myTier >= totalTiers ? 'YOU: FINAL KNIFE!' : `YOU: TIER ${myTier}/${totalTiers}`;
       ctx.fillText(`LEAD: ${leader ? `${leader.name.slice(0, 10)} (T${lTier})` : '—'}  •  ${youTxt}`, cx, ty + th + 13.5);
-    } else if (world.mode === 'ffa') {
+    } else if (world.mode === 'ffa' || world.mode === 'mirror') {
       const sorted = [...world.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
       const leader = sorted[0];
       const mine = local?.kills ?? 0;
@@ -865,6 +884,24 @@ export class HUD {
       ctx.fillStyle = '#f5b942';
       ctx.textAlign = 'center';
       ctx.fillText(`LEADER: ${leader ? `${leader.name} (${leader.kills})` : '—'}   •   YOU: ${mine}`, cx, ty + th + 13);
+
+      if (world.mode === 'mirror' && world.mirrorWeapon) {
+        const badgeText = `MIRROR: ${mirrorWeaponShortName(world.mirrorWeapon)}`;
+        ctx.font = '700 11.5px "Chakra Petch", sans-serif';
+        const bw = Math.max(128, Math.ceil(ctx.measureText(badgeText).width) + 22);
+        const by = ty + th + 27;
+        ctx.fillStyle = 'rgba(10,16,26,0.88)';
+        ctx.fillRect(cx - bw / 2, by, bw, 20);
+        ctx.strokeStyle = 'rgba(56,189,248,0.65)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx - bw / 2, by, bw, 20);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(cx - bw / 2, by, 3, 20);
+        ctx.fillStyle = '#e0f2fe';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, cx + 1, by + 10.5);
+      }
     } else {
       const activeTotal = world.players.filter((p) => !p.disconnected).length;
       const alive = world.players.filter((p) => p.alive && !p.disconnected).length;
@@ -1114,11 +1151,13 @@ export class HUD {
         ? 'rgba(251,146,60,0.82)'
         : local.gunGame
           ? 'rgba(163,230,53,0.65)'
-          : local.slot === 4
-            ? 'rgba(56,189,248,0.65)'
-            : local.slot === 3
-              ? 'rgba(251,146,60,0.65)'
-              : 'rgba(245,185,66,0.45)';
+          : local.mirrorWeapon !== null
+            ? 'rgba(56,189,248,0.72)'
+            : local.slot === 4
+              ? 'rgba(56,189,248,0.65)'
+              : local.slot === 3
+                ? 'rgba(251,146,60,0.65)'
+                : 'rgba(245,185,66,0.45)';
     ctx.strokeRect(x, sy, primaryW, slotH);
 
     // Subtle weapon-switch draw bar along the top edge of the active panel
@@ -1224,33 +1263,45 @@ export class HUD {
         ctx.font = '700 22px "Chakra Petch", sans-serif';
         ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : '#ffffff';
         const ammoStr = String(cur.ammo);
-        const resStr = ` / ${cur.reserve}`;
+        const resStr = local.mirrorWeapon !== null ? ' / ∞' : ` / ${cur.reserve}`;
         const resW = (() => {
           ctx.font = '600 14px "Chakra Petch", sans-serif';
           return ctx.measureText(resStr).width;
         })();
         ctx.font = '600 14px "Chakra Petch", sans-serif';
-        ctx.fillStyle = '#8b94a3';
+        ctx.fillStyle = local.mirrorWeapon !== null ? '#38bdf8' : '#8b94a3';
         ctx.fillText(resStr, x + primaryW - 10, sy + 28);
         ctx.font = '700 22px "Chakra Petch", sans-serif';
         ctx.fillStyle = cur.ammo === 0 ? '#ff4d4f' : isLowAmmo ? '#fbbf24' : '#ffffff';
         ctx.fillText(ammoStr, x + primaryW - 10 - resW, sy + 28);
       }
       ctx.font = '700 11px Rajdhani, sans-serif';
-      ctx.fillStyle = local.gunGame ? '#a3e635' : cur.def.powerWeapon ? '#fb923c' : '#9aa3b2';
+      ctx.fillStyle = local.gunGame
+        ? '#a3e635'
+        : local.mirrorWeapon !== null
+          ? '#38bdf8'
+          : cur.def.powerWeapon
+            ? '#fb923c'
+            : '#9aa3b2';
       ctx.textAlign = 'right';
       const subLabel = local.gunGame
         ? `TIER ${Math.min(GUN_GAME_LADDER.length, local.gunTier + 1)}/${GUN_GAME_LADDER.length} • ${cur.def.name.toUpperCase()}`
-        : cur.def.powerWeapon
-          ? cur.def.name.toUpperCase()
-          : `KIT: ${local.kit.name.toUpperCase()}`;
+        : local.mirrorWeapon !== null
+          ? `MIRROR • ${mirrorWeaponShortName(local.mirrorWeapon)}`
+          : cur.def.powerWeapon
+            ? cur.def.name.toUpperCase()
+            : `KIT: ${local.kit.name.toUpperCase()}`;
       ctx.fillText(subLabel, x + primaryW - 10, sy + 45);
     }
 
-    // Slot mini-boxes: in Gun Game show only active Tier Weapon [1] + Melee Knife [3]; otherwise all 5 slots
+    // Slot mini-boxes: in FFA Mirror show only the single locked weapon slot; in Gun Game show Tier Weapon + Knife; otherwise all 5
     const labels = ['1', '2', '3', '4', '5'];
     let sx = x + primaryW + 8;
     for (let i = 0; i < 5; i++) {
+      if (local.mirrorWeapon !== null) {
+        const lockedSlot = local.mirrorWeapon === 'knife' ? 2 : 0;
+        if (i !== lockedSlot) continue;
+      }
       if (local.gunGame && (i === 1 || i === 3 || i === 4)) continue;
       if (local.gunGame && i === 0 && !local.hasPrimary) continue;
       const active = local.slot === i;
@@ -1546,6 +1597,7 @@ export class HUD {
     autoNextSec = 0,
     quickKit?: { current: KitId; unlocked: KitId[] },
     mapVote?: MapVoteInit,
+    weaponVote?: WeaponVoteInit,
   ): void {
     this.hideModal();
     const isOnline = netRole === 'host' || netRole === 'client';
@@ -1582,14 +1634,17 @@ export class HUD {
       })
       .join('');
 
+    const isMirror = world.mode === 'mirror';
     const scoreSub =
       world.mode === 'tdm' || world.mode === 'ctf'
         ? `RED ${world.match.teamScore[1]} — ${world.match.teamScore[2]} BLUE${world.mode === 'ctf' ? ' • CAPTURE THE FLAG' : ''}`
         : world.mode === 'gungame'
           ? `GUN GAME • ${totalTiers}-TIER LADDER`
-          : world.mode === 'ffa'
-            ? 'DEATHMATCH'
-            : 'LAST MAN STANDING';
+          : isMirror
+            ? `FFA MIRROR • ${mirrorWeaponShortName(world.mirrorWeapon ?? 'ar')}`
+            : world.mode === 'ffa'
+              ? 'DEATHMATCH'
+              : 'LAST MAN STANDING';
 
     const diffBadgeHtml =
       coins.botDifficulty && coins.rewardMult !== undefined
@@ -1621,6 +1676,19 @@ export class HUD {
               ? `<div style="margin-top:-6px;margin-bottom:6px;font-size:11px;color:#94a3b8;text-align:center;">Solo Bot Match (${coins.botDifficulty ? `${coins.botDifficulty.toUpperCase()} ${coins.rewardMult}× XP &amp; Strekas` : '50% Strekas'} • Daily Mission progress intact • Play PvP for full Strekas &amp; Win Bonus)</div>`
               : ''
         }`;
+
+    const weaponVoteHtml = weaponVote
+      ? `<div class="mv-panel wv-panel">
+          <div class="mv-head">
+            <div class="mv-head-left">
+              <span class="mv-title wv-title">NEXT WEAPON VOTE</span>
+              <span class="mv-summary" data-wvote-summary>Pick next mirrored weapon</span>
+            </div>
+            <span class="wv-prev-pill">JUST PLAYED: ${escapeHtml(mirrorWeaponShortName(weaponVote.currentWeapon))}</span>
+          </div>
+          <div class="wv-grid" data-wvote-grid></div>
+        </div>`
+      : '';
 
     const voteSectionHtml = mapVote
       ? (() => {
@@ -1689,7 +1757,7 @@ export class HUD {
         </table>
         ${breakdownHtml}
         ${
-          isOnline && quickKit && !isGunGame && cb.onQuickKitChange
+          isOnline && quickKit && !isGunGame && !isMirror && cb.onQuickKitChange
             ? `<div class="end-kit-row">
                 <label for="endKitSel">Next Match Kit</label>
                 <select id="endKitSel" class="dev-select">
@@ -1700,6 +1768,7 @@ export class HUD {
               </div>`
             : ''
         }
+        ${weaponVoteHtml}
         ${voteSectionHtml}
         <div class="modal-actions">
           <button class="btn-secondary" data-act="lobby" style="flex:0 0 auto;padding:9px 18px;">${netRole === 'host' ? 'Return to Room' : isOnlineClient ? 'Back to Lobby' : 'Lobby'}</button>
@@ -1743,6 +1812,15 @@ export class HUD {
     this.modalEl = wrap;
     this.endCountdownEl = wrap.querySelector<HTMLElement>('[data-end-countdown]');
     this.lastEndCountdownShown = autoNextSec;
+
+    if (weaponVote) {
+      this.weaponVoteGridEl = wrap.querySelector<HTMLElement>('[data-wvote-grid]');
+      this.weaponVoteSummaryEl = wrap.querySelector<HTMLElement>('[data-wvote-summary]');
+      this.weaponVoteCanVote = weaponVote.canVote;
+      this.weaponVoteCb = weaponVote.onVote;
+      this.weaponVoteOptionsKey = '';
+      this.updateWeaponVoteUI(weaponVote.options, weaponVote.counts, weaponVote.localVote, weaponVote.totalVoters, null);
+    }
 
     if (mapVote) {
       this.mapVoteCards.clear();
@@ -1887,6 +1965,92 @@ export class HUD {
     }
   }
 
+  updateWeaponVoteUI(
+    options: readonly WeaponId[],
+    counts: Partial<Record<WeaponId, number>>,
+    localVote: WeaponId | null,
+    totalVoters: number,
+    winningWeapon?: WeaponId | null,
+  ): void {
+    if (!this.weaponVoteGridEl || options.length === 0) return;
+    const optKey = options.join(',');
+    if (optKey !== this.weaponVoteOptionsKey) {
+      this.weaponVoteOptionsKey = optKey;
+      this.weaponVoteCards.clear();
+      this.weaponVoteGridEl.innerHTML = '';
+      for (const wid of options) {
+        const def = WEAPONS[wid];
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'mv-card wv-card';
+        btn.dataset.voteWeapon = wid;
+        btn.disabled = !this.weaponVoteCanVote;
+        btn.innerHTML = `
+          <div class="mv-fill wv-fill" data-wvote-bar></div>
+          <div class="wv-top">
+            <canvas class="wv-icon" width="76" height="26"></canvas>
+            <span class="mv-count" data-wvote-count></span>
+          </div>
+          <div class="wv-bot">
+            <span class="mv-name">${escapeHtml(mirrorWeaponShortName(wid))}</span>
+            <span class="mv-pill">${escapeHtml(def.kind.toUpperCase())}</span>
+          </div>
+        `;
+        const cvs = btn.querySelector<HTMLCanvasElement>('.wv-icon');
+        if (cvs) {
+          const c2d = cvs.getContext('2d');
+          if (c2d) drawWeaponIcon(c2d, wid, 38, 13, 66, 22, 'rich');
+        }
+        btn.addEventListener('click', () => {
+          if (btn.disabled || !this.weaponVoteCanVote) return;
+          this.weaponVoteCb?.(wid);
+        });
+        this.weaponVoteGridEl.appendChild(btn);
+        this.weaponVoteCards.set(wid, btn);
+      }
+    }
+
+    let totalCast = 0;
+    let maxVotes = 0;
+    for (const id of this.weaponVoteCards.keys()) {
+      const c = counts[id] ?? 0;
+      totalCast += c;
+      if (c > maxVotes) maxVotes = c;
+    }
+    const denom = Math.max(1, totalVoters, totalCast);
+
+    for (const [id, btn] of this.weaponVoteCards) {
+      const c = counts[id] ?? 0;
+      const pct = c > 0 ? Math.min(100, Math.round((c / denom) * 100)) : 0;
+      const isLeading = maxVotes > 0 && c === maxVotes;
+      btn.classList.toggle('voted', localVote === id);
+      btn.classList.toggle('leading', isLeading);
+      btn.classList.toggle('winner', winningWeapon != null && id === winningWeapon);
+      const countEl = btn.querySelector<HTMLElement>('[data-wvote-count]');
+      if (countEl) {
+        countEl.textContent = c > 0 ? `${c}` : '';
+        countEl.classList.toggle('has-votes', c > 0);
+      }
+      const barEl = btn.querySelector<HTMLElement>('[data-wvote-bar]');
+      if (barEl) barEl.style.width = `${pct}%`;
+    }
+
+    if (this.weaponVoteSummaryEl) {
+      if (winningWeapon) {
+        this.weaponVoteSummaryEl.textContent = `LOCKED: ${mirrorWeaponShortName(winningWeapon)}`;
+        this.weaponVoteSummaryEl.classList.add('locked');
+      } else {
+        this.weaponVoteSummaryEl.classList.remove('locked');
+        this.weaponVoteSummaryEl.textContent =
+          totalCast > 0
+            ? `${totalCast} / ${Math.max(totalCast, totalVoters)} voted`
+            : this.weaponVoteCanVote
+              ? 'Click a weapon for the next match'
+              : 'Spectating — waiting for weapon vote';
+      }
+    }
+  }
+
   updateEndCountdown(secsLeft: number): void {
     if (!this.endCountdownEl) return;
     const clamped = Math.max(0, Math.ceil(secsLeft));
@@ -1941,6 +2105,12 @@ export class HUD {
     this.mapVoteFocusIdx = -1;
     this.mapVoteCanVote = false;
     this.mapVoteCb = null;
+    this.weaponVoteCards.clear();
+    this.weaponVoteGridEl = null;
+    this.weaponVoteSummaryEl = null;
+    this.weaponVoteCanVote = false;
+    this.weaponVoteCb = null;
+    this.weaponVoteOptionsKey = '';
     if (this.modalEl) {
       this.modalEl.remove();
       this.modalEl = null;

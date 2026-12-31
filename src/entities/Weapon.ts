@@ -170,6 +170,70 @@ export const GUN_GAME_LADDER: readonly WeaponId[] = [
   'knife',    // Tier 12 (Final): Tactical Knife
 ];
 
+/** Standard weapon pool for FFA Mirror (excludes Power Weapons gl/flamer/rpg). */
+export const MIRROR_WEAPON_POOL: readonly WeaponId[] = [
+  'sniper',
+  'deagle',
+  'shotgun',
+  'revolver',
+  'dmr',
+  'smg',
+  'ar',
+  'lmg',
+  'pistol',
+  'lpistol',
+  'mpistol',
+  'knife',
+];
+
+export function isValidMirrorWeapon(id: string | undefined | null): id is WeaponId {
+  return typeof id === 'string' && MIRROR_WEAPON_POOL.includes(id as WeaponId);
+}
+
+/** Picks `count` unique random weapons from `MIRROR_WEAPON_POOL`, excluding `exclude` when possible. */
+export function pickMirrorWeaponOptions(exclude?: WeaponId | null, count = 4): WeaponId[] {
+  const candidates = MIRROR_WEAPON_POOL.filter((w) => w !== exclude);
+  const src = candidates.length >= count ? [...candidates] : [...MIRROR_WEAPON_POOL];
+  for (let i = src.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = src[i];
+    src[i] = src[j];
+    src[j] = tmp;
+  }
+  return src.slice(0, Math.min(count, src.length));
+}
+
+export function mirrorWeaponShortName(id: WeaponId): string {
+  switch (id) {
+    case 'sniper':
+      return 'SNIPER';
+    case 'deagle':
+      return 'DEAGLE';
+    case 'shotgun':
+      return 'SHOTGUN';
+    case 'revolver':
+      return 'REVOLVER';
+    case 'dmr':
+      return 'DMR';
+    case 'smg':
+      return 'SMG';
+    case 'ar':
+      return 'ASSAULT RIFLE';
+    case 'lmg':
+      return 'HEAVY LMG';
+    case 'pistol':
+      return '9MM PISTOL';
+    case 'lpistol':
+      return 'SILENCED';
+    case 'mpistol':
+      return 'AUTO PISTOL';
+    case 'knife':
+      return 'KNIFE ONLY';
+    default:
+      return WEAPONS[id].name.toUpperCase();
+  }
+}
+
 export class WeaponState {
   def: WeaponDef;
   ammo: number;

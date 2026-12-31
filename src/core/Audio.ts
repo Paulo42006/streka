@@ -277,14 +277,6 @@ export class AudioSys {
     this.tone(d, 1175, 1320, 0.16, 0.36, 'triangle', 0.13);
   }
 
-  /** Gun Game knife-humiliation demotion sting. */
-  gunTierDown(): void {
-    const d = this.out(0.4, 0);
-    if (!d) return;
-    this.tone(d, 440, 290, 0.12, 0.36, 'sawtooth', 0);
-    this.tone(d, 280, 145, 0.22, 0.38, 'sawtooth', 0.11);
-  }
-
   /** Crisp, subtle tactical countdown tick routed through the SFX bus (`3`, `2`, `1`). */
   countdownTick(num: number): void {
     const d = this.out(0.32, 0);

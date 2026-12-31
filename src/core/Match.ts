@@ -298,7 +298,7 @@ export class Match {
         title: draw ? 'DRAW' : `${top.name.toUpperCase()} WINS GUN GAME`,
         mvpId: mvp?.id ?? -1,
       };
-    } else if (this.mode === 'ffa') {
+    } else if (this.mode === 'ffa' || this.mode === 'mirror') {
       const top = byPerf[0];
       const second = byPerf[1];
       const draw = !!second && top.kills === second.kills && top.deaths === second.deaths;

@@ -162,6 +162,7 @@ export interface NetWorldSnapshot {
   round: number;
   teamScore: [number, number];
   nextMatchAt?: number;
+  mirrorWeapon?: WeaponId;
   result: MatchResult | null;
   players: NetPlayerSnap[];
   projectiles: { x: number; y: number; vx: number; vy: number; w: WeaponId; o: number }[];
@@ -233,16 +234,26 @@ export interface MapVoteSyncState {
   nextMatchAt: number;
   totalVoters: number;
   winningMap?: PlayableMapId | null;
+  weaponOptions?: WeaponId[];
+  weaponCounts?: Partial<Record<WeaponId, number>>;
+  winningWeapon?: WeaponId | null;
 }
 
 export interface NetworkHandlers {
   onRoomUpdate?: (room: OnlineRoom | null) => void;
   onHostMigrated?: (data: HostMigrationEvent) => void;
-  onMatchStarted?: (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => void;
+  onMatchStarted?: (data: {
+    room: OnlineRoom;
+    resolvedMap: PlayableMapId;
+    roster: MatchRosterEntry[];
+    ghost?: boolean;
+    mirrorWeapon?: WeaponId;
+  }) => void;
   onWorldState?: (snap: NetWorldSnapshot) => void;
   onWorldEvents?: (events: GameEvent[]) => void;
   onRemoteInput?: (socketId: string, cmd: PlayerCommand) => void;
   onMapVote?: (socketId: string, mapId: MapId) => void;
+  onWeaponVote?: (socketId: string, weaponId: WeaponId) => void;
   onMapVoteState?: (state: MapVoteSyncState) => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onMatchAborted?: (reason: string) => void;
@@ -447,7 +458,7 @@ export class NetworkClient {
       this.handlers.onHostMigrated?.(data);
       this.handlers.onRoomUpdate?.(data.room);
     });
-    s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean }) => {
+    s.on('match_started', (data: { room: OnlineRoom; resolvedMap: PlayableMapId; roster: MatchRosterEntry[]; ghost?: boolean; mirrorWeapon?: WeaponId }) => {
       this.room = data.room;
       if (data.ghost) {
         this.isGhostSpectating = true;
@@ -491,6 +502,9 @@ export class NetworkClient {
     s.on('chat_message', (msg: ChatMessage) => this.handlers.onChatMessage?.(msg));
     s.on('map_vote', (data: { socketId?: string; mapId?: MapId }) => {
       if (data?.socketId && data?.mapId) this.handlers.onMapVote?.(data.socketId, data.mapId);
+    });
+    s.on('weapon_vote', (data: { socketId?: string; weaponId?: WeaponId }) => {
+      if (data?.socketId && data?.weaponId) this.handlers.onWeaponVote?.(data.socketId, data.weaponId);
     });
     s.on('map_vote_state', (data: MapVoteSyncState) => {
       if (data && typeof data === 'object') this.handlers.onMapVoteState?.(data);
@@ -847,9 +861,9 @@ export class NetworkClient {
     if (this.inRoom && this.isHost) this.socket?.emit('update_room_settings', payload);
   }
 
-  startMatch(resolvedMap: PlayableMapId, roster: MatchRosterEntry[]): void {
+  startMatch(resolvedMap: PlayableMapId, roster: MatchRosterEntry[], mirrorWeapon?: WeaponId): void {
     if (this.inRoom && this.isHost) {
-      this.socket?.emit('start_match', { resolvedMap, roster });
+      this.socket?.emit('start_match', { resolvedMap, roster, mirrorWeapon });
     }
   }
 
@@ -908,6 +922,12 @@ export class NetworkClient {
   sendMapVote(mapId: MapId): void {
     if (this.inRoom && !this.isGhostSpectating) {
       this.socket?.emit('map_vote', { mapId });
+    }
+  }
+
+  sendWeaponVote(weaponId: WeaponId): void {
+    if (this.inRoom && !this.isGhostSpectating) {
+      this.socket?.emit('weapon_vote', { weaponId });
     }
   }
 

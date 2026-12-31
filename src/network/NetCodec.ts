@@ -21,7 +21,7 @@ const WEAPON_LIST: readonly WeaponId[] = [
   'rpg',
 ];
 
-export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame'] as const;
+export const MODE_LIST = ['tdm', 'ffa', 'lms', 'ctf', 'gungame', 'mirror'] as const;
 
 const PICKUP_LIST: readonly PickupKind[] = ['jetpack', 'medkit', 'shield', 'ammo', 'grenade', 'rare_weapon', 'turret'];
 const KNIFE_STATES = ['flying', 'stuck_world', 'stuck_player', 'dropped'] as const;
@@ -198,7 +198,8 @@ export interface WireWorldSnapshot {
   tl: number; // timeLeft
   rn: number; // round
   ts: [number, number]; // teamScore
-  nm?: number; // nextMatchAt UTC timestamp (ms) for wall-clock 10s rematch countdown
+  nm?: number; // nextMatchAt UTC timestamp (ms) for wall-clock rematch countdown
+  mw?: number; // mirrorWeapon index when mode === 'mirror' (optional, backwards-safe)
   res?: MatchResult | null;
   pl: WirePlayer[];
   pr?: [number, number, number, number, number, number][]; // [x,y,vx,vy,wIdx,owner]
@@ -300,6 +301,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
   };
   if (s.countdown > 0) out.cd = Math.round(s.countdown * 100) / 100;
   if (s.nextMatchAt && s.nextMatchAt > 0) out.nm = s.nextMatchAt;
+  if (s.mirrorWeapon) out.mw = wToIdx(s.mirrorWeapon);
   if (s.result) out.res = s.result;
   if (s.projectiles.length > 0) {
     out.pr = s.projectiles.map((p) => [p.x, p.y, p.vx, p.vy, wToIdx(p.w), p.o]);
@@ -471,6 +473,7 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
     round: w.rn,
     teamScore: w.ts,
     nextMatchAt: w.nm ?? 0,
+    mirrorWeapon: typeof w.mw === 'number' ? idxToW(w.mw) : undefined,
     result: w.res ?? null,
     players,
     projectiles: (w.pr ?? []).map(([x, y, vx, vy, wi, o]) => ({ x, y, vx, vy, w: idxToW(wi), o })),

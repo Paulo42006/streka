@@ -438,8 +438,8 @@ export class GamepadManager {
     }
 
     // 5. Grenades: R1/RB (btn 5) = Frag, L1/LB (btn 4) = Smoke (Hold for trajectory arc -> Release to throw!)
-    const isGunGame = world.mode === 'gungame';
-    if (!isGunGame) {
+    const noGadgets = world.mode === 'gungame' || world.mode === 'mirror';
+    if (!noGadgets) {
       if (hit(5) && local.grenades > 0) {
         this.holdingFrag = true;
         this.holdingSmoke = false;
@@ -488,19 +488,21 @@ export class GamepadManager {
       }
     }
 
-    // 7. Y / Triangle (btn 3): Smart weapon swap (Primary -> Secondary -> Knife; handles empty Power Weapons cleanly)
+    // 7. Y / Triangle (btn 3): Smart weapon swap (disabled in FFA Mirror; Primary -> Knife in Gun Game)
     if (hit(3)) {
       this.holdingFrag = false;
       this.holdingSmoke = false;
       this.pendingGrenadeThrow = null;
-      c.switchSlot = this.pickNextWeaponSlot(local, isGunGame);
+      if (world.mode !== 'mirror') {
+        c.switchSlot = this.pickNextWeaponSlot(local, world.mode === 'gungame');
+      }
     }
 
-    // 8. R3 (btn 11): Quick Melee / Throw Knife (equips knife, or throws knife when knife is already equipped)
+    // 8. R3 (btn 11): Quick Melee / Throw Knife (disabled in FFA Mirror unless knife is the mirrored weapon)
     if (hit(11)) {
-      if (local.slot === 2 && local.hasKnife && !isGunGame) {
+      if (local.slot === 2 && local.hasKnife && !noGadgets) {
         c.throwKnife = true;
-      } else if (local.hasKnife) {
+      } else if (local.hasKnife && world.mode !== 'mirror') {
         this.holdingFrag = false;
         this.holdingSmoke = false;
         this.pendingGrenadeThrow = null;

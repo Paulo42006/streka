@@ -357,6 +357,8 @@ export class BotController {
 
     const map = world.map;
     const isGunGame = world.mode === 'gungame';
+    const isMirror = world.mode === 'mirror';
+    const noUtility = isGunGame || isMirror;
     if (!this.aimInit) {
       this.aimX = bot.x + bot.facing * 200;
       this.aimY = bot.y - 38;
@@ -417,10 +419,10 @@ export class BotController {
     const { target, visible } = this.perceive(world, bot);
     const dist = target ? Math.hypot(target.x - bot.x, target.y - bot.y) : Infinity;
 
-    // 2. Non-Gun-Game loot / crate / airdrop awareness
+    // 2. Non-Gun-Game loot / crate / airdrop awareness (FFA Mirror only hunts Health & Shield pickups)
     this.worldShootTarget = null;
     const lootGoal = !isGunGame ? this.pickLootGoal(world, bot, visible ? dist : Infinity) : null;
-    if (!isGunGame && (!visible || (this.personality === 'scavenger' && dist > 300))) {
+    if (!noUtility && (!visible || (this.personality === 'scavenger' && dist > 300))) {
       this.worldShootTarget = this.pickWorldShootTarget(world, bot);
     }
 
@@ -471,9 +473,9 @@ export class BotController {
       this.state = 'roam';
     }
 
-    // 4. Utility & gadget decisions (smoke, 1-bounce frag, knife throw — strictly disabled in Gun Game)
+    // 4. Utility & gadget decisions (smoke, 1-bounce frag, knife throw — disabled in Gun Game & FFA Mirror)
     this.pendingFragAim = null;
-    if (!isGunGame) {
+    if (!noUtility) {
       this.updateTacticalUtility(world, bot, target, visible, dist, dt, cmd);
     } else {
       this.pendingSmokeT = 0;
@@ -521,7 +523,7 @@ export class BotController {
     }
 
     // Crazy / tactical jetpack burst in combat
-    if (!isGunGame && bot.hasJetpack && !bot.jetpackOverheated) {
+    if (!noUtility && bot.hasJetpack && !bot.jetpackOverheated) {
       if (this.personality === 'crazy' && visible && target && this.jetBurstCd <= 0 && bot.jetpackHeat < 0.55) {
         this.jetBurstT = rand(0.45, 0.95);
         this.jetBurstCd = rand(2.2, 4.4);
@@ -679,6 +681,7 @@ export class BotController {
   // ============================================================== loot & crate/balloon hunting
   private pickLootGoal(world: World, bot: Stickman, enemyDist: number): { x: number; y: number; urgent: boolean } | null {
     if (world.mode === 'gungame') return null;
+    const isMirror = world.mode === 'mirror';
 
     const wantHeal = bot.hp < (this.personality === 'strategic' ? 74 : 62);
     const wantShield = bot.shield < 40;
@@ -690,6 +693,7 @@ export class BotController {
 
     for (const pk of world.pickups) {
       if (pk.damaged) continue;
+      if (isMirror && pk.kind !== 'medkit' && pk.kind !== 'shield') continue;
       if (pk.pickupCd > 0 && pk.dropOwnerId === bot.id) continue;
       const d = Math.hypot(pk.x - bot.x, pk.y - bot.y);
       const baseMaxD = isScav ? 960 : pk.kind === 'turret' || pk.kind === 'rare_weapon' ? 680 : 520;
@@ -726,8 +730,8 @@ export class BotController {
       }
     }
 
-    // Scavenger (and HARD bots when safe) also roam toward nearby unpopped crates/airdrops
-    if (!best && (isScav || this.difficulty === 'hard') && enemyDist > (this.difficulty === 'hard' ? 280 : 340)) {
+    // Scavenger (and HARD bots when safe) also roam toward nearby unpopped crates/airdrops (disabled in FFA Mirror)
+    if (!isMirror && !best && (isScav || this.difficulty === 'hard') && enemyDist > (this.difficulty === 'hard' ? 280 : 340)) {
       if (this.difficulty !== 'easy') {
         for (const a of world.airdrops) {
           const d = Math.hypot(a.x - bot.x, a.y - bot.y);
@@ -754,7 +758,7 @@ export class BotController {
     world: World,
     bot: Stickman,
   ): { x: number; y: number; kind: 'balloon' | 'airdrop' | 'crate' } | null {
-    if (world.mode === 'gungame' || bot.weapon.isMelee || bot.weapon.def.powerWeapon) return null;
+    if (world.mode === 'gungame' || world.mode === 'mirror' || bot.weapon.isMelee || bot.weapon.def.powerWeapon) return null;
     if (this.difficulty === 'easy' && this.personality !== 'scavenger') return null;
     const sh = bot.shoulder();
     const isScav = this.personality === 'scavenger';
@@ -1033,6 +1037,30 @@ export class BotController {
     const secondary = bot.weapons[1];
     const current = bot.weapon;
 
+    if (bot.mirrorWeapon !== null) {
+      const lockedSlot = bot.mirrorWeapon === 'knife' ? 2 : 0;
+      if (bot.slot !== lockedSlot) {
+        cmd.switchSlot = lockedSlot;
+        return;
+      }
+      if (current.isMelee) return;
+      if (visibleTarget) {
+        if (current.ammo === 0 && !current.reloading && current.canReload()) {
+          if (this.reloadHesitateT <= 0 && this.tuning.reloadDelayMax > 0) {
+            this.reloadHesitateT = rand(this.tuning.reloadDelayMin, this.tuning.reloadDelayMax);
+            return;
+          }
+          if (this.reloadHesitateT <= 0.02) cmd.reload = true;
+        }
+      } else {
+        const reloadThreshold = this.difficulty === 'easy' ? 0.25 : this.difficulty === 'hard' ? 0.72 : 0.5;
+        if (current.ammo < current.def.mag * reloadThreshold && current.canReload()) {
+          cmd.reload = true;
+        }
+      }
+      return;
+    }
+
     if (bot.gunGame) {
       if (!bot.hasPrimary) {
         if (bot.slot !== 2) cmd.switchSlot = 2;
@@ -1157,7 +1185,7 @@ export class BotController {
     if (bot.weapon.def.id === 'flamer') return [75, 460];
     if (bot.weapon.def.id === 'gl') return [220, 560];
     if (bot.weapon.def.id === 'rpg') return [280, 720];
-    if (bot.gunGame) {
+    if (bot.gunGame || bot.mirrorWeapon !== null) {
       const k = bot.weapon.def.kind;
       if (k === 'knife') return [0, 42];
       if (k === 'sniper') return [420, 860];
@@ -1812,7 +1840,7 @@ export class BotController {
     if (bot.rolling || bot.isHoldingGrenade) return;
 
     // Non-combat shooting: pop airdrop balloons and break wooden loot crates (strictly non-Gun Game)
-    if (!target && this.worldShootTarget && world.mode !== 'gungame') {
+    if (!target && this.worldShootTarget && world.mode !== 'gungame' && world.mode !== 'mirror') {
       const sh = bot.shoulder();
       const wt = this.worldShootTarget;
       const desiredAng = Math.atan2(wt.y - sh.y, wt.x - sh.x);

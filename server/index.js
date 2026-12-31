@@ -20,7 +20,7 @@ const TURN_CREDENTIAL = (process.env.TURN_CREDENTIAL || '').trim();
 const MAX_ROOM_PLAYERS = 8;
 /** Fixed 2-minute round duration (120 seconds) across all rooms and matches. */
 const FIXED_ROUND_DURATION = 120;
-const VALID_MODES = new Set(['tdm', 'ffa', 'lms', 'ctf', 'gungame']);
+const VALID_MODES = new Set(['tdm', 'ffa', 'lms', 'ctf', 'gungame', 'mirror']);
 function sanitizeMode(raw) {
   const m = String(raw || 'tdm').toLowerCase();
   return VALID_MODES.has(m) ? m : 'tdm';
@@ -1207,6 +1207,7 @@ io.on('connection', (socket) => {
         room: serializeRoom(room),
         resolvedMap: room.matchInfo.resolvedMap,
         roster,
+        mirrorWeapon: room.matchInfo.mirrorWeapon,
       });
     }
   });
@@ -1260,13 +1261,15 @@ io.on('connection', (socket) => {
       }
     }
     const resolvedMap = String(payload?.resolvedMap || room.map);
-    room.matchInfo = { resolvedMap, roster: payload?.roster || [] };
+    const mirrorWeapon = payload?.mirrorWeapon ? String(payload.mirrorWeapon) : undefined;
+    room.matchInfo = { resolvedMap, roster: payload?.roster || [], mirrorWeapon };
     const dto = serializeRoom(room);
     for (const m of room.members) {
       io.to(m.socketId).emit('match_started', {
         room: dto,
         resolvedMap,
         roster: room.matchInfo.roster,
+        mirrorWeapon,
         ghost: Boolean(m.ghost),
       });
     }
@@ -1295,7 +1298,21 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Post-match Map Voting: Host -> Room authoritative tally & wall-clock deadline
+  // Post-match FFA Mirror Weapon Voting: Client -> Host vote submission (human non-ghost members only)
+  socket.on('weapon_vote', (payload) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || !room.inMatch) return;
+    const member = room.members.find((m) => m.socketId === socket.id);
+    if (!member || member.ghost) return;
+    const weaponId = String(payload?.weaponId || '').trim();
+    if (!weaponId) return;
+    const hostSock = io.sockets.sockets.get(room.hostId);
+    if (hostSock) {
+      hostSock.emit('weapon_vote', { socketId: socket.id, weaponId });
+    }
+  });
+
+  // Post-match Map (+ optional FFA Mirror Weapon) Voting: Host -> Room authoritative tally & wall-clock deadline
   socket.on('map_vote_state', (payload) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id !== room.hostId) return;
@@ -1304,6 +1321,9 @@ io.on('connection', (socket) => {
       nextMatchAt: Number(payload?.nextMatchAt) || 0,
       totalVoters: Math.max(0, Number(payload?.totalVoters) || 0),
       winningMap: payload?.winningMap ? String(payload.winningMap) : null,
+      weaponOptions: Array.isArray(payload?.weaponOptions) ? payload.weaponOptions.map((w) => String(w)) : undefined,
+      weaponCounts: payload?.weaponCounts && typeof payload.weaponCounts === 'object' ? payload.weaponCounts : undefined,
+      winningWeapon: payload?.winningWeapon ? String(payload.winningWeapon) : null,
     });
   });
 

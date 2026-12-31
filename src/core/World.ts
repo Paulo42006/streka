@@ -6,7 +6,7 @@ import {
   computeWeaponSpread,
   type CollisionMap,
 } from '../entities/Stickman';
-import { GUN_GAME_LADDER, POWER_WEAPONS, WEAPONS, WeaponState, isPowerWeapon } from '../entities/Weapon';
+import { GUN_GAME_LADDER, MIRROR_WEAPON_POOL, POWER_WEAPONS, WEAPONS, WeaponState, isPowerWeapon, isValidMirrorWeapon } from '../entities/Weapon';
 import {
   AIRDROP_CRATE_H,
   AIRDROP_CRATE_MAX_HP,
@@ -144,6 +144,8 @@ export interface WorldSnapshot {
 export class World {
   map: GameMap;
   mode: GameMode;
+  /** Active single locked weapon for every fighter in FFA Mirror (`null` in all other modes). */
+  mirrorWeapon: WeaponId | null = null;
   players: Stickman[] = [];
   projectiles: Projectile[] = [];
   crates: BreakableCrate[] = [];
@@ -164,6 +166,7 @@ export class World {
   private activeSolids: Solid[] = [];
   private collisionMap: CollisionMap;
   private airdropT = 18;
+  private mirrorPickupT = 9;
   private lastAckSeq = new Map<number, number>();
   private playerRewindSec = new Map<number, number>();
   private hitboxHistory: HitboxHistoryFrame[] = [];
@@ -221,9 +224,15 @@ export class World {
 
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
-  constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120) {
+  constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120, mirrorWeapon?: WeaponId) {
     this.map = map;
     this.mode = mode;
+    this.mirrorWeapon =
+      mode === 'mirror'
+        ? isValidMirrorWeapon(mirrorWeapon)
+          ? mirrorWeapon
+          : pick(MIRROR_WEAPON_POOL)
+        : null;
     this.match = new Match(mode, duration);
     this.collisionMap = { solids: this.activeSolids, ladders: map.ladders };
     this.spawnInitialObjects();
@@ -262,8 +271,20 @@ export class World {
         { team: 2, homeX: bases[2].x, homeY: bases[2].y, x: bases[2].x, y: bases[2].y, carrierId: -1, atBase: true, dropT: 0 },
       );
     }
-    // Gun Game is strictly free of crates, airdrops, pickups, and Power Weapons
-    if (this.mode !== 'gungame') {
+    // Gun Game is strictly free of crates, airdrops, pickups, and Power Weapons.
+    // FFA Mirror disables crates/airdrops/weapons/gadgets and spawns ONLY Health & Shield pickups.
+    if (this.mode === 'mirror') {
+      const spots =
+        this.map.pickupSpawns.length >= 2
+          ? this.map.pickupSpawns.map((ps) => ({ x: ps.x, y: ps.y }))
+          : this.map.breakableSpawns.length > 0
+            ? this.map.breakableSpawns.slice(0, 4).map((bs) => ({ x: bs.x + CROUCH_COVER_WIDTH / 2, y: bs.y }))
+            : this.map.spawns.slice(0, 3);
+      for (let i = 0; i < Math.min(4, spots.length); i++) {
+        const pt = spots[i];
+        this.spawnPickup(pt.x, pt.y, i % 2 === 0 ? 'medkit' : 'shield', false, false);
+      }
+    } else if (this.mode !== 'gungame') {
       for (const sp of this.map.breakableSpawns) {
         this.spawnCrate(sp.x, sp.y);
       }
@@ -328,7 +349,7 @@ export class World {
     const h = CROUCH_COVER_HEIGHT;
     const solid: Solid = { x, y, w, h, kind: 'crate', oneWay: false, climbable: false };
     const crate: BreakableCrate = { id: this.nextObjId++, x, y, w, h, hp: 55, maxHp: 55, alive: true, flash: 0, solid };
-    if (this.mode !== 'gungame') {
+    if (this.mode !== 'gungame' && this.mode !== 'mirror') {
       this.crates.push(crate);
       this.rebuildSolids();
     }
@@ -336,7 +357,7 @@ export class World {
   }
 
   spawnAirdrop(x: number): AirdropCrate | null {
-    if (this.mode === 'gungame') return null;
+    if (this.mode === 'gungame' || this.mode === 'mirror') return null;
     const loot = this.rollAirdropLoot();
     const drop: AirdropCrate = {
       id: this.nextObjId++,
@@ -394,7 +415,8 @@ export class World {
       dropOwnerId,
     };
     const emptyPowerDrop = isPower && typeof weaponAmmo === 'number' && weaponAmmo <= 0;
-    if (this.mode !== 'gungame' && !emptyPowerDrop) this.pickups.push(p);
+    const blockedByMirror = this.mode === 'mirror' && kind !== 'medkit' && kind !== 'shield';
+    if (this.mode !== 'gungame' && !blockedByMirror && !emptyPowerDrop) this.pickups.push(p);
     return p;
   }
 
@@ -410,6 +432,7 @@ export class World {
   addPlayer(name: string, team: TeamId, isBot: boolean, skin: SkinLoadout, kit: KitDef): Stickman {
     const s = new Stickman(this.nextId++, name, team, isBot, skin, kit);
     s.gunGame = this.mode === 'gungame';
+    s.mirrorWeapon = this.mode === 'mirror' ? this.mirrorWeapon : null;
     this.players.push(s);
     return s;
   }
@@ -1026,16 +1049,18 @@ export class World {
 
   private predictLocalCombat(p: Stickman, cmd: PlayerCommand): void {
     const isGunGame = this.mode === 'gungame';
+    const isMirror = this.mode === 'mirror';
+    const noUtility = isGunGame || isMirror;
     const seq = cmd.seq ?? this.highestAckSeq;
 
-    if (!isGunGame && cmd.callNuke && p.hasNuke) {
+    if (!noUtility && cmd.callNuke && p.hasNuke) {
       p.hasNuke = false;
       p.killStreak = 0;
       this.markInvGuard(seq);
     }
 
     // Optimistic Sentry Turret deployment: immediate sound + translucent "DEPLOYING..." preview until host confirms
-    if (!isGunGame && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
+    if (!noUtility && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
       const frontX = clamp(p.x + p.facing * 36, 48, this.map.width - 48);
       let placeX = frontX;
       let floorY = this.findFloorYBelow(frontX, p.y - 24);
@@ -1080,7 +1105,13 @@ export class World {
     }
 
     if (cmd.switchSlot >= 0) {
-      if (isGunGame) {
+      if (isMirror) {
+        const lockedSlot = p.mirrorWeapon === 'knife' ? 2 : 0;
+        if (p.slot !== lockedSlot) {
+          p.switchTo(lockedSlot, this.emit);
+          this.markSlotGuard(seq);
+        }
+      } else if (isGunGame) {
         if (cmd.switchSlot === 0 && p.hasPrimary) {
           p.switchTo(0, this.emit);
           this.markSlotGuard(seq);
@@ -1103,8 +1134,8 @@ export class World {
     }
 
     if (p.isHoldingGrenade) {
-      if (isGunGame || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
-        p.switchTo(p.hasPrimary ? 0 : isGunGame ? 2 : 1, this.emit);
+      if (noUtility || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : noUtility ? 2 : 1, this.emit);
         this.markSlotGuard(seq);
         return;
       }
@@ -1121,7 +1152,7 @@ export class World {
       return;
     }
 
-    if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+    if (!noUtility && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       const oldWid = p.weapons[0].def.id;
       p.hasPrimary = false;
       p.switchTo(1, this.emit);
@@ -1132,7 +1163,7 @@ export class World {
       return;
     }
 
-    if (isGunGame && !p.weapon.isMelee && p.weapon.reserve <= 0) {
+    if (noUtility && !p.weapon.isMelee && p.weapon.reserve < p.weapon.def.reserve) {
       p.weapon.reserve = p.weapon.def.reserve;
     }
     if (cmd.reload && p.weapon.startReload()) {
@@ -1142,7 +1173,7 @@ export class World {
     }
     if (cmd.firePressed) p.triggerBuf = 0.15;
 
-    if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+    if (!noUtility && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
       this.spawnPredictedKnife(p, cmd.clientNonce || ++this.localThrowNonce);
       p.hasKnife = false;
       p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
@@ -1152,7 +1183,7 @@ export class World {
       return;
     }
 
-    if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+    if (!noUtility && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
       this.spawnPredictedGrenade(p, 'frag', cmd.clientNonce || ++this.localThrowNonce);
       p.grenades = Math.max(0, p.grenades - 1);
       this.markInvGuard(seq);
@@ -1541,19 +1572,24 @@ export class World {
   // ------------------------------------------------------------ combat
   private handleCombat(p: Stickman, cmd: PlayerCommand): void {
     const isGunGame = this.mode === 'gungame';
+    const isMirror = this.mode === 'mirror';
+    const noUtility = isGunGame || isMirror;
 
-    // 5-kill streak Tactical Nuke activation (disabled in Gun Game)
-    if (!isGunGame && cmd.callNuke && p.hasNuke) {
+    // 5-kill streak Tactical Nuke activation (disabled in Gun Game & FFA Mirror)
+    if (!noUtility && cmd.callNuke && p.hasNuke) {
       this.triggerNuke(p);
     }
 
-    // Deployable Automatic Sentry Turret (E / Gamepad D-Pad Down) — disabled in Gun Game
-    if (!isGunGame && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
+    // Deployable Automatic Sentry Turret (E / Gamepad D-Pad Down) — disabled in Gun Game & FFA Mirror
+    if (!noUtility && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
       this.deploySentryTurret(p);
     }
 
     if (cmd.switchSlot >= 0) {
-      if (isGunGame) {
+      if (isMirror) {
+        const lockedSlot = p.mirrorWeapon === 'knife' ? 2 : 0;
+        if (p.slot !== lockedSlot) p.switchTo(lockedSlot, this.emit);
+      } else if (isGunGame) {
         if (cmd.switchSlot === 0 && p.hasPrimary) p.switchTo(0, this.emit);
         else if (cmd.switchSlot === 2 && p.hasKnife) p.switchTo(2, this.emit);
       } else if (cmd.switchSlot === 0 && !p.hasPrimary) {
@@ -1569,10 +1605,10 @@ export class World {
       }
     }
 
-    // Hand-held Frag [4] or Smoke [5] Grenade mode: disabled in Gun Game
+    // Hand-held Frag [4] or Smoke [5] Grenade mode: disabled in Gun Game & FFA Mirror
     if (p.isHoldingGrenade) {
-      if (isGunGame || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
-        p.switchTo(p.hasPrimary ? 0 : isGunGame ? 2 : 1, this.emit);
+      if (noUtility || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
+        p.switchTo(p.hasPrimary ? 0 : noUtility ? 2 : 1, this.emit);
         return;
       }
       if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
@@ -1582,8 +1618,8 @@ export class World {
       return;
     }
 
-    // Manual weapon drop (X): disabled in Gun Game; preserves remaining ammo/fuel (empty Power Weapons despawn cleanly)
-    if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+    // Manual weapon drop (X): disabled in Gun Game & FFA Mirror
+    if (!noUtility && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
       const oldWid = p.weapons[0].def.id;
       const oldAmmo = p.weapons[0].ammo;
       if (!isPowerWeapon(oldWid) || oldAmmo > 0) {
@@ -1595,20 +1631,21 @@ export class World {
       return;
     }
 
-    if (isGunGame && !p.weapon.isMelee && p.weapon.reserve <= 0) {
+    // Infinite reserve ammo in Gun Game & FFA Mirror (normal mag size & reload timing intact)
+    if (noUtility && !p.weapon.isMelee && p.weapon.reserve < p.weapon.def.reserve) {
       p.weapon.reserve = p.weapon.def.reserve;
     }
     if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
     if (cmd.firePressed) p.triggerBuf = 0.15;
 
-    // Dedicated throwable knife (Right-Click or G) — disabled in Gun Game (no throwables)
-    if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+    // Dedicated throwable knife (Right-Click or G) — disabled in Gun Game & FFA Mirror
+    if (!noUtility && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
       this.throwKnife(p, cmd.clientNonce);
       return;
     }
 
-    // Quick Frag throw (C) — disabled in Gun Game
-    if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
+    // Quick Frag throw (C) — disabled in Gun Game & FFA Mirror
+    if (!noUtility && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
       this.launchGrenade(p, 'frag', cmd.clientNonce);
       return;
     }
@@ -1884,7 +1921,26 @@ export class World {
     for (const c of this.crates) if (c.flash > 0) c.flash -= dt;
     this.updateTurrets(dt, live);
 
-    if (live && this.mode !== 'gungame') {
+    if (live && this.mode === 'mirror') {
+      // Keep Health & Shield pickups circulating cleanly in FFA Mirror (zero crates/airdrops/weapons)
+      this.mirrorPickupT -= dt;
+      if (this.mirrorPickupT <= 0) {
+        this.mirrorPickupT = 9.5;
+        if (this.pickups.length < 4) {
+          const spots =
+            this.map.pickupSpawns.length > 0
+              ? this.map.pickupSpawns.map((ps) => ({ x: ps.x, y: ps.y }))
+              : this.map.breakableSpawns.length > 0
+                ? this.map.breakableSpawns.map((bs) => ({ x: bs.x + CROUCH_COVER_WIDTH / 2, y: bs.y }))
+                : this.map.spawns;
+          const pt = pick(spots);
+          const medCount = this.pickups.filter((pk) => pk.kind === 'medkit').length;
+          const shCount = this.pickups.filter((pk) => pk.kind === 'shield').length;
+          const kind: PickupKind = medCount <= shCount ? 'medkit' : 'shield';
+          this.spawnPickup(pt.x, pt.y, kind, false, false);
+        }
+      }
+    } else if (live && this.mode !== 'gungame') {
       this.airdropT -= dt;
       if (this.airdropT <= 0) {
         this.airdropT = this.map.id === 'sandbox' ? 14 : 22;
@@ -2253,6 +2309,7 @@ export class World {
   }
 
   private applyPickup(p: Stickman, pk: Pickup): boolean {
+    if (this.mode === 'mirror' && pk.kind !== 'medkit' && pk.kind !== 'shield') return false;
     switch (pk.kind) {
       case 'jetpack':
         if (p.hasJetpack) return false;
@@ -3052,9 +3109,10 @@ export class World {
       victim.jetpacking = false;
       this.spawnPickup(victim.x, victim.y - 16, 'jetpack', true, false);
     }
-    // Drop loaded Power Weapons on death (preserving exact remaining ammo/fuel); 0-ammo Power Weapons despawn cleanly
+    // Drop loaded Power Weapons on death (preserving exact remaining ammo/fuel); disabled in Gun Game & FFA Mirror
     if (
       this.mode !== 'gungame' &&
+      this.mode !== 'mirror' &&
       victim.hasPrimary &&
       isPowerWeapon(victim.weapons[0].def.id) &&
       victim.weapons[0].ammo > 0
@@ -3073,7 +3131,7 @@ export class World {
     if (killer && killer !== victim) {
       killer.kills++;
       if (headshot) killer.headshots++;
-      if (this.mode !== 'gungame' && cause !== 'nuke') {
+      if (this.mode !== 'gungame' && this.mode !== 'mirror' && cause !== 'nuke') {
         killer.killStreak++;
         if (killer.killStreak >= 5 && killer.killStreak % 5 === 0 && !killer.hasNuke) {
           killer.hasNuke = true;
@@ -3084,20 +3142,9 @@ export class World {
     this.match.onKill(killer && killer !== victim ? killer : undefined, victim);
     this.emit({ type: 'kill', victimId: victim.id, killerId: killer ? killerId : -1, cause, headshot, dirX, dirY, force });
 
-    // Gun Game progression: 1 kill = +1 tier; dying for ANY reason demotes victim -1 tier (min 0)
+    // Gun Game progression: 1 kill = +1 tier; tiers NEVER demote on death (victim respawns on current tier)
     if (this.mode === 'gungame') {
       const totalTiers = GUN_GAME_LADDER.length;
-      if (victim.gunTier > 0) {
-        victim.gunTier = Math.max(0, victim.gunTier - 1);
-        this.emit({
-          type: 'gungame',
-          id: victim.id,
-          tier: victim.gunTier,
-          total: totalTiers,
-          delta: -1,
-          weaponId: GUN_GAME_LADDER[victim.gunTier],
-        });
-      }
       if (killer && killer !== victim) {
         if (killer.gunTier >= totalTiers - 1) {
           killer.gunTier = totalTiers;
@@ -3222,6 +3269,7 @@ export class World {
       round: this.match.round,
       teamScore: [this.match.teamScore[1], this.match.teamScore[2]],
       nextMatchAt: this.nextMatchAt > 0 ? this.nextMatchAt : undefined,
+      mirrorWeapon: this.mirrorWeapon ?? undefined,
       result: this.match.result,
       players: this.players.map((p) => ({
         id: p.id,
@@ -3395,6 +3443,14 @@ export class World {
     this.match.teamScore[1] = snap.teamScore[0];
     this.match.teamScore[2] = snap.teamScore[1];
     if (snap.nextMatchAt && snap.nextMatchAt > 0) this.nextMatchAt = snap.nextMatchAt;
+    if (this.mode === 'mirror' && snap.mirrorWeapon && isValidMirrorWeapon(snap.mirrorWeapon)) {
+      if (this.mirrorWeapon !== snap.mirrorWeapon) {
+        this.mirrorWeapon = snap.mirrorWeapon;
+        for (const pl of this.players) {
+          pl.applyMirrorWeapon(snap.mirrorWeapon);
+        }
+      }
+    }
     this.match.result = snap.result;
 
     // Sync breakable crates first so activeSolids is up to date for replay reconciliation,

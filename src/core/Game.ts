@@ -8,7 +8,7 @@ import { Profile } from '../data/storage';
 import { ParticleSystem } from '../entities/Particle';
 import { Ragdoll } from '../entities/Ragdoll';
 import { computePose, drawNameTag, drawStickman, drawStickmanGhost, type Stickman } from '../entities/Stickman';
-import { WEAPONS } from '../entities/Weapon';
+import { MIRROR_WEAPON_POOL, WEAPONS, isValidMirrorWeapon, pickMirrorWeaponOptions } from '../entities/Weapon';
 import {
   GRENADE_THROW_SPEED,
   TURRET_HEAD_Y_OFF,
@@ -48,7 +48,7 @@ import { GamepadManager } from './GamepadInput';
 import { Input, isEditableTarget } from './Input';
 import { PerfGovernor, resolveEffectiveDpr } from './PerfGovernor';
 import { pointInSolid, raycast } from './Physics';
-import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId } from './types';
+import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId, type WeaponId } from './types';
 import { World } from './World';
 
 type AppState = 'menu' | 'playing' | 'paused';
@@ -231,6 +231,11 @@ export class Game {
   private localMapVote: MapId | null = null;
   private mapVoteTotalVoters = 1;
   private mapVoteWinning: PlayableMapId | null = null;
+  private weaponVoteOptions: WeaponId[] = [];
+  private weaponVotes = new Map<string, WeaponId>();
+  private weaponVoteCounts: Partial<Record<WeaponId, number>> = {};
+  private localWeaponVote: WeaponId | null = null;
+  private weaponVoteWinning: WeaponId | null = null;
   private matchIntroAnnounced = false;
   private fightAnnounced = false;
   private lastCountdownBeep = 0;
@@ -493,9 +498,9 @@ export class Game {
       onHostMigrated: ({ room, previousHostId, newHostId, newHostName, inMatch }) => {
         this.handleHostMigrated(room, previousHostId, newHostId, newHostName, inMatch);
       },
-      onMatchStarted: ({ room, resolvedMap, roster, ghost }) => {
+      onMatchStarted: ({ room, resolvedMap, roster, ghost, mirrorWeapon }) => {
         if (!this.net.isHost) {
-          this.startOnlineAsClient(room, resolvedMap, roster, Boolean(ghost));
+          this.startOnlineAsClient(room, resolvedMap, roster, Boolean(ghost), mirrorWeapon);
         }
       },
       onWorldState: (snap) => {
@@ -568,6 +573,9 @@ export class Game {
       onMapVote: (socketId, mapId) => {
         this.handleRemoteMapVote(socketId, mapId);
       },
+      onWeaponVote: (socketId, weaponId) => {
+        this.handleRemoteWeaponVote(socketId, weaponId);
+      },
       onMapVoteState: (voteState) => {
         if (this.netRole !== 'client') return;
         this.mapVoteCounts = voteState.counts ?? {};
@@ -580,6 +588,24 @@ export class Game {
           this.mapVoteTotalVoters,
           this.mapVoteWinning,
         );
+        if (Array.isArray(voteState.weaponOptions) && voteState.weaponOptions.length > 0) {
+          this.weaponVoteOptions = voteState.weaponOptions.filter((w) => isValidMirrorWeapon(w));
+        }
+        if (voteState.weaponCounts) {
+          this.weaponVoteCounts = voteState.weaponCounts;
+        }
+        if (voteState.winningWeapon !== undefined) {
+          this.weaponVoteWinning = voteState.winningWeapon ?? null;
+        }
+        if (this.world.mode === 'mirror' && this.weaponVoteOptions.length > 0) {
+          this.hud.updateWeaponVoteUI(
+            this.weaponVoteOptions,
+            this.weaponVoteCounts,
+            this.localWeaponVote,
+            this.mapVoteTotalVoters,
+            this.weaponVoteWinning,
+          );
+        }
         if (this.nextMatchAt > 0) {
           this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
         }
@@ -604,6 +630,7 @@ export class Game {
         }
         if (this.netRole === 'host' && this.endedHandled && this.mapVoteActive) {
           this.mapVotes.delete(socketId);
+          this.weaponVotes.delete(socketId);
           this.refreshAndBroadcastMapVotes();
         }
       },
@@ -1094,7 +1121,7 @@ export class Game {
     this.renderDirty = true;
   }
 
-  private createWorld(mode: World['mode'], attract: boolean, overrideMap?: PlayableMapId): World {
+  private createWorld(mode: World['mode'], attract: boolean, overrideMap?: PlayableMapId, overrideMirrorWeapon?: WeaponId): World {
     this.gamepad.resetMatchState(0);
     const rawMapId: MapId = attract ? 'industrial' : overrideMap ?? this.profile.data.map ?? 'industrial';
     const targetMapId =
@@ -1107,7 +1134,13 @@ export class Game {
     this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
     this.particles.applyBudget(this.perf.budget);
     const dur = 120;
-    const world = new World(this.map, mode, dur);
+    const mirrorWep =
+      mode === 'mirror'
+        ? isValidMirrorWeapon(overrideMirrorWeapon)
+          ? overrideMirrorWeapon
+          : pick(MIRROR_WEAPON_POOL)
+        : undefined;
+    const world = new World(this.map, mode, dur, mirrorWep);
     world.match.round = this.round;
     this.bots = [];
     this.ragdolls = [];
@@ -1170,7 +1203,7 @@ export class Game {
     return world;
   }
 
-  private startMatch(resetRound: boolean, overrideMap?: PlayableMapId): void {
+  private startMatch(resetRound: boolean, overrideMap?: PlayableMapId, overrideMirrorWeapon?: WeaponId): void {
     this.netRole = 'offline';
     this.soloBridged = false;
     this.socketToPlayerId.clear();
@@ -1193,7 +1226,7 @@ export class Game {
     this.matchKitUsed = this.profile.data.kit;
     this.chat.clear();
     this.chat.setVisible(true);
-    this.world = this.createWorld(this.profile.data.mode, false, overrideMap);
+    this.world = this.createWorld(this.profile.data.mode, false, overrideMap, overrideMirrorWeapon);
     this.state = 'playing';
     this.input.enabled = !this.adminPanel.isOpen;
     this.setMatchProtection(true);
@@ -1272,7 +1305,7 @@ export class Game {
     this.net.sendWorldState(this.world.serializeNet());
   }
 
-  private startOnlineAsHost(resetRound: boolean, overrideMap?: PlayableMapId): void {
+  private startOnlineAsHost(resetRound: boolean, overrideMap?: PlayableMapId, overrideMirrorWeapon?: WeaponId): void {
     const room = this.net.room;
     if (!room || !this.net.isHost) return;
     this.audio.unlock();
@@ -1296,7 +1329,13 @@ export class Game {
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
     this.particles.applyBudget(this.perf.budget);
-    const world = new World(this.map, room.mode, 120);
+    const resolvedMirrorWeapon =
+      room.mode === 'mirror'
+        ? isValidMirrorWeapon(overrideMirrorWeapon)
+          ? overrideMirrorWeapon
+          : pick(MIRROR_WEAPON_POOL)
+        : undefined;
+    const world = new World(this.map, room.mode, 120, resolvedMirrorWeapon);
     world.match.round = this.round;
     this.bots = [];
     this.ragdolls = [];
@@ -1398,7 +1437,7 @@ export class Game {
     this.syncBackgroundHostTick();
     this.tracker.onMatchStart(room.mode, resolvedMap, this.matchKitUsed);
 
-    this.net.startMatch(resolvedMap, roster);
+    this.net.startMatch(resolvedMap, roster, world.mirrorWeapon ?? undefined);
     this.net.sendWorldState(world.serializeNet());
   }
 
@@ -1407,6 +1446,7 @@ export class Game {
     resolvedMap: World['map']['id'],
     roster: MatchRosterEntry[],
     ghost = false,
+    mirrorWeapon?: WeaponId,
   ): void {
     this.audio.unlock();
     this.netRole = 'client';
@@ -1420,7 +1460,7 @@ export class Game {
     this.map = createMap(resolvedMap);
     this.particles = new ParticleSystem(this.map.solids, this.map.width, this.map.height);
     this.particles.applyBudget(this.perf.budget);
-    const world = new World(this.map, room.mode, 120);
+    const world = new World(this.map, room.mode, 120, mirrorWeapon);
     world.resetClientPrediction();
     this.bots = [];
     this.ragdolls = [];
@@ -1561,6 +1601,12 @@ export class Game {
       if (this.endedHandled && this.mapVoteActive) {
         if (this.nextMatchAt <= 0) this.nextMatchAt = Date.now() + POST_MATCH_VOTE_SEC * 1000;
         if (this.localMapVote) this.mapVotes.set(this.net.socketId || 'host', this.localMapVote);
+        if (this.world.mode === 'mirror') {
+          if (this.weaponVoteOptions.length === 0) {
+            this.weaponVoteOptions = pickMirrorWeaponOptions(this.world.mirrorWeapon, 4);
+          }
+          if (this.localWeaponVote) this.weaponVotes.set(this.net.socketId || 'host', this.localWeaponVote);
+        }
         this.refreshAndBroadcastMapVotes();
       }
       this.net.sendWorldState(this.world.serializeNet());
@@ -2145,7 +2191,7 @@ export class Game {
       if (this.world.match.phase === 'countdown') {
         if (!this.matchIntroAnnounced) {
           this.matchIntroAnnounced = true;
-          this.hud.showMatchStartBanner(this.world.mode, this.map.name);
+          this.hud.showMatchStartBanner(this.world.mode, this.map.name, this.world.mirrorWeapon);
           this.audio.playImpactSting();
           this.announcer.playMode(this.world.mode);
         }
@@ -2383,11 +2429,19 @@ export class Game {
           this.announcer.play(localWon ? 'victory' : 'defeat');
         }
 
-        // Start 15-second Post-Match Map Voting window (wall-clock synced for online rooms)
+        // Start 15-second Post-Match Map (+ FFA Mirror Weapon) Voting window (wall-clock synced for online rooms)
         this.mapVoteActive = true;
+        const isMirrorMode = this.world.mode === 'mirror';
         if (this.netRole === 'host' || this.netRole === 'offline') {
           this.nextMatchAt = Date.now() + POST_MATCH_VOTE_SEC * 1000;
           this.mapVoteTotalVoters = this.getHumanVoterCount();
+          if (isMirrorMode) {
+            this.weaponVoteOptions = pickMirrorWeaponOptions(this.world.mirrorWeapon, 4);
+            this.weaponVotes.clear();
+            this.weaponVoteCounts = {};
+            this.localWeaponVote = null;
+            this.weaponVoteWinning = null;
+          }
           if (this.netRole === 'host') {
             this.world.nextMatchAt = this.nextMatchAt;
             res.nextMatchAt = this.nextMatchAt;
@@ -2404,6 +2458,9 @@ export class Game {
           if (this.mapVoteTotalVoters <= 1 && this.net.room) {
             this.mapVoteTotalVoters = Math.max(1, this.net.room.players.length);
           }
+          if (isMirrorMode && this.weaponVoteOptions.length === 0) {
+            this.weaponVoteOptions = pickMirrorWeaponOptions(this.world.mirrorWeapon, 4);
+          }
         }
 
         const initialSecs = Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000));
@@ -2414,7 +2471,7 @@ export class Game {
           breakdown,
           {
             onPlayAgain: () => {
-              // Host / Solo "Force Start": immediately resolve winning map & launch next match
+              // Host / Solo "Force Start": immediately resolve winning map (& weapon) & launch next match
               this.launchNextVotedMatch();
             },
             onLobby: () => {
@@ -2443,6 +2500,17 @@ export class Game {
             canVote: !this.isGhostSpectating,
             onVote: (mapId: MapId) => this.submitLocalMapVote(mapId),
           },
+          isMirrorMode
+            ? {
+                currentWeapon: this.world.mirrorWeapon ?? 'ar',
+                options: this.weaponVoteOptions,
+                counts: this.weaponVoteCounts,
+                localVote: this.localWeaponVote,
+                totalVoters: this.mapVoteTotalVoters,
+                canVote: !this.isGhostSpectating,
+                onVote: (weaponId: WeaponId) => this.submitLocalWeaponVote(weaponId),
+              }
+            : undefined,
         );
       };
 
@@ -2492,6 +2560,11 @@ export class Game {
     this.localMapVote = null;
     this.mapVoteTotalVoters = 1;
     this.mapVoteWinning = null;
+    this.weaponVoteOptions = [];
+    this.weaponVotes.clear();
+    this.weaponVoteCounts = {};
+    this.localWeaponVote = null;
+    this.weaponVoteWinning = null;
   }
 
   /** Human-only voter count (bots NEVER vote; Ghost Spectators excluded). */
@@ -2528,6 +2601,34 @@ export class Game {
     this.refreshAndBroadcastMapVotes();
   }
 
+  private submitLocalWeaponVote(weaponId: WeaponId): void {
+    if (!this.endedHandled || !this.mapVoteActive || this.isGhostSpectating || this.world.mode !== 'mirror') return;
+    if (!this.weaponVoteOptions.includes(weaponId)) return;
+    this.localWeaponVote = weaponId;
+    this.audio.ui();
+    if (this.netRole === 'client') {
+      this.net.sendWeaponVote(weaponId);
+      this.hud.updateWeaponVoteUI(
+        this.weaponVoteOptions,
+        this.weaponVoteCounts,
+        this.localWeaponVote,
+        this.mapVoteTotalVoters,
+        this.weaponVoteWinning,
+      );
+      return;
+    }
+    const voterKey = this.netRole === 'host' ? this.net.socketId || 'host' : 'local';
+    this.weaponVotes.set(voterKey, weaponId);
+    this.refreshAndBroadcastMapVotes();
+  }
+
+  private handleRemoteWeaponVote(socketId: string, weaponId: WeaponId): void {
+    if (this.netRole !== 'host' || !this.endedHandled || this.world.mode !== 'mirror') return;
+    if (!this.weaponVoteOptions.includes(weaponId)) return;
+    this.weaponVotes.set(socketId, weaponId);
+    this.refreshAndBroadcastMapVotes();
+  }
+
   private refreshAndBroadcastMapVotes(): void {
     const counts: Partial<Record<MapId, number>> = {};
     for (const mapId of this.mapVotes.values()) {
@@ -2537,14 +2638,58 @@ export class Game {
     this.mapVoteCounts = counts;
     this.mapVoteTotalVoters = this.getHumanVoterCount();
     this.hud.updateMapVoteUI(counts, this.localMapVote, this.mapVoteTotalVoters, this.mapVoteWinning);
+
+    const isMirror = this.world.mode === 'mirror';
+    let wCounts: Partial<Record<WeaponId, number>> | undefined;
+    if (isMirror && this.weaponVoteOptions.length > 0) {
+      wCounts = {};
+      for (const wid of this.weaponVotes.values()) {
+        if (!this.weaponVoteOptions.includes(wid)) continue;
+        wCounts[wid] = (wCounts[wid] ?? 0) + 1;
+      }
+      this.weaponVoteCounts = wCounts;
+      this.hud.updateWeaponVoteUI(
+        this.weaponVoteOptions,
+        wCounts,
+        this.localWeaponVote,
+        this.mapVoteTotalVoters,
+        this.weaponVoteWinning,
+      );
+    }
+
     if (this.netRole === 'host') {
       this.net.sendMapVoteState({
         counts,
         nextMatchAt: this.nextMatchAt,
         totalVoters: this.mapVoteTotalVoters,
         winningMap: this.mapVoteWinning,
+        weaponOptions: isMirror ? this.weaponVoteOptions : undefined,
+        weaponCounts: wCounts,
+        winningWeapon: isMirror ? this.weaponVoteWinning : undefined,
       });
     }
+  }
+
+  /** Resolves next FFA Mirror weapon from human votes (ties & 0-vote fallback pick uniformly at random). */
+  private resolveVotedWeapon(): WeaponId | undefined {
+    if (this.world.mode !== 'mirror') return undefined;
+    const pool = this.weaponVoteOptions.length > 0
+      ? this.weaponVoteOptions
+      : pickMirrorWeaponOptions(this.world.mirrorWeapon, 4);
+    const counts = new Map<WeaponId, number>();
+    let maxVotes = 0;
+    for (const wid of this.weaponVotes.values()) {
+      if (!pool.includes(wid)) continue;
+      const next = (counts.get(wid) ?? 0) + 1;
+      counts.set(wid, next);
+      if (next > maxVotes) maxVotes = next;
+    }
+    if (maxVotes === 0) return pick(pool);
+    const tied: WeaponId[] = [];
+    for (const [id, c] of counts) {
+      if (c === maxVotes) tied.push(id);
+    }
+    return pick(tied);
   }
 
   /**
@@ -2586,12 +2731,14 @@ export class Game {
     this.mapVoteActive = false;
     this.nextMatchAt = 0;
     const winner = this.resolveVotedMap();
+    const winnerWeapon = this.resolveVotedWeapon();
     this.mapVoteWinning = winner;
+    if (winnerWeapon) this.weaponVoteWinning = winnerWeapon;
     if (this.netRole === 'host' && this.net.inRoom) {
       this.refreshAndBroadcastMapVotes();
-      this.startOnlineAsHost(false, winner);
+      this.startOnlineAsHost(false, winner, winnerWeapon);
     } else if (this.netRole === 'offline') {
-      this.startMatch(false, winner);
+      this.startMatch(false, winner, winnerWeapon);
     } else {
       this.toLobby();
     }
@@ -3208,16 +3355,11 @@ export class Game {
           e.id === this.localId
         ) {
           const wName = WEAPONS[e.weaponId].name.toUpperCase();
-          if (e.delta > 0) {
-            this.audio.gunTierUp();
-            if (e.tier >= e.total - 1) {
-              this.hud.pushCallout('FINAL TIER', `TIER ${e.total}/${e.total} • ${wName}`, '#facc15');
-            } else {
-              this.hud.announceNuke(`⬆ TIER ${e.tier + 1}/${e.total} • ${wName}`, false);
-            }
+          this.audio.gunTierUp();
+          if (e.tier >= e.total - 1) {
+            this.hud.pushCallout('FINAL TIER', `TIER ${e.total}/${e.total} • ${wName}`, '#facc15');
           } else {
-            this.audio.gunTierDown();
-            this.hud.pushCallout('DEMOTED', `TIER ${e.tier + 1}/${e.total} • ${wName}`, '#f87171');
+            this.hud.announceNuke(`⬆ TIER ${e.tier + 1}/${e.total} • ${wName}`, false);
           }
         }
         break;

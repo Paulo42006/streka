@@ -8,7 +8,7 @@ export interface Vec2 {
 
 /** 0 = no team (FFA), 1 = Red, 2 = Blue */
 export type TeamId = 0 | 1 | 2;
-export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf' | 'gungame';
+export type GameMode = 'tdm' | 'ffa' | 'lms' | 'ctf' | 'gungame' | 'mirror';
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
 export type MatchDuration = 60 | 90 | 120;
 export type MapId =
@@ -155,7 +155,7 @@ export type GameEvent =
   | { type: 'turretdeploy'; ownerId: number; x: number; y: number }
   | { type: 'turretshot'; ownerId: number; x: number; y: number; angle: number; toX: number; toY: number }
   | { type: 'turretdestroy'; x: number; y: number }
-  | { type: 'gungame'; id: number; tier: number; total: number; delta: 1 | -1; weaponId: WeaponId }
+  | { type: 'gungame'; id: number; tier: number; total: number; delta: 1; weaponId: WeaponId }
   | {
       type: 'flag';
       action: 'pickup' | 'capture' | 'drop' | 'return';
@@ -178,6 +178,7 @@ export const MODE_INFO: Record<GameMode, { name: string; short: string; desc: st
   tdm: { name: 'Team Deathmatch', short: 'TDM', desc: 'Red vs Blue. Most team kills wins.' },
   ctf: { name: 'Capture the Flag', short: 'CTF', desc: 'Steal the enemy flag & return it to base.' },
   ffa: { name: 'Deathmatch', short: 'DM', desc: 'Free-for-all. Top fragger takes the round.' },
+  mirror: { name: 'FFA Mirror', short: 'MIRROR', desc: 'Same weapon for everyone • Health/Shield only • Vote next weapon' },
   lms: { name: 'Last Man Standing', short: 'LMS', desc: 'One life. Be the last one breathing.' },
   gungame: { name: 'Gun Game', short: 'GUNGAME', desc: '12-tier weapon ladder. 1 kill = upgrade. Knife finishes!' },
 };

@@ -380,7 +380,7 @@ export class Menu {
     const muted = p.data.muted;
     const xpPct = Math.min(100, Math.round((p.xp / Math.max(1, p.xpNeeded)) * 100));
 
-    const modeButtons = (['tdm', 'ctf', 'ffa', 'lms', 'gungame'] as GameMode[])
+    const modeButtons = (['tdm', 'ctf', 'ffa', 'mirror', 'lms', 'gungame'] as GameMode[])
       .map((m) => {
         const info = MODE_INFO[m];
         return `<button class="mode-btn ${mode === m ? 'active' : ''}" data-mode="${m}">
@@ -2004,7 +2004,7 @@ export class Menu {
     const allReady = nonHost.every((m) => m.ready);
     const maxP = room.maxPlayers || 8;
 
-    const modeOpts = (['tdm', 'ctf', 'ffa', 'lms', 'gungame'] as GameMode[])
+    const modeOpts = (['tdm', 'ctf', 'ffa', 'mirror', 'lms', 'gungame'] as GameMode[])
       .map((m) => `<option value="${m}" ${room.mode === m ? 'selected' : ''}>${MODE_INFO[m].name}</option>`)
       .join('');
     const mapPool = room.mode === 'ctf' ? MAP_LIST.filter((m) => m.id !== 'sandbox') : MAP_LIST;
@@ -2101,7 +2101,7 @@ export class Menu {
                 : ''
             }
             <label style="${isHost ? 'margin-left:auto;' : ''}">Your Kit
-              <select id="wrKitSel" class="dev-select" ${room.mode === 'gungame' ? 'disabled title="Weapons follow the Gun Game ladder"' : ''}>${myKitOpts}</select>
+              <select id="wrKitSel" class="dev-select" ${room.mode === 'gungame' ? 'disabled title="Weapons follow the Gun Game ladder"' : room.mode === 'mirror' ? 'disabled title="Everyone spawns with the same mirrored weapon"' : ''}>${myKitOpts}</select>
             </label>
           </div>
 

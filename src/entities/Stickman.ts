@@ -167,6 +167,7 @@ export class Stickman implements Body {
   hasNuke = false;
   gunGame = false;
   gunTier = 0;
+  mirrorWeapon: WeaponId | null = null;
   carryingFlag: 0 | 1 | 2 = 0;
   /** Remaining Flamethrower burn DoT duration (sec), tick timer, and attacker ID. */
   burnT = 0;
@@ -273,9 +274,34 @@ export class Stickman implements Body {
 
   get moveSpeedMult(): number {
     const base = this.isHoldingGrenade ? 1.08 : this.weapon.def.moveMult;
-    const kitBonus = this.gunGame ? 1 : (this.kit.speedBonus ?? 1);
+    const kitBonus = this.gunGame || this.mirrorWeapon !== null ? 1 : (this.kit.speedBonus ?? 1);
     const flagPenalty = this.carryingFlag !== 0 ? 0.9 : 1;
     return base * kitBonus * flagPenalty;
+  }
+
+  /** Equips the single mirrored weapon for FFA Mirror, stripping secondary/gadgets/shield for pure gunplay. */
+  applyMirrorWeapon(wid: WeaponId): void {
+    this.mirrorWeapon = wid;
+    this.shield = 0;
+    this.grenades = 0;
+    this.smokeGrenades = 0;
+    this.hasNuke = false;
+    this.hasJetpack = false;
+    this.jetpacking = false;
+    this.hasTurret = false;
+    this.bloom = 0;
+    if (wid === 'knife') {
+      this.hasPrimary = false;
+      this.hasKnife = true;
+      this.weapons = [new WeaponState('knife'), new WeaponState('knife'), new WeaponState('knife')];
+      this.slot = 2;
+    } else {
+      this.hasPrimary = true;
+      this.hasKnife = false;
+      this.weapons = [new WeaponState(wid), new WeaponState(wid), new WeaponState('knife')];
+      this.slot = 0;
+    }
+    this.switchT = 0.14;
   }
 
   /** Equips the exact Gun Game ladder weapon for `tier` (0..GUN_GAME_LADDER.length-1), stripping grenades/shield/nukes. */
@@ -336,8 +362,8 @@ export class Stickman implements Body {
     this.hasPrimary = true;
     this.hasKnife = true;
     this.hasTurret = false;
-    this.grenades = this.gunGame ? 0 : (this.kit.startFrags ?? 1);
-    this.smokeGrenades = this.gunGame ? 0 : (this.kit.startSmokes ?? 1);
+    this.grenades = this.gunGame || this.mirrorWeapon !== null ? 0 : (this.kit.startFrags ?? 1);
+    this.smokeGrenades = this.gunGame || this.mirrorWeapon !== null ? 0 : (this.kit.startSmokes ?? 1);
     this.killStreak = 0;
     this.carryingFlag = 0;
     this.burnT = 0;
@@ -358,6 +384,8 @@ export class Stickman implements Body {
     if (this.gunGame) {
       this.shield = 0;
       this.applyGunGameTier(this.gunTier, false);
+    } else if (this.mirrorWeapon !== null) {
+      this.applyMirrorWeapon(this.mirrorWeapon);
     } else {
       this.weapons = [new WeaponState(this.kit.primary), new WeaponState(this.kit.secondary), new WeaponState('knife')];
     }
@@ -622,7 +650,7 @@ export class Stickman implements Body {
           this.h = STAND_H;
         }
 
-        const crouchMult = this.kit.crouchSpeedBonus ?? 1;
+        const crouchMult = this.gunGame || this.mirrorWeapon !== null ? 1 : (this.kit.crouchSpeedBonus ?? 1);
         const adsMove = this.aiming && this.grounded && !this.crouching ? ADS_MOVE_MULT : 1;
         const speed = (this.crouching ? CROUCH_SPEED * crouchMult : RUN_SPEED * adsMove) * this.moveSpeedMult;
         // Briefly dampen air-control BACK toward the kicked wall so the wall-jump arc clears cleanly
@@ -749,10 +777,13 @@ export class Stickman implements Body {
     if (this.isHoldingGrenade) return;
     const w = this.weapon;
     if (w.reloading) {
-      const reloadRate = 1 / (this.kit.reloadMult ?? 1);
+      const reloadRate = this.mirrorWeapon !== null ? 1 : 1 / (this.kit.reloadMult ?? 1);
       w.reloadT -= dt * reloadRate;
       if (w.reloadT <= 0) {
         w.finishReload();
+        if (this.mirrorWeapon !== null && !w.isMelee) {
+          w.reserve = w.def.reserve;
+        }
         emit({ type: 'reload', id: this.id });
       }
     }
