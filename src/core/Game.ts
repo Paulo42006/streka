@@ -55,8 +55,8 @@ type AppState = 'menu' | 'playing' | 'paused';
 type NetRole = 'offline' | 'host' | 'client';
 
 const FIXED_DT = 1 / 60;
-/** Host snapshot broadcast rate (24 Hz ≈ 41.7 ms) — light on Render relay while keeping interpolation smooth. */
-const HOST_SNAPSHOT_HZ = 24;
+/** Host snapshot broadcast rate (30 Hz ≈ 33.3 ms) — crisp over WebRTC P2P while matching server relay cap. */
+const HOST_SNAPSHOT_HZ = 30;
 /** Max upstream non-host continuous input send rate when aim/held keys are changing. */
 const CLIENT_INPUT_HZ = 45;
 /**
@@ -115,11 +115,13 @@ function mergeCommandEdges(dst: PlayerCommand, src: PlayerCommand): void {
   dst.deployTurret = dst.deployTurret || src.deployTurret;
   dst.callNuke = dst.callNuke || src.callNuke;
   if (src.switchSlot >= 0) dst.switchSlot = src.switchSlot;
+  if (src.clientNonce && src.clientNonce > 0) dst.clientNonce = src.clientNonce;
 }
 
 function stripCommandEdges(c: PlayerCommand): PlayerCommand {
   return {
     ...c,
+    clientNonce: undefined,
     jump: false,
     dropDown: false,
     upPressed: false,
@@ -155,6 +157,7 @@ export class Game {
   private netInputTimer = 0;
   private netIdleTimer = 0;
   private clientInputSeq = 0;
+  private clientActionNonce = 0;
   private lastSentCmd: PlayerCommand | null = null;
   private clientEdges: PlayerCommand = emptyCommand();
   private clientFirstSnap = true;
@@ -524,7 +527,7 @@ export class Game {
             ) {
               continue;
             }
-            this.handleEvent(e);
+            this.handleEvent(e, true);
           }
         }
       },
@@ -1409,6 +1412,7 @@ export class Game {
     this.netRole = 'client';
     this.clientFirstSnap = true;
     this.clientInputSeq = 0;
+    this.clientActionNonce = 0;
     this.clientEdges = emptyCommand();
     this.lastSentCmd = null;
     this.netInputTimer = 0;
@@ -1945,6 +1949,16 @@ export class Game {
         cmd = this.sampleLocalCommand(local, dt);
         cmd.seq = ++this.clientInputSeq;
 
+        // Attach a shared correlation nonce when throwing grenades or knives so the local predicted twin
+        // matches and promotes seamlessly to the host's authoritative entity without duplication.
+        const isThrowAction =
+          cmd.throwKnife ||
+          cmd.throwGrenade ||
+          (local.isHoldingGrenade && cmd.firePressed);
+        if (isThrowAction) {
+          cmd.clientNonce = ++this.clientActionNonce;
+        }
+
         // Latch edge-triggered actions until sent over the wire
         const ce = this.clientEdges;
         mergeCommandEdges(ce, cmd);
@@ -1961,6 +1975,7 @@ export class Game {
           ce.throwKnife ||
           ce.throwGrenade ||
           ce.dropWeapon ||
+          ce.deployTurret ||
           ce.callNuke;
 
         const prev = this.lastSentCmd;
@@ -1970,6 +1985,7 @@ export class Game {
           prev.up !== cmd.up ||
           prev.down !== cmd.down ||
           prev.fire !== cmd.fire ||
+          prev.ads !== cmd.ads ||
           prev.jumpHeld !== cmd.jumpHeld ||
           prev.spaceHeld !== cmd.spaceHeld;
         const activeBody =
@@ -1997,8 +2013,10 @@ export class Game {
             seq: cmd.seq,
             rttMs: this.net.activePingMs,
             viewTime: this.remoteInterp.getViewTime(),
+            clientNonce: ce.clientNonce,
             aimX: Math.round(cmd.aimX * 10) / 10,
             aimY: Math.round(cmd.aimY * 10) / 10,
+            ads: cmd.ads,
             jump: ce.jump,
             dropDown: ce.dropDown,
             upPressed: ce.upPressed,
@@ -2010,6 +2028,7 @@ export class Game {
             throwKnife: ce.throwKnife,
             throwGrenade: ce.throwGrenade,
             dropWeapon: ce.dropWeapon,
+            deployTurret: ce.deployTurret,
             callNuke: ce.callNuke,
           };
           this.lastSentCmd = out;
@@ -2867,10 +2886,11 @@ export class Game {
     const events = this.world.events;
     if (!events.length) return;
     this.world.events = [];
-    for (const e of events) this.handleEvent(e);
+    const authoritative = this.netRole !== 'client';
+    for (const e of events) this.handleEvent(e, authoritative);
   }
 
-  private handleEvent(e: GameEvent): void {
+  private handleEvent(e: GameEvent, authoritative = true): void {
     switch (e.type) {
       case 'shot': {
         const def = WEAPONS[e.weaponId];
@@ -3262,30 +3282,41 @@ export class Game {
         break;
       }
       case 'cratebreak': {
-        const { vol, pan } = this.panAndVol(e.x, e.y);
-        if (e.blue) {
-          this.particles.blueCrateShatter(e.x, e.y);
-          this.audio.metalCrateBreak(vol, pan);
-        } else {
-          this.particles.woodSplinters(e.x, e.y);
-          this.audio.woodBreak(vol, pan);
-          if (
-            this.state === 'playing' &&
-            this.isActiveLocalPlayer &&
-            !this.endedHandled &&
-            this.world.match.phase === 'live' &&
-            e.byPlayerId === this.localId
-          ) {
-            this.advanceMission('crates_broken', 1);
+        const alreadyPredicted =
+          authoritative && this.netRole === 'client' && this.world.consumeDedupCrateBreak(e.crateId);
+        if (!alreadyPredicted) {
+          const { vol, pan } = this.panAndVol(e.x, e.y);
+          if (e.blue) {
+            this.particles.blueCrateShatter(e.x, e.y);
+            this.audio.metalCrateBreak(vol, pan);
+          } else {
+            this.particles.woodSplinters(e.x, e.y);
+            this.audio.woodBreak(vol, pan);
           }
+        }
+        if (
+          authoritative &&
+          !e.blue &&
+          this.state === 'playing' &&
+          this.isActiveLocalPlayer &&
+          !this.endedHandled &&
+          this.world.match.phase === 'live' &&
+          e.byPlayerId === this.localId
+        ) {
+          this.advanceMission('crates_broken', 1);
         }
         break;
       }
       case 'balloonpop': {
-        this.particles.balloonPop(e.x, e.y);
-        const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.audio.balloonPop(vol, pan);
+        const alreadyPredicted =
+          authoritative && this.netRole === 'client' && this.world.consumeDedupBalloonPop(e.airdropId);
+        if (!alreadyPredicted) {
+          this.particles.balloonPop(e.x, e.y);
+          const { vol, pan } = this.panAndVol(e.x, e.y);
+          this.audio.balloonPop(vol, pan);
+        }
         if (
+          authoritative &&
           this.state === 'playing' &&
           this.isActiveLocalPlayer &&
           !this.endedHandled &&
@@ -3298,17 +3329,23 @@ export class Game {
       }
       case 'pickup': {
         if (e.id === this.localId) {
-          this.pickupXp += XP_PICKUP;
-          this.particles.text(e.x, e.y, e.label, e.color, true);
-          this.audio.coin();
-          if (
-            this.state === 'playing' &&
-            this.isActiveLocalPlayer &&
-            !this.endedHandled &&
-            this.world.match.phase === 'live' &&
-            (e.label.includes('HP') || e.label.includes('SHIELD'))
-          ) {
-            this.advanceMission('pickups_heal_shield', 1);
+          const alreadyPredicted =
+            authoritative && this.netRole === 'client' && this.world.consumeDedupPickup(e.pickupId);
+          if (!alreadyPredicted) {
+            this.particles.text(e.x, e.y, e.label, e.color, true);
+            this.audio.coin();
+          }
+          if (authoritative) {
+            this.pickupXp += XP_PICKUP;
+            if (
+              this.state === 'playing' &&
+              this.isActiveLocalPlayer &&
+              !this.endedHandled &&
+              this.world.match.phase === 'live' &&
+              (e.label.includes('HP') || e.label.includes('SHIELD'))
+            ) {
+              this.advanceMission('pickups_heal_shield', 1);
+            }
           }
         }
         break;
@@ -3375,11 +3412,15 @@ export class Game {
         break;
       }
       case 'turretdeploy': {
-        const owner = this.world.get(e.ownerId);
-        owner?.triggerDeployAnim();
-        const { vol, pan } = this.panAndVol(e.x, e.y);
-        this.audio.turretDeploy(vol, pan);
-        this.particles.turretDeployFX(e.x, e.y);
+        const alreadyPredicted =
+          authoritative && this.netRole === 'client' && e.ownerId === this.localId && this.world.consumeDedupTurretDeploy();
+        if (!alreadyPredicted) {
+          const owner = this.world.get(e.ownerId);
+          owner?.triggerDeployAnim();
+          const { vol, pan } = this.panAndVol(e.x, e.y);
+          this.audio.turretDeploy(vol, pan);
+          this.particles.turretDeployFX(e.x, e.y);
+        }
         break;
       }
       case 'turretshot': {
@@ -3505,6 +3546,9 @@ export class Game {
           tr.ownerId === this.localId ||
           Boolean(localTurretRef && (this.world.mode === 'tdm' || this.world.mode === 'ctf') && tr.team === localTurretRef.team);
         drawSentryTurret(ctx, tr, t, friendly);
+      }
+      if (this.world.pendingTurretPreview) {
+        drawSentryTurret(ctx, this.world.pendingTurretPreview, t, true, true);
       }
       for (const pk of this.world.pickups) {
         if (pk.x < vl || pk.x > vr || pk.y < vt || pk.y > vb) continue;

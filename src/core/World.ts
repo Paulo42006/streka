@@ -86,12 +86,14 @@ interface HitboxHistoryFrame {
 const RECONCILE_DEADZONE_PX = 6;
 const RECONCILE_HARDSNAP_PX = 120;
 const MAX_INPUT_HISTORY = 120;
-/** ~300 ms hitbox ring buffer at 60 Hz for host-side lag compensation (>250 ms history). */
-const MAX_HITBOX_HISTORY = 18;
-/** Matches client EntityInterpBuffer interpolation delay (85 ms) for fallback rewind calculation. */
-const REMOTE_INTERP_DELAY_SEC = 0.085;
-/** Strict upper bound on lag-compensation rewind (180 ms) to prevent high-ping behind-cover hits. */
-const MAX_LAG_COMP_SEC = 0.18;
+/** ~366 ms hitbox ring buffer at 60 Hz for host-side lag compensation (>300 ms history). */
+const MAX_HITBOX_HISTORY = 22;
+/** Matches default adaptive EntityInterpBuffer delay (65 ms) for fallback rewind calculation. */
+const REMOTE_INTERP_DELAY_SEC = 0.065;
+/** Strict upper bound on lag-compensation rewind (220 ms) so 100–160 ms RTT shots register cleanly without behind-cover abuse. */
+const MAX_LAG_COMP_SEC = 0.22;
+/** Optimistic client action confirmation window (450 ms) before cleanly reconciling/restoring rejected state. */
+const PENDING_ACTION_TTL_SEC = 0.45;
 const NOOP_EMIT = (_e: GameEvent): void => {};
 /** Shared ballistic physics & bounce rules for hand-thrown Frag grenades and `gl` 40mm grenades. */
 const GRENADE_GRAVITY = 920;
@@ -183,6 +185,40 @@ export class World {
   localVisualOffY = 0;
   /** UTC epoch ms when the next online match starts (synced in snapshots for tab-safe countdowns). */
   nextMatchAt = 0;
+  /** Non-host translucent preview of a locally deploying Sentry Turret until host confirms (or TTL expires). */
+  pendingTurretPreview: SentryTurret | null = null;
+  private pendingTurretUntil = 0;
+  private pendingTurretBaselineIds = new Set<number>();
+
+  // Non-host stale-snapshot guards (seq + TTL) so 100–160 ms old snapshots never flicker weapons/inventory backward
+  private pendingSlotSeq = 0;
+  private pendingSlotUntil = 0;
+  private pendingReloadSeq = 0;
+  private pendingReloadUntil = 0;
+  private pendingFireSeq = 0;
+  private pendingFireUntil = 0;
+  private pendingInvSeq = 0;
+  private pendingInvUntil = 0;
+  private pendingHealUntil = 0;
+  private pendingShieldUntil = 0;
+
+  // Non-host optimistic world interaction maps (short confirmation TTL -> clean confirm or rejection restore)
+  private pendingPickups = new Map<number, number>();
+  private pendingKnifePickups = new Map<number, number>();
+  private pendingCrateDmg = new Map<number, { hp: number; until: number }>();
+  private pendingBrokenCrates = new Map<number, number>();
+  private pendingBalloonPops = new Map<number, number>();
+  private pendingAirdropDmg = new Map<number, { hp: number; until: number }>();
+  private pendingBrokenAirdrops = new Map<number, number>();
+  private localThrowNonce = 0;
+
+  // Deduplication windows (ms wall-clock) so echoed host FX/SFX never double-play after 0 ms local feedback
+  private dedupPickups = new Map<number, number>();
+  private dedupCrateBreaks = new Map<number, number>();
+  private dedupBalloonPops = new Map<number, number>();
+  private dedupTurretDeployUntil = 0;
+  private dedupLocalPickupUntil = 0;
+
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
   constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120) {
@@ -425,6 +461,76 @@ export class World {
     this.highestAckSeq = 0;
     this.localVisualOffX = 0;
     this.localVisualOffY = 0;
+    this.pendingTurretPreview = null;
+    this.pendingTurretUntil = 0;
+    this.pendingTurretBaselineIds.clear();
+    this.pendingSlotSeq = 0;
+    this.pendingSlotUntil = 0;
+    this.pendingReloadSeq = 0;
+    this.pendingReloadUntil = 0;
+    this.pendingFireSeq = 0;
+    this.pendingFireUntil = 0;
+    this.pendingInvSeq = 0;
+    this.pendingInvUntil = 0;
+    this.pendingHealUntil = 0;
+    this.pendingShieldUntil = 0;
+    this.pendingPickups.clear();
+    this.pendingKnifePickups.clear();
+    this.pendingCrateDmg.clear();
+    this.pendingBrokenCrates.clear();
+    this.pendingBalloonPops.clear();
+    this.pendingAirdropDmg.clear();
+    this.pendingBrokenAirdrops.clear();
+    this.localThrowNonce = 0;
+    this.dedupPickups.clear();
+    this.dedupCrateBreaks.clear();
+    this.dedupBalloonPops.clear();
+    this.dedupTurretDeployUntil = 0;
+    this.dedupLocalPickupUntil = 0;
+  }
+
+  /** Returns true (and consumes) if the local client already played 0 ms FX/audio for this pickup. */
+  consumeDedupPickup(pickupId?: number): boolean {
+    const now = performance.now();
+    if (typeof pickupId === 'number' && pickupId > 0) {
+      const exp = this.dedupPickups.get(pickupId);
+      if (exp !== undefined) {
+        this.dedupPickups.delete(pickupId);
+        return now <= exp;
+      }
+    }
+    if (now <= this.dedupLocalPickupUntil) {
+      this.dedupLocalPickupUntil = 0;
+      return true;
+    }
+    return false;
+  }
+
+  /** Returns true (and consumes) if the local client already played 0 ms break FX/audio for this crate/airdrop. */
+  consumeDedupCrateBreak(crateId?: number): boolean {
+    if (typeof crateId !== 'number' || crateId <= 0) return false;
+    const exp = this.dedupCrateBreaks.get(crateId);
+    if (exp === undefined) return false;
+    this.dedupCrateBreaks.delete(crateId);
+    return performance.now() <= exp;
+  }
+
+  /** Returns true (and consumes) if the local client already played 0 ms pop FX/audio for this airdrop balloon. */
+  consumeDedupBalloonPop(airdropId?: number): boolean {
+    if (typeof airdropId !== 'number' || airdropId <= 0) return false;
+    const exp = this.dedupBalloonPops.get(airdropId);
+    if (exp === undefined) return false;
+    this.dedupBalloonPops.delete(airdropId);
+    return performance.now() <= exp;
+  }
+
+  /** Returns true (and consumes) if the local client already played 0 ms Sentry Turret deploy FX/audio. */
+  consumeDedupTurretDeploy(): boolean {
+    if (performance.now() <= this.dedupTurretDeployUntil) {
+      this.dedupTurretDeployUntil = 0;
+      return true;
+    }
+    return false;
   }
 
   step(dt: number, commands: Map<number, PlayerCommand>): void {
@@ -654,7 +760,10 @@ export class World {
 
       local.update(cmd, dt, this.collisionMap, this.emit);
       local.updateWeapons(dt, this.emit);
-      if (live) this.predictLocalCombat(local, cmd);
+      if (live) {
+        this.predictLocalCombat(local, cmd);
+        this.predictLocalPickups(local, cmd.seq ?? this.highestAckSeq);
+      }
 
       if (rawCmd.seq && rawCmd.seq > 0) {
         if (this.inputHistory.length >= MAX_INPUT_HISTORY) this.inputHistory.shift();
@@ -668,20 +777,317 @@ export class World {
       }
     }
 
-    this.advanceCosmeticProjectiles(dt);
+    // Decay crate/airdrop flashes & advance optimistic falling popped airdrops and predicted throwables smoothly
+    for (const c of this.crates) if (c.flash > 0) c.flash = Math.max(0, c.flash - dt);
+    for (const a of this.airdrops) {
+      if (a.flash > 0) a.flash = Math.max(0, a.flash - dt);
+      if (!a.grounded && !a.balloonAlive && this.pendingBalloonPops.has(a.id)) {
+        a.vy = Math.min(a.vy + GRAVITY * 0.92 * dt, 860);
+        const ny = a.y + a.vy * dt;
+        const hitFloor = pointInSolid(this.activeSolids, a.x, ny, true);
+        if (hitFloor && a.vy >= 0) {
+          a.y = hitFloor.y;
+          a.vy = 0;
+          a.grounded = true;
+        } else {
+          a.y = ny;
+        }
+      }
+    }
+    if (this.pendingTurretPreview && this.time >= this.pendingTurretUntil) {
+      this.pendingTurretPreview = null;
+    }
+
+    this.advanceCosmeticProjectiles(dt, local?.id ?? -1);
+    this.advancePredictedThrowables(dt);
+  }
+
+  private markSlotGuard(seq: number): void {
+    if (seq > this.pendingSlotSeq) this.pendingSlotSeq = seq;
+    this.pendingSlotUntil = this.time + PENDING_ACTION_TTL_SEC;
+  }
+
+  private markInvGuard(seq: number): void {
+    if (seq > this.pendingInvSeq) this.pendingInvSeq = seq;
+    this.pendingInvUntil = this.time + PENDING_ACTION_TTL_SEC;
+  }
+
+  /** Optimistic 0 ms pickup feedback on non-host clients (deduplicated against host event, auto-reverted if rejected). */
+  private predictLocalPickups(p: Stickman, seq: number): void {
+    const nowWall = performance.now();
+    for (let i = this.pickups.length - 1; i >= 0; i--) {
+      const pk = this.pickups[i];
+      if (pk.damaged || this.pendingPickups.has(pk.id)) continue;
+      if (pk.pickupCd > 0 && pk.dropOwnerId === p.id) continue;
+      if (Math.hypot(p.x - pk.x, p.y - 24 - (pk.y - 10)) >= 32) continue;
+
+      let applied = false;
+      let label = '';
+      let color = '#f5b942';
+
+      switch (pk.kind) {
+        case 'jetpack':
+          if (!p.hasJetpack) {
+            p.hasJetpack = true;
+            applied = true;
+            label = 'JETPACK EQUIPPED!';
+            color = '#22d3ee';
+          }
+          break;
+        case 'medkit':
+          if (p.hp < p.maxHp || p.burnT > 0) {
+            p.hp = p.maxHp;
+            p.burnT = 0;
+            this.pendingHealUntil = this.time + PENDING_ACTION_TTL_SEC;
+            applied = true;
+            label = '+FULL HP';
+            color = '#4ade80';
+          }
+          break;
+        case 'shield':
+          if (p.shield < p.maxShield) {
+            p.shield = Math.min(p.maxShield, p.shield + 50);
+            this.pendingShieldUntil = this.time + PENDING_ACTION_TTL_SEC;
+            applied = true;
+            label = '+50 SHIELD';
+            color = '#38bdf8';
+          }
+          break;
+        case 'turret':
+          if (this.mode !== 'gungame' && !p.hasTurret) {
+            p.hasTurret = true;
+            applied = true;
+            label = 'SENTRY TURRET READY [E]';
+            color = '#f59e0b';
+          }
+          break;
+        case 'ammo':
+          for (const w of p.weapons) {
+            if (!w.isMelee && !w.def.powerWeapon) {
+              w.ammo = w.def.mag;
+              w.reserve = w.def.reserve;
+            }
+          }
+          applied = true;
+          label = '+AMMO FULL';
+          color = '#f5b942';
+          break;
+        case 'grenade':
+          if (p.grenades < 3 || p.smokeGrenades < 3) {
+            p.grenades = Math.min(3, p.grenades + 1);
+            p.smokeGrenades = Math.min(3, p.smokeGrenades + 1);
+            applied = true;
+            label = '+1 FRAG & SMOKE [4/5]';
+            color = '#fb923c';
+          }
+          break;
+        case 'rare_weapon': {
+          const wid = pk.weaponId ?? 'sniper';
+          const isPower = isPowerWeapon(wid);
+          if (isPower && typeof pk.weaponAmmo === 'number' && pk.weaponAmmo <= 0) break;
+          const curPrimary = p.weapons[0];
+          if (
+            p.hasPrimary &&
+            curPrimary.def.id === wid &&
+            (!isPower || curPrimary.ammo >= (pk.weaponAmmo ?? WEAPONS[wid].mag))
+          ) {
+            break;
+          }
+          const nextW = new WeaponState(wid);
+          if (typeof pk.weaponAmmo === 'number') {
+            nextW.ammo = clamp(Math.round(pk.weaponAmmo), 0, nextW.def.mag);
+          }
+          p.weapons[0] = nextW;
+          p.hasPrimary = true;
+          p.slot = 0;
+          p.switchT = 0.2;
+          this.markSlotGuard(seq);
+          applied = true;
+          label = `${WEAPONS[wid].name.toUpperCase()}!`;
+          color = isPower ? '#fb923c' : '#ffd166';
+          break;
+        }
+      }
+
+      if (applied) {
+        this.markInvGuard(seq);
+        this.pendingPickups.set(pk.id, this.time + PENDING_ACTION_TTL_SEC);
+        this.dedupPickups.set(pk.id, nowWall + 950);
+        this.pickups.splice(i, 1);
+        this.emit({ type: 'pickup', id: p.id, label, color, x: p.x, y: p.y - 56, pickupId: pk.id });
+        break;
+      }
+    }
+
+    // Optimistic thrown knife recovery when walking over a grounded/stuck knife
+    if (!p.hasKnife) {
+      for (let i = this.knives.length - 1; i >= 0; i--) {
+        const k = this.knives[i];
+        if (k.predicted || this.pendingKnifePickups.has(k.id)) continue;
+        if (k.state !== 'stuck_world' && k.state !== 'dropped') continue;
+        if (Math.hypot(p.x - k.x, p.y - 24 - k.y) < 32) {
+          p.hasKnife = true;
+          this.markInvGuard(seq);
+          this.pendingKnifePickups.set(k.id, this.time + PENDING_ACTION_TTL_SEC);
+          this.dedupLocalPickupUntil = nowWall + 950;
+          this.knives.splice(i, 1);
+          this.emit({ type: 'pickup', id: p.id, label: 'KNIFE RECOVERED', color: '#ffe082', x: p.x, y: p.y - 52 });
+          break;
+        }
+      }
+    }
+  }
+
+  /** Steps client-predicted grenades & thrown knives locally (visual only — detonation & damage stay host-authoritative). */
+  private advancePredictedThrowables(dt: number): void {
+    const solids = this.activeSolids;
+
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i];
+      if (!g.predicted) continue;
+      g.age += dt;
+      g.fuse -= dt;
+      // Expire predicted visual grenade if host rejected or it outlived its confirmation/fuse window
+      if (g.age > 2.4 || g.fuse < -0.55) {
+        this.grenades.splice(i, 1);
+        continue;
+      }
+      if (g.fuse <= 0) continue; // Hold quietly at impact point waiting for host detonation event
+      g.vy = Math.min(g.vy + GRENADE_GRAVITY * dt, 1100);
+      const x0 = g.x;
+      const y0 = g.y;
+      const x1 = x0 + g.vx * dt;
+      const y1 = y0 + g.vy * dt;
+      const wall = raycast(solids, x0, y0, x1, y1);
+      if (wall) {
+        const hx = x0 + (x1 - x0) * wall.t;
+        const hy = y0 + (y1 - y0) * wall.t;
+        if (g.kind === 'smoke') {
+          const dot = g.vx * wall.nx + g.vy * wall.ny;
+          g.vx = (g.vx - 2 * dot * wall.nx) * 0.42;
+          g.vy = (g.vy - 2 * dot * wall.ny) * 0.32;
+          g.x = hx + wall.nx * 3;
+          g.y = hy + wall.ny * 3;
+          g.fuse = Math.min(g.fuse, 0.25);
+        } else if (g.bounces < GRENADE_MAX_BOUNCES) {
+          g.bounces++;
+          const dot = g.vx * wall.nx + g.vy * wall.ny;
+          g.vx = (g.vx - 2 * dot * wall.nx) * GRENADE_BOUNCE_VX;
+          g.vy = (g.vy - 2 * dot * wall.ny) * GRENADE_BOUNCE_VY;
+          g.x = hx + wall.nx * 3;
+          g.y = hy + wall.ny * 3;
+          this.emit({ type: 'impact', x: hx, y: hy, nx: wall.nx, ny: wall.ny, fromX: hx, fromY: hy, weaponId: 'gl', shooterId: g.ownerId });
+        } else {
+          // Second contact: stop at detonation point and wait for authoritative host explosion (zero fake blasts)
+          g.x = hx + wall.nx * 4;
+          g.y = hy + wall.ny * 4;
+          g.vx = 0;
+          g.vy = 0;
+          g.fuse = 0;
+        }
+      } else {
+        g.x = x1;
+        g.y = y1;
+      }
+      g.rot += g.vx * dt * 0.05;
+    }
+
+    for (let i = this.knives.length - 1; i >= 0; i--) {
+      const k = this.knives[i];
+      if (!k.predicted) continue;
+      k.life -= dt;
+      if (k.life <= 0) {
+        this.knives.splice(i, 1);
+        continue;
+      }
+      if (k.state === 'flying') {
+        const x0 = k.x;
+        const y0 = k.y;
+        k.vy += 460 * dt;
+        const x1 = x0 + k.vx * dt;
+        const y1 = y0 + k.vy * dt;
+        k.rot += (k.vx >= 0 ? 1 : -1) * 26 * dt;
+        const wall = raycast(solids, x0, y0, x1, y1);
+        if (wall) {
+          const sp = Math.hypot(k.vx, k.vy) || 1;
+          k.x = x0 + (x1 - x0) * wall.t;
+          k.y = y0 + (y1 - y0) * wall.t;
+          k.rot = Math.atan2(k.vy / sp, k.vx / sp);
+          k.state = 'stuck_world';
+          k.vx = 0;
+          k.vy = 0;
+        } else {
+          k.x = x1;
+          k.y = y1;
+        }
+      }
+    }
   }
 
   private predictLocalCombat(p: Stickman, cmd: PlayerCommand): void {
     const isGunGame = this.mode === 'gungame';
+    const seq = cmd.seq ?? this.highestAckSeq;
+
     if (!isGunGame && cmd.callNuke && p.hasNuke) {
       p.hasNuke = false;
       p.killStreak = 0;
+      this.markInvGuard(seq);
+    }
+
+    // Optimistic Sentry Turret deployment: immediate sound + translucent "DEPLOYING..." preview until host confirms
+    if (!isGunGame && cmd.deployTurret && p.hasTurret && !p.rolling && !p.onLadder && p.onWall === 0) {
+      const frontX = clamp(p.x + p.facing * 36, 48, this.map.width - 48);
+      let placeX = frontX;
+      let floorY = this.findFloorYBelow(frontX, p.y - 24);
+      if (floorY === null || this.map.isInLava(placeX, floorY)) {
+        placeX = clamp(p.x, 48, this.map.width - 48);
+        floorY = this.findFloorYBelow(placeX, p.y - 24);
+      }
+      if (floorY !== null && !this.map.isInLava(placeX, floorY)) {
+        p.hasTurret = false;
+        this.markInvGuard(seq);
+        this.pendingTurretBaselineIds.clear();
+        for (const tr of this.turrets) {
+          if (tr.ownerId === p.id) this.pendingTurretBaselineIds.add(tr.id);
+        }
+        this.pendingTurretPreview = {
+          id: -(++this.localThrowNonce),
+          ownerId: p.id,
+          team: p.team,
+          x: placeX,
+          y: floorY,
+          aim: p.facing >= 0 ? 0 : Math.PI,
+          hp: TURRET_MAX_HP,
+          maxHp: TURRET_MAX_HP,
+          life: TURRET_LIFETIME,
+          maxLife: TURRET_LIFETIME,
+          targetId: -1,
+          lockT: 0,
+          burstLeft: TURRET_BURST_COUNT,
+          fireCd: 0.2,
+          muzzleT: 0,
+          flash: 0,
+          smokeT: 0,
+          laserEndX: 0,
+          laserEndY: 0,
+          locked: false,
+        };
+        this.pendingTurretUntil = this.time + 0.52;
+        this.dedupTurretDeployUntil = performance.now() + 950;
+        this.dedupLocalPickupUntil = performance.now() + 950;
+        this.emit({ type: 'turretdeploy', ownerId: p.id, x: placeX, y: floorY });
+      }
     }
 
     if (cmd.switchSlot >= 0) {
       if (isGunGame) {
-        if (cmd.switchSlot === 0 && p.hasPrimary) p.switchTo(0, this.emit);
-        else if (cmd.switchSlot === 2 && p.hasKnife) p.switchTo(2, this.emit);
+        if (cmd.switchSlot === 0 && p.hasPrimary) {
+          p.switchTo(0, this.emit);
+          this.markSlotGuard(seq);
+        } else if (cmd.switchSlot === 2 && p.hasKnife) {
+          p.switchTo(2, this.emit);
+          this.markSlotGuard(seq);
+        }
       } else if (cmd.switchSlot === 0 && !p.hasPrimary) {
         // Primary dropped
       } else if (cmd.switchSlot === 2 && !p.hasKnife) {
@@ -692,44 +1098,64 @@ export class World {
         // Out of smoke grenades
       } else {
         p.switchTo(cmd.switchSlot, this.emit);
+        this.markSlotGuard(seq);
       }
     }
 
     if (p.isHoldingGrenade) {
       if (isGunGame || (p.slot === 3 && p.grenades <= 0) || (p.slot === 4 && p.smokeGrenades <= 0) || cmd.cancelGadget) {
         p.switchTo(p.hasPrimary ? 0 : isGunGame ? 2 : 1, this.emit);
+        this.markSlotGuard(seq);
         return;
       }
       if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
-        if (p.slot === 3) p.grenades--;
-        else p.smokeGrenades--;
+        const kind: GrenadeKind = p.slot === 3 ? 'frag' : 'smoke';
+        this.spawnPredictedGrenade(p, kind, cmd.clientNonce || ++this.localThrowNonce);
+        if (kind === 'frag') p.grenades = Math.max(0, p.grenades - 1);
+        else p.smokeGrenades = Math.max(0, p.smokeGrenades - 1);
         p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        this.markInvGuard(seq);
+        this.markSlotGuard(seq);
         this.emit({ type: 'knifethrow', id: p.id });
       }
       return;
     }
 
     if (!isGunGame && cmd.dropWeapon && p.slot === 0 && p.hasPrimary && !p.rolling && !p.holstered) {
+      const oldWid = p.weapons[0].def.id;
       p.hasPrimary = false;
       p.switchTo(1, this.emit);
+      this.markInvGuard(seq);
+      this.markSlotGuard(seq);
+      this.dedupLocalPickupUntil = performance.now() + 950;
+      this.emit({ type: 'pickup', id: p.id, label: `DROPPED ${WEAPONS[oldWid].name.toUpperCase()}`, color: '#cbd5e1', x: p.x, y: p.y - 52 });
       return;
     }
 
     if (isGunGame && !p.weapon.isMelee && p.weapon.reserve <= 0) {
       p.weapon.reserve = p.weapon.def.reserve;
     }
-    if (cmd.reload && p.weapon.startReload()) this.emit({ type: 'reload', id: p.id });
+    if (cmd.reload && p.weapon.startReload()) {
+      if (seq > this.pendingReloadSeq) this.pendingReloadSeq = seq;
+      this.pendingReloadUntil = this.time + PENDING_ACTION_TTL_SEC;
+      this.emit({ type: 'reload', id: p.id });
+    }
     if (cmd.firePressed) p.triggerBuf = 0.15;
 
     if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
+      this.spawnPredictedKnife(p, cmd.clientNonce || ++this.localThrowNonce);
       p.hasKnife = false;
       p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+      this.markInvGuard(seq);
+      this.markSlotGuard(seq);
       this.emit({ type: 'knifethrow', id: p.id });
       return;
     }
 
     if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
-      p.grenades--;
+      this.spawnPredictedGrenade(p, 'frag', cmd.clientNonce || ++this.localThrowNonce);
+      p.grenades = Math.max(0, p.grenades - 1);
+      this.markInvGuard(seq);
       this.emit({ type: 'knifethrow', id: p.id });
       return;
     }
@@ -740,19 +1166,44 @@ export class World {
     if (w.isMelee) {
       if (!p.hasKnife) {
         p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
+        this.markSlotGuard(seq);
         return;
       }
       if ((cmd.firePressed || cmd.fire) && w.cooldown <= 0) {
         w.cooldown = w.def.interval;
         p.slashT = 0;
         this.emit({ type: 'slash', id: p.id });
+        // Optimistic melee crate & blue airdrop hit feedback at 0 ms
+        const sh = p.shoulder();
+        for (const c of this.crates) {
+          if (!c.alive) continue;
+          const cx = Math.max(c.x, Math.min(sh.x, c.x + c.w));
+          const cy = Math.max(c.y, Math.min(sh.y, c.y + c.h));
+          if (Math.hypot(cx - sh.x, cy - sh.y) <= w.def.range + 8) {
+            this.predictDamageCrate(c, 35, p.id);
+          }
+        }
+        for (let i = this.airdrops.length - 1; i >= 0; i--) {
+          const a = this.airdrops[i];
+          const left = a.x - a.w / 2;
+          const top = a.y - a.h;
+          const cx = Math.max(left, Math.min(sh.x, left + a.w));
+          const cy = Math.max(top, Math.min(sh.y, top + a.h));
+          if (Math.hypot(cx - sh.x, cy - sh.y) <= w.def.range + 8) {
+            this.predictDamageAirdrop(a, 40);
+          }
+        }
       }
       return;
     }
     if (w.reloading) return;
     if (w.ammo <= 0) {
       if (cmd.firePressed) this.emit({ type: 'dryfire', id: p.id });
-      if (w.startReload()) this.emit({ type: 'reload', id: p.id });
+      if (w.startReload()) {
+        if (seq > this.pendingReloadSeq) this.pendingReloadSeq = seq;
+        this.pendingReloadUntil = this.time + PENDING_ACTION_TTL_SEC;
+        this.emit({ type: 'reload', id: p.id });
+      }
       return;
     }
     const trigger = w.def.auto ? cmd.fire : p.triggerBuf > 0;
@@ -762,6 +1213,8 @@ export class World {
       w.ammo--;
       w.cooldown = d.interval;
       p.spawnProtect = 0;
+      if (seq > this.pendingFireSeq) this.pendingFireSeq = seq;
+      this.pendingFireUntil = this.time + PENDING_ACTION_TTL_SEC;
       const sh = p.shoulder();
       const spread = computeWeaponSpread(p);
       for (let i = 0; i < d.pellets; i++) {
@@ -770,16 +1223,118 @@ export class World {
       }
       p.bloom = Math.min(d.maxBloom, p.bloom + computeShotBloomStep(p));
       p.recoil = computeShotRecoil(p);
+      if (d.id === 'rpg') {
+        p.vx -= Math.cos(p.aim) * 145;
+        p.vy -= Math.sin(p.aim) * 85;
+      }
       const m = p.muzzle();
       this.emit({ type: 'shot', shooterId: p.id, weaponId: d.id, x: m.x, y: m.y, angle: p.aim });
-      if (w.ammo === 0 && !d.powerWeapon && w.startReload()) this.emit({ type: 'reload', id: p.id });
+      if (w.ammo === 0 && !d.powerWeapon && w.startReload()) {
+        if (seq > this.pendingReloadSeq) this.pendingReloadSeq = seq;
+        this.pendingReloadUntil = this.time + PENDING_ACTION_TTL_SEC;
+        this.emit({ type: 'reload', id: p.id });
+      }
     }
   }
 
-  private advanceCosmeticProjectiles(dt: number): void {
+  private spawnPredictedGrenade(p: Stickman, kind: GrenadeKind, nonce: number): void {
+    const sh = p.shoulder();
+    this.grenades.push({
+      id: -nonce,
+      kind,
+      x: sh.x + Math.cos(p.aim) * 12,
+      y: sh.y + Math.sin(p.aim) * 12,
+      vx: Math.cos(p.aim) * GRENADE_THROW_SPEED + p.vx * 0.25,
+      vy: Math.sin(p.aim) * GRENADE_THROW_SPEED - 110,
+      rot: 0,
+      ownerId: p.id,
+      team: p.team,
+      fuse: kind === 'smoke' ? 1.15 : GRENADE_FUSE_SEC,
+      age: 0,
+      bounces: 0,
+      clientNonce: nonce,
+      predicted: true,
+    });
+  }
+
+  private spawnPredictedKnife(p: Stickman, nonce: number): void {
+    const sh = p.shoulder();
+    const speed = 1180;
+    this.knives.push({
+      id: -nonce,
+      x: sh.x + Math.cos(p.aim) * 14,
+      y: sh.y + Math.sin(p.aim) * 14,
+      vx: Math.cos(p.aim) * speed + p.vx * 0.25,
+      vy: Math.sin(p.aim) * speed - 50,
+      rot: p.aim,
+      ownerId: p.id,
+      team: p.team,
+      state: 'flying',
+      stuckPlayerId: -1,
+      stuckCrateId: -1,
+      offsetX: 0,
+      offsetY: 0,
+      life: 1.2,
+      clientNonce: nonce,
+      predicted: true,
+    });
+  }
+
+  /** Optimistic 0 ms wooden crate crack/break preview on non-host clients (auto-reconciled with host). */
+  private predictDamageCrate(c: BreakableCrate, amount: number, byPlayerId: number): void {
+    if (!c.alive) return;
+    c.hp = Math.max(0, c.hp - amount);
+    c.flash = 0.08;
+    if (c.hp <= 0) {
+      c.alive = false;
+      this.pendingCrateDmg.delete(c.id);
+      this.pendingBrokenCrates.set(c.id, this.time + PENDING_ACTION_TTL_SEC);
+      this.dedupCrateBreaks.set(c.id, performance.now() + 950);
+      this.rebuildSolids();
+      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2, byPlayerId, crateId: c.id });
+    } else {
+      this.pendingCrateDmg.set(c.id, { hp: c.hp, until: this.time + PENDING_ACTION_TTL_SEC });
+    }
+  }
+
+  /** Optimistic 0 ms balloon pop preview on non-host clients (deduplicated against host `balloonpop`). */
+  private predictPopAirdropBalloon(a: AirdropCrate, byPlayerId: number): void {
+    if (!a.balloonAlive) return;
+    const bp = getAirdropBalloonPos(a, this.time);
+    a.balloonAlive = false;
+    a.vy = Math.max(a.vy, 130);
+    this.pendingBalloonPops.set(a.id, this.time + PENDING_ACTION_TTL_SEC + 0.08);
+    this.dedupBalloonPops.set(a.id, performance.now() + 950);
+    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, byPlayerId, airdropId: a.id });
+  }
+
+  /** Optimistic 0 ms blue airdrop crate crack/break preview on non-host clients. */
+  private predictDamageAirdrop(a: AirdropCrate, amount: number): void {
+    if (a.hp <= 0) return;
+    a.hp = Math.max(0, a.hp - amount);
+    a.flash = 0.09;
+    if (a.hp <= 0) {
+      const idx = this.airdrops.indexOf(a);
+      if (idx >= 0) this.airdrops.splice(idx, 1);
+      this.pendingAirdropDmg.delete(a.id);
+      this.pendingBrokenAirdrops.set(a.id, this.time + PENDING_ACTION_TTL_SEC);
+      this.dedupCrateBreaks.set(a.id, performance.now() + 950);
+      if (a.balloonAlive) {
+        const bp = getAirdropBalloonPos(a, this.time);
+        this.dedupBalloonPops.set(a.id, performance.now() + 950);
+        this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, airdropId: a.id });
+      }
+      this.emit({ type: 'cratebreak', x: a.x, y: a.y - a.h / 2, blue: true, crateId: a.id });
+    } else {
+      this.pendingAirdropDmg.set(a.id, { hp: a.hp, until: this.time + PENDING_ACTION_TTL_SEC });
+    }
+  }
+
+  private advanceCosmeticProjectiles(dt: number, localId: number): void {
     const solids = this.activeSolids;
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
+      const isLocalShot = pr.ownerId === localId;
       if (pr.weaponId === 'gl') pr.vy += GRENADE_GRAVITY * dt;
       else if (pr.weaponId === 'flamer') pr.vy -= 140 * dt;
       const rem = pr.def.range - pr.traveled;
@@ -798,6 +1353,28 @@ export class World {
       const wall = raycast(solids, x0, y0, x1, y1);
       let bestT = wall ? wall.t : 1;
       let hitBody = false;
+      let hitBalloon: AirdropCrate | null = null;
+      let hitAirdrop: AirdropCrate | null = null;
+
+      // Test shootable airdrop balloons & blue supply crates so local shots give 0 ms feedback
+      for (const a of this.airdrops) {
+        if (a.balloonAlive) {
+          const bp = getAirdropBalloonPos(a, this.time);
+          const bt = segCircle(x0, y0, x1, y1, bp.x, bp.y, bp.r);
+          if (bt >= 0 && bt < bestT) {
+            bestT = bt;
+            hitBalloon = a;
+            hitAirdrop = null;
+          }
+        }
+        const at = segRect(x0, y0, x1, y1, { x: a.x - a.w / 2, y: a.y - a.h, w: a.w, h: a.h });
+        if (at && at.t < bestT) {
+          bestT = at.t;
+          hitAirdrop = a;
+          hitBalloon = null;
+        }
+      }
+
       const isSniperCos = pr.weaponId === 'sniper';
       for (const s of this.players) {
         if (!s.alive || s.id === pr.ownerId) continue;
@@ -808,6 +1385,8 @@ export class World {
           if (t >= 0 && t < bestT) {
             bestT = t;
             hitBody = true;
+            hitBalloon = null;
+            hitAirdrop = null;
           }
         }
         const rawBody = s.bodyHit();
@@ -823,18 +1402,59 @@ export class World {
         if (hit && hit.t < bestT - 1e-4) {
           bestT = hit.t;
           hitBody = true;
+          hitBalloon = null;
+          hitAirdrop = null;
         }
       }
+
+      const segLen = rawLen * cap;
       if (hitBody && pr.weaponId !== 'flamer') {
+        pr.x = x0 + (x1 - x0) * bestT;
+        pr.y = y0 + (y1 - y0) * bestT;
         pr.alive = false;
         continue;
       }
-      const segLen = rawLen * cap;
+
+      if (hitBalloon) {
+        if (isLocalShot) this.predictPopAirdropBalloon(hitBalloon, pr.ownerId);
+        pr.alive = false;
+        continue;
+      }
+
+      if (hitAirdrop) {
+        const hx = x0 + (x1 - x0) * bestT;
+        const hy = y0 + (y1 - y0) * bestT;
+        pr.traveled += segLen * bestT;
+        if (isLocalShot) {
+          this.predictDamageAirdrop(hitAirdrop, pr.damage());
+          if (!isPowerWeapon(pr.weaponId)) {
+            const sp = pr.speed || 1;
+            const dirX = pr.vx / sp;
+            const dirY = pr.vy / sp;
+            const startOff = pr.def.grip + pr.def.muzzle;
+            const tail = Math.max(0, Math.min(110, pr.traveled - startOff));
+            this.emit({
+              type: 'impact',
+              x: hx,
+              y: hy,
+              nx: -dirX,
+              ny: -dirY,
+              fromX: hx - dirX * tail,
+              fromY: hy - dirY * tail,
+              weaponId: pr.weaponId,
+              shooterId: pr.ownerId,
+            });
+          }
+        }
+        pr.alive = false;
+        continue;
+      }
+
       if (wall) {
+        const hx = x0 + (x1 - x0) * wall.t;
+        const hy = y0 + (y1 - y0) * wall.t;
         if (pr.weaponId === 'gl' && pr.bounces < GRENADE_MAX_BOUNCES) {
           pr.bounces++;
-          const hx = x0 + (x1 - x0) * wall.t;
-          const hy = y0 + (y1 - y0) * wall.t;
           const dot = pr.vx * wall.nx + pr.vy * wall.ny;
           pr.vx = (pr.vx - 2 * dot * wall.nx) * GRENADE_BOUNCE_VX;
           pr.vy = (pr.vy - 2 * dot * wall.ny) * GRENADE_BOUNCE_VY;
@@ -844,28 +1464,42 @@ export class World {
           pr.py = pr.y;
           continue;
         }
-        if (pr.weaponId === 'flamer' && pr.bounces < 1) {
-          // Mild tangential flame wrap along crate/platform/wall edges (purely cosmetic on client)
-          pr.bounces++;
-          const hx = x0 + (x1 - x0) * wall.t;
-          const hy = y0 + (y1 - y0) * wall.t;
-          const tx = -wall.ny;
-          const ty = wall.nx;
-          const align = pr.vx * tx + pr.vy * ty;
-          const sign = align >= 0 ? 1 : -1;
-          const sp = Math.hypot(pr.vx, pr.vy) * 0.62;
-          pr.vx = tx * sign * sp + wall.nx * 45;
-          pr.vy = ty * sign * sp + wall.ny * 45 - 65;
-          pr.x = hx + wall.nx * 4;
-          pr.y = hy + wall.ny * 4;
-          pr.px = pr.x;
-          pr.py = pr.y;
+        if (pr.weaponId === 'flamer') {
+          if (isLocalShot) {
+            for (const c of this.crates) {
+              if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
+                this.predictDamageCrate(c, pr.damage(), pr.ownerId);
+                break;
+              }
+            }
+          }
+          if (pr.bounces < 1) {
+            // Mild tangential flame wrap along crate/platform/wall edges (purely cosmetic on client)
+            pr.bounces++;
+            const tx = -wall.ny;
+            const ty = wall.nx;
+            const align = pr.vx * tx + pr.vy * ty;
+            const sign = align >= 0 ? 1 : -1;
+            const sp = Math.hypot(pr.vx, pr.vy) * 0.62;
+            pr.vx = tx * sign * sp + wall.nx * 45;
+            pr.vy = ty * sign * sp + wall.ny * 45 - 65;
+            pr.x = hx + wall.nx * 4;
+            pr.y = hy + wall.ny * 4;
+            pr.px = pr.x;
+            pr.py = pr.y;
+            continue;
+          }
+          pr.alive = false;
           continue;
         }
-        const hx = x0 + (x1 - x0) * wall.t;
-        const hy = y0 + (y1 - y0) * wall.t;
         pr.traveled += segLen * wall.t;
-        if (!isPowerWeapon(pr.weaponId)) {
+        if (isLocalShot && !isPowerWeapon(pr.weaponId)) {
+          for (const c of this.crates) {
+            if (c.alive && hx >= c.x - 1 && hx <= c.x + c.w + 1 && hy >= c.y - 1 && hy <= c.y + c.h + 1) {
+              this.predictDamageCrate(c, pr.damage(), pr.ownerId);
+              break;
+            }
+          }
           const sp = pr.speed || 1;
           const dirX = pr.vx / sp;
           const dirY = pr.vy / sp;
@@ -942,7 +1576,7 @@ export class World {
         return;
       }
       if (cmd.firePressed && !p.rolling && !p.holstered && p.switchT <= 0) {
-        this.launchGrenade(p, p.slot === 3 ? 'frag' : 'smoke');
+        this.launchGrenade(p, p.slot === 3 ? 'frag' : 'smoke', cmd.clientNonce);
         p.switchTo(p.hasPrimary ? 0 : 1, this.emit);
       }
       return;
@@ -969,13 +1603,13 @@ export class World {
 
     // Dedicated throwable knife (Right-Click or G) — disabled in Gun Game (no throwables)
     if (!isGunGame && cmd.throwKnife && p.slot === 2 && p.hasKnife && !p.rolling && !p.holstered) {
-      this.throwKnife(p);
+      this.throwKnife(p, cmd.clientNonce);
       return;
     }
 
     // Quick Frag throw (C) — disabled in Gun Game
     if (!isGunGame && cmd.throwGrenade && p.grenades > 0 && !p.rolling && !p.holstered) {
-      this.launchGrenade(p, 'frag');
+      this.launchGrenade(p, 'frag', cmd.clientNonce);
       return;
     }
 
@@ -1090,7 +1724,7 @@ export class World {
     }
   }
 
-  private throwKnife(p: Stickman): void {
+  private throwKnife(p: Stickman, clientNonce?: number): void {
     p.hasKnife = false;
     p.spawnProtect = 0;
     // Automatically switch back to Primary if held, otherwise Secondary
@@ -1112,11 +1746,12 @@ export class World {
       offsetX: 0,
       offsetY: 0,
       life: 28,
+      clientNonce,
     });
     this.emit({ type: 'knifethrow', id: p.id });
   }
 
-  private launchGrenade(p: Stickman, kind: GrenadeKind): void {
+  private launchGrenade(p: Stickman, kind: GrenadeKind, clientNonce?: number): void {
     if (kind === 'frag') p.grenades = Math.max(0, p.grenades - 1);
     else p.smokeGrenades = Math.max(0, p.smokeGrenades - 1);
     p.spawnProtect = 0;
@@ -1134,6 +1769,7 @@ export class World {
       fuse: kind === 'smoke' ? 1.15 : GRENADE_FUSE_SEC,
       age: 0,
       bounces: 0,
+      clientNonce,
     });
     this.emit({ type: 'knifethrow', id: p.id });
   }
@@ -1188,7 +1824,7 @@ export class World {
     if (c.hp <= 0) {
       c.alive = false;
       this.rebuildSolids();
-      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2, byPlayerId });
+      this.emit({ type: 'cratebreak', x: c.x + c.w / 2, y: c.y + c.h / 2, byPlayerId, crateId: c.id });
       for (const k of this.knives) {
         if (k.state === 'stuck_world' && k.stuckCrateId === c.id) {
           k.state = 'dropped';
@@ -1208,7 +1844,7 @@ export class World {
     const bp = getAirdropBalloonPos(a, this.time);
     a.balloonAlive = false;
     a.vy = Math.max(a.vy, 130);
-    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, byPlayerId });
+    this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, byPlayerId, airdropId: a.id });
   }
 
   private damageAirdropCrate(a: AirdropCrate, amount: number): void {
@@ -1222,9 +1858,9 @@ export class World {
       const cy = a.y - a.h / 2;
       if (a.balloonAlive) {
         const bp = getAirdropBalloonPos(a, this.time);
-        this.emit({ type: 'balloonpop', x: bp.x, y: bp.y });
+        this.emit({ type: 'balloonpop', x: bp.x, y: bp.y, airdropId: a.id });
       }
-      this.emit({ type: 'cratebreak', x: cx, y: cy, blue: true });
+      this.emit({ type: 'cratebreak', x: cx, y: cy, blue: true, crateId: a.id });
       if (this.mode !== 'gungame') {
         // Re-check cap right at drop time if somehow another instance spawned while airborne
         let kind = a.lootKind;
@@ -1621,23 +2257,23 @@ export class World {
       case 'jetpack':
         if (p.hasJetpack) return false;
         p.hasJetpack = true;
-        this.emit({ type: 'pickup', id: p.id, label: 'JETPACK EQUIPPED!', color: '#22d3ee', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: 'JETPACK EQUIPPED!', color: '#22d3ee', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'medkit':
         if (p.hp >= p.maxHp && p.burnT <= 0) return false;
         p.hp = p.maxHp;
         p.burnT = 0;
-        this.emit({ type: 'pickup', id: p.id, label: '+FULL HP', color: '#4ade80', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: '+FULL HP', color: '#4ade80', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'shield':
         if (p.shield >= p.maxShield) return false;
         p.shield = Math.min(p.maxShield, p.shield + 50);
-        this.emit({ type: 'pickup', id: p.id, label: '+50 SHIELD', color: '#38bdf8', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: '+50 SHIELD', color: '#38bdf8', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'turret':
         if (this.mode === 'gungame' || p.hasTurret) return false;
         p.hasTurret = true;
-        this.emit({ type: 'pickup', id: p.id, label: 'SENTRY TURRET READY [E]', color: '#f59e0b', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: 'SENTRY TURRET READY [E]', color: '#f59e0b', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'ammo':
         for (const w of p.weapons) {
@@ -1647,13 +2283,13 @@ export class World {
             w.reserve = w.def.reserve;
           }
         }
-        this.emit({ type: 'pickup', id: p.id, label: '+AMMO FULL', color: '#f5b942', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: '+AMMO FULL', color: '#f5b942', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'grenade':
         if (p.grenades >= 3 && p.smokeGrenades >= 3) return false;
         p.grenades = Math.min(3, p.grenades + 1);
         p.smokeGrenades = Math.min(3, p.smokeGrenades + 1);
-        this.emit({ type: 'pickup', id: p.id, label: '+1 FRAG & SMOKE [4/5]', color: '#fb923c', x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: '+1 FRAG & SMOKE [4/5]', color: '#fb923c', x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       case 'rare_weapon': {
         const wid = pk.weaponId ?? 'sniper';
@@ -1687,7 +2323,7 @@ export class World {
         p.slot = 0;
         p.switchT = 0.2;
         const labelCol = isPower ? '#fb923c' : '#ffd166';
-        this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: labelCol, x: p.x, y: p.y - 56 });
+        this.emit({ type: 'pickup', id: p.id, label: `${WEAPONS[wid].name.toUpperCase()}!`, color: labelCol, x: p.x, y: p.y - 56, pickupId: pk.id });
         return true;
       }
     }
@@ -2669,6 +3305,7 @@ export class World {
         y: Math.round(pk.y),
         kind: pk.kind,
         weaponId: pk.weaponId,
+        weaponAmmo: pk.weaponAmmo,
         life: Math.round(pk.life * 10) / 10,
         bob: pk.bob,
         grounded: pk.grounded,
@@ -2681,6 +3318,8 @@ export class World {
         y: Math.round(k.y),
         rot: Math.round(k.rot * 100) / 100,
         state: k.state,
+        ownerId: k.ownerId,
+        nonce: k.clientNonce,
       })),
       grenades: this.grenades.map((g) => ({
         id: g.id,
@@ -2689,6 +3328,8 @@ export class World {
         y: Math.round(g.y),
         rot: Math.round(g.rot * 100) / 100,
         fuse: Math.round(g.fuse * 100) / 100,
+        ownerId: g.ownerId,
+        nonce: g.clientNonce,
       })),
       smokes: this.smokes.map((sc) => ({
         id: sc.id,
@@ -2756,20 +3397,49 @@ export class World {
     if (snap.nextMatchAt && snap.nextMatchAt > 0) this.nextMatchAt = snap.nextMatchAt;
     this.match.result = snap.result;
 
-    // Sync breakable crates first so activeSolids is up to date for replay reconciliation
+    // Sync breakable crates first so activeSolids is up to date for replay reconciliation,
+    // respecting short optimistic damage/break windows so local crate shots never flicker backward
     let solidsDirty = false;
     for (const cs of snap.crates) {
       let c = this.crates.find((x) => x.id === cs.id);
+      const pendingBreakUntil = this.pendingBrokenCrates.get(cs.id);
+      const pendingDmg = this.pendingCrateDmg.get(cs.id);
+      let effAlive = cs.alive;
+      let effHp = cs.hp;
+
+      if (!cs.alive) {
+        // Host confirmed crate broken -> clear optimistic pending entries
+        if (pendingBreakUntil !== undefined) this.pendingBrokenCrates.delete(cs.id);
+        if (pendingDmg !== undefined) this.pendingCrateDmg.delete(cs.id);
+      } else {
+        if (pendingBreakUntil !== undefined) {
+          if (this.time < pendingBreakUntil) {
+            effAlive = false;
+            effHp = 0;
+          } else {
+            // Host rejected break (TTL expired) -> restore authoritative crate cleanly
+            this.pendingBrokenCrates.delete(cs.id);
+          }
+        }
+        if (effAlive && pendingDmg !== undefined) {
+          if (this.time < pendingDmg.until) {
+            effHp = Math.min(cs.hp, pendingDmg.hp);
+          } else {
+            this.pendingCrateDmg.delete(cs.id);
+          }
+        }
+      }
+
       if (!c) {
         const solid: Solid = { x: cs.x, y: cs.y, w: CROUCH_COVER_WIDTH, h: CROUCH_COVER_HEIGHT, kind: 'crate', oneWay: false, climbable: false };
-        c = { id: cs.id, x: cs.x, y: cs.y, w: CROUCH_COVER_WIDTH, h: CROUCH_COVER_HEIGHT, hp: cs.hp, maxHp: 55, alive: cs.alive, flash: cs.flash, solid };
+        c = { id: cs.id, x: cs.x, y: cs.y, w: CROUCH_COVER_WIDTH, h: CROUCH_COVER_HEIGHT, hp: effHp, maxHp: 55, alive: effAlive, flash: cs.flash, solid };
         this.crates.push(c);
         solidsDirty = true;
       } else {
-        if (c.alive !== cs.alive) solidsDirty = true;
-        c.hp = cs.hp;
-        c.alive = cs.alive;
-        c.flash = cs.flash;
+        if (c.alive !== effAlive) solidsDirty = true;
+        c.hp = effHp;
+        c.alive = effAlive;
+        c.flash = Math.max(c.flash, cs.flash);
       }
     }
     if (solidsDirty) this.rebuildSolids();
@@ -2779,10 +3449,20 @@ export class World {
       if (!p) continue;
 
       if (ps.id === localId) {
-        // --- Local predicted non-host player: seq-matched history comparison & replay reconciliation
+        // --- Local predicted non-host player: seq-matched history comparison, stale-snapshot guards & replay reconciliation
         const wasAlive = p.alive;
-        p.hp = ps.hp;
-        p.shield = ps.shield;
+        const guardSlot = !forceSnap && ps.alive && wasAlive && ps.ackSeq < this.pendingSlotSeq && this.time < this.pendingSlotUntil;
+        const guardInv = !forceSnap && ps.alive && wasAlive && ps.ackSeq < this.pendingInvSeq && this.time < this.pendingInvUntil;
+        const guardReload = !forceSnap && ps.alive && wasAlive && ps.ackSeq < this.pendingReloadSeq && this.time < this.pendingReloadUntil;
+        const guardFire = !forceSnap && ps.alive && wasAlive && ps.ackSeq < this.pendingFireSeq && this.time < this.pendingFireUntil;
+
+        // Authoritative health/shield (preserve optimistic medkit/shield preview only briefly while unacked & undamaged)
+        if (!(this.time < this.pendingHealUntil && guardInv && ps.hp < p.hp && ps.flash <= 0)) {
+          p.hp = ps.hp;
+        }
+        if (!(this.time < this.pendingShieldUntil && guardInv && ps.shield < p.shield && ps.flash <= 0)) {
+          p.shield = ps.shield;
+        }
         p.alive = ps.alive;
         p.kills = ps.kills;
         p.deaths = ps.deaths;
@@ -2791,35 +3471,45 @@ export class World {
         p.killStreak = ps.killStreak;
         const prevGunTier = p.gunTier;
         p.gunTier = ps.gunTier;
-        p.hasNuke = ps.hasNuke;
+        if (!guardInv) p.hasNuke = ps.hasNuke;
         p.carryingFlag = ps.carryingFlag;
         p.respawnT = ps.respawnT;
         p.spawnProtect = ps.spawnProtect;
         if (ps.flash > p.flash) p.flash = ps.flash;
 
-        p.hasJetpack = ps.hasJetpack;
-        p.hasPrimary = ps.hasPrimary;
-        p.hasKnife = ps.hasKnife;
-        p.hasTurret = Boolean(ps.hasTurret);
-        p.grenades = ps.grenades;
-        p.smokeGrenades = ps.smokeGrenades;
+        if (!guardInv) {
+          p.hasJetpack = ps.hasJetpack;
+          p.hasPrimary = ps.hasPrimary;
+          p.hasKnife = ps.hasKnife;
+          p.hasTurret = Boolean(ps.hasTurret);
+          p.grenades = ps.grenades;
+          p.smokeGrenades = ps.smokeGrenades;
+        }
         if (this.mode === 'gungame' && prevGunTier !== ps.gunTier) {
           p.applyGunGameTier(ps.gunTier, true);
-        } else if (p.weapons[0].def.id !== ps.primaryWeaponId) {
+        } else if (!guardSlot && !guardInv && p.weapons[0].def.id !== ps.primaryWeaponId) {
           p.weapons[0] = new WeaponState(ps.primaryWeaponId);
           p.slot = ps.slot;
         }
         if (
-          (!ps.hasPrimary && p.slot === 0) ||
-          (!ps.hasKnife && p.slot === 2) ||
-          (ps.grenades <= 0 && p.slot === 3) ||
-          (ps.smokeGrenades <= 0 && p.slot === 4)
+          !guardSlot &&
+          !guardInv &&
+          ((!ps.hasPrimary && p.slot === 0) ||
+            (!ps.hasKnife && p.slot === 2) ||
+            (ps.grenades <= 0 && p.slot === 3) ||
+            (ps.smokeGrenades <= 0 && p.slot === 4))
         ) {
           p.slot = ps.slot;
         }
-        p.weapon.reserve = ps.reserve;
-        if (!p.weapon.reloading && (ps.ammo > p.weapon.ammo + 3 || (ps.ammo === p.weapon.def.mag && p.weapon.ammo === 0))) {
+        if (!guardSlot && !guardReload && !guardInv) {
+          p.weapon.reserve = ps.reserve;
+        }
+        if (!guardSlot && !guardReload && !guardFire && !guardInv && !p.weapon.reloading && !ps.reloading && ps.slot === p.slot) {
           p.weapon.ammo = ps.ammo;
+        } else if (!guardSlot && !guardReload && !guardFire && !p.weapon.reloading) {
+          if (ps.ammo > p.weapon.ammo + 3 || (ps.ammo === p.weapon.def.mag && p.weapon.ammo === 0)) {
+            p.weapon.ammo = ps.ammo;
+          }
         }
 
         if (forceSnap || !ps.alive || !wasAlive) {
@@ -2837,6 +3527,10 @@ export class World {
           this.highestAckSeq = Math.max(this.highestAckSeq, ps.ackSeq);
           this.localVisualOffX = 0;
           this.localVisualOffY = 0;
+          this.pendingSlotSeq = 0;
+          this.pendingInvSeq = 0;
+          this.pendingReloadSeq = 0;
+          this.pendingFireSeq = 0;
           continue;
         }
 
@@ -2915,36 +3609,95 @@ export class World {
       });
     this.projectiles = [...localPredicted, ...remoteProjs];
 
-    // Sync pickups, knives & grenades
-    this.pickups = snap.pickups.map((pk) => ({
-      ...pk,
-      vx: 0,
-      vy: 0,
-      sparkT: 0.2,
-      pickupCd: 0,
-      dropOwnerId: -1,
-    }));
-    this.knives = snap.knives.map((k) => ({
-      ...k,
-      vx: 0,
-      vy: 0,
-      ownerId: -1,
-      team: 0,
-      stuckPlayerId: -1,
-      stuckCrateId: -1,
-      offsetX: 0,
-      offsetY: 0,
-      life: 10,
-    }));
-    this.grenades = snap.grenades.map((g) => ({
-      ...g,
-      vx: 0,
-      vy: 0,
-      ownerId: -1,
-      team: 0,
-      age: 0.2,
-      bounces: 0,
-    }));
+    // Sync pickups (hide optimistically collected IDs while pending; auto-restore if host rejected after TTL)
+    const snapPickupIds = new Set<number>();
+    const nextPickups: Pickup[] = [];
+    for (const pk of snap.pickups) {
+      snapPickupIds.add(pk.id);
+      const pendingUntil = this.pendingPickups.get(pk.id);
+      if (pendingUntil !== undefined) {
+        if (this.time < pendingUntil) continue;
+        this.pendingPickups.delete(pk.id);
+      }
+      nextPickups.push({
+        ...pk,
+        vx: 0,
+        vy: 0,
+        sparkT: 0.2,
+        pickupCd: 0,
+        dropOwnerId: -1,
+      });
+    }
+    for (const id of this.pendingPickups.keys()) {
+      if (!snapPickupIds.has(id)) this.pendingPickups.delete(id);
+    }
+    this.pickups = nextPickups;
+
+    // Sync thrown knives (seamlessly promote predicted local knives when host twin arrives; hide optimistically recovered)
+    const predictedKnives = this.knives.filter((k) => k.predicted && k.life > 0);
+    const snapKnifeIds = new Set<number>();
+    const nextKnives: ThrownKnife[] = [];
+    for (const k of snap.knives) {
+      snapKnifeIds.add(k.id);
+      const pendingRec = this.pendingKnifePickups.get(k.id);
+      if (pendingRec !== undefined) {
+        if (this.time < pendingRec) continue;
+        this.pendingKnifePickups.delete(k.id);
+      }
+      if (k.ownerId === localId && predictedKnives.length > 0) {
+        const matchIdx = predictedKnives.findIndex(
+          (pk) =>
+            (k.nonce && pk.clientNonce === k.nonce) ||
+            Math.hypot(pk.x - k.x, pk.y - k.y) < 160,
+        );
+        if (matchIdx >= 0) predictedKnives.splice(matchIdx, 1);
+      }
+      nextKnives.push({
+        ...k,
+        vx: 0,
+        vy: 0,
+        ownerId: k.ownerId ?? -1,
+        team: 0,
+        stuckPlayerId: -1,
+        stuckCrateId: -1,
+        offsetX: 0,
+        offsetY: 0,
+        life: 10,
+      });
+    }
+    for (const id of this.pendingKnifePickups.keys()) {
+      if (!snapKnifeIds.has(id)) this.pendingKnifePickups.delete(id);
+    }
+    for (const pk of predictedKnives) {
+      if (pk.life > 0.72) nextKnives.push(pk); // Keep unconfirmed predicted knife up to ~480 ms
+    }
+    this.knives = nextKnives;
+
+    // Sync grenades (seamlessly promote predicted local grenades when host twin arrives; never duplicate)
+    const predictedGrenades = this.grenades.filter((g) => g.predicted && g.age < 0.55);
+    const nextGrenades: Grenade[] = [];
+    for (const g of snap.grenades) {
+      if (g.ownerId === localId && predictedGrenades.length > 0) {
+        const matchIdx = predictedGrenades.findIndex(
+          (pg) =>
+            (g.nonce && pg.clientNonce === g.nonce) ||
+            (pg.kind === g.kind && Math.hypot(pg.x - g.x, pg.y - g.y) < 170),
+        );
+        if (matchIdx >= 0) predictedGrenades.splice(matchIdx, 1);
+      }
+      nextGrenades.push({
+        ...g,
+        vx: 0,
+        vy: 0,
+        ownerId: g.ownerId ?? -1,
+        team: 0,
+        age: 0.2,
+        bounces: 0,
+      });
+    }
+    for (const pg of predictedGrenades) nextGrenades.push(pg);
+    this.grenades = nextGrenades;
+
     this.smokes = snap.smokes.map((sc) => ({ ...sc }));
     this.nukeBombs = snap.nukeBombs.map((b) => ({
       ...b,
@@ -2955,24 +3708,66 @@ export class World {
       isFinal: false,
     }));
     this.flags = (snap.flags ?? []).map((f) => ({ ...f }));
-    this.airdrops = (snap.airdrops ?? []).map((a) => ({
-      id: a.id,
-      x: a.x,
-      y: a.y,
-      vx: 0,
-      vy: 0,
-      w: AIRDROP_CRATE_W,
-      h: AIRDROP_CRATE_H,
-      hp: a.hp,
-      maxHp: AIRDROP_CRATE_MAX_HP,
-      balloonAlive: a.balloonAlive,
-      grounded: a.grounded,
-      flash: a.flash,
-      swayPhase: a.swayPhase,
-      life: 32,
-      lootKind: 'medkit',
-    }));
-    this.turrets = (snap.turrets ?? []).map((t) => ({
+
+    // Sync blue balloon airdrops (respecting short optimistic pop/damage/break windows)
+    const prevAirdrops = new Map<number, AirdropCrate>();
+    for (const pa of this.airdrops) prevAirdrops.set(pa.id, pa);
+    const snapAirdropIds = new Set<number>();
+    const nextAirdrops: AirdropCrate[] = [];
+    for (const a of snap.airdrops ?? []) {
+      snapAirdropIds.add(a.id);
+      const breakUntil = this.pendingBrokenAirdrops.get(a.id);
+      if (breakUntil !== undefined) {
+        if (this.time < breakUntil) continue;
+        this.pendingBrokenAirdrops.delete(a.id);
+      }
+
+      let effBalloon = a.balloonAlive;
+      const popUntil = this.pendingBalloonPops.get(a.id);
+      if (!a.balloonAlive) {
+        if (popUntil !== undefined) this.pendingBalloonPops.delete(a.id);
+      } else if (popUntil !== undefined) {
+        if (this.time < popUntil) effBalloon = false;
+        else this.pendingBalloonPops.delete(a.id);
+      }
+
+      let effHp = a.hp;
+      const dmgPend = this.pendingAirdropDmg.get(a.id);
+      if (dmgPend !== undefined) {
+        if (this.time < dmgPend.until) effHp = Math.min(a.hp, dmgPend.hp);
+        else this.pendingAirdropDmg.delete(a.id);
+      }
+
+      const prevA = prevAirdrops.get(a.id);
+      const keepFall = !effBalloon && a.balloonAlive && prevA;
+      nextAirdrops.push({
+        id: a.id,
+        x: a.x,
+        y: keepFall ? Math.max(a.y, prevA.y) : a.y,
+        vx: 0,
+        vy: keepFall ? prevA.vy : 0,
+        w: AIRDROP_CRATE_W,
+        h: AIRDROP_CRATE_H,
+        hp: effHp,
+        maxHp: AIRDROP_CRATE_MAX_HP,
+        balloonAlive: effBalloon,
+        grounded: a.grounded,
+        flash: Math.max(a.flash, prevA?.flash ?? 0),
+        swayPhase: a.swayPhase,
+        life: 32,
+        lootKind: 'medkit',
+      });
+    }
+    for (const id of this.pendingBrokenAirdrops.keys()) {
+      if (!snapAirdropIds.has(id)) this.pendingBrokenAirdrops.delete(id);
+    }
+    for (const id of this.pendingBalloonPops.keys()) {
+      if (!snapAirdropIds.has(id)) this.pendingBalloonPops.delete(id);
+    }
+    this.airdrops = nextAirdrops;
+
+    // Sync Sentry Turrets & clear optimistic deploy preview once host confirms a new turret owned by localId
+    const nextTurrets: SentryTurret[] = (snap.turrets ?? []).map((t) => ({
       id: t.id,
       ownerId: t.ownerId,
       team: t.team,
@@ -2994,6 +3789,15 @@ export class World {
       laserEndY: t.laserEndY,
       locked: t.locked,
     }));
+    if (this.pendingTurretPreview) {
+      const confirmed = nextTurrets.some(
+        (t) => t.ownerId === localId && !this.pendingTurretBaselineIds.has(t.id),
+      );
+      if (confirmed || this.time >= this.pendingTurretUntil) {
+        this.pendingTurretPreview = null;
+      }
+    }
+    this.turrets = nextTurrets;
   }
 
   /**

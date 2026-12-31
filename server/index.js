@@ -1324,6 +1324,7 @@ io.on('connection', (socket) => {
           cmd.throwKnife ||
           cmd.throwGrenade ||
           cmd.dropWeapon ||
+          cmd.deployTurret ||
           cmd.callNuke ||
           cmd.reload ||
           cmd.cancelGadget ||

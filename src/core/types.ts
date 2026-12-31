@@ -49,6 +49,7 @@ export interface PlayerCommand {
   seq?: number; // monotonically increasing client input sequence number
   rttMs?: number; // client-measured Socket.io RTT (ms) fallback for host lag compensation
   viewTime?: number; // exact host sim time (sec) at which the non-host client rendered targets when firing
+  clientNonce?: number; // optional per-action client correlation ID for optimistic throws/deploys
   moveX: number; // -1..1
   up: boolean; // held (climb / ladder)
   down: boolean; // held (crouch / descend)
@@ -142,9 +143,9 @@ export type GameEvent =
   | { type: 'spawn'; id: number }
   | { type: 'switch'; id: number }
   | { type: 'lava'; id: number; x: number; y: number }
-  | { type: 'cratebreak'; x: number; y: number; blue?: boolean; byPlayerId?: number }
-  | { type: 'balloonpop'; x: number; y: number; byPlayerId?: number }
-  | { type: 'pickup'; id: number; label: string; color: string; x: number; y: number }
+  | { type: 'cratebreak'; x: number; y: number; blue?: boolean; byPlayerId?: number; crateId?: number }
+  | { type: 'balloonpop'; x: number; y: number; byPlayerId?: number; airdropId?: number }
+  | { type: 'pickup'; id: number; label: string; color: string; x: number; y: number; pickupId?: number }
   | { type: 'jetpack'; id: number; x: number; y: number }
   | { type: 'knifethrow'; id: number }
   | { type: 'explosion'; x: number; y: number; r: number }

@@ -39,7 +39,8 @@ const idxToW = (i: number): WeaponId => WEAPON_LIST[i] ?? 'ar';
 // Bitmask `b`:
 //   0: up, 1: down, 2: dropDown, 3: jump, 4: jumpHeld, 5: spaceHeld,
 //   6: upPressed, 7: roll, 8: fire, 9: firePressed, 10: cancelGadget,
-//   11: throwKnife, 12: throwGrenade, 13: dropWeapon, 14: callNuke, 15: reload, 16: deployTurret
+//   11: throwKnife, 12: throwGrenade, 13: dropWeapon, 14: callNuke, 15: reload,
+//   16: deployTurret, 17: ads
 const CMD_EDGE_MASK =
   (1 << 2) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16);
 
@@ -47,6 +48,7 @@ export interface WireCommand {
   s?: number; // seq
   r?: number; // rttMs
   vt?: number; // client viewTime (sec) for host lag compensation
+  cn?: number; // clientNonce for optimistic throw/deploy correlation
   mx?: number; // moveX (-1..1)
   ax: number; // aimX
   ay: number; // aimY
@@ -74,6 +76,7 @@ export function packCommand(c: PlayerCommand): WireCommand {
   if (c.callNuke) b |= 1 << 14;
   if (c.reload) b |= 1 << 15;
   if (c.deployTurret) b |= 1 << 16;
+  if (c.ads) b |= 1 << 17;
 
   const w: WireCommand = {
     ax: Math.round(c.aimX * 10) / 10,
@@ -82,6 +85,7 @@ export function packCommand(c: PlayerCommand): WireCommand {
   if (c.seq) w.s = c.seq;
   if (c.rttMs) w.r = Math.round(c.rttMs);
   if (c.viewTime && c.viewTime > 0) w.vt = Math.round(c.viewTime * 1000) / 1000;
+  if (c.clientNonce && c.clientNonce > 0) w.cn = c.clientNonce;
   if (c.moveX !== 0) w.mx = c.moveX;
   if (c.switchSlot >= 0) w.sw = c.switchSlot;
   if (b !== 0) w.b = b;
@@ -100,6 +104,7 @@ export function unpackCommand(raw: WireCommand | PlayerCommand): PlayerCommand {
   if (w.s !== undefined) c.seq = w.s;
   if (w.r !== undefined) c.rttMs = w.r;
   if (w.vt !== undefined) c.viewTime = w.vt;
+  if (w.cn !== undefined) c.clientNonce = w.cn;
   c.moveX = w.mx ?? 0;
   c.aimX = w.ax ?? 0;
   c.aimY = w.ay ?? 0;
@@ -121,6 +126,7 @@ export function unpackCommand(raw: WireCommand | PlayerCommand): PlayerCommand {
   c.callNuke = Boolean(b & (1 << 14));
   c.reload = Boolean(b & (1 << 15));
   c.deployTurret = Boolean(b & (1 << 16));
+  c.ads = Boolean(b & (1 << 17));
   return c;
 }
 
@@ -197,9 +203,9 @@ export interface WireWorldSnapshot {
   pl: WirePlayer[];
   pr?: [number, number, number, number, number, number][]; // [x,y,vx,vy,wIdx,owner]
   cr?: [number, number, number, number, number, number][]; // [id,x,y,hp,alive01,flash]
-  pk?: [number, number, number, number, number, number, number, number][]; // [id,x,y,kindIdx,wIdxOr-1,life,bob,flags]
-  kn?: [number, number, number, number, number][]; // [id,x,y,rot,stateIdx]
-  gr?: [number, number, number, number, number, number][]; // [id,kind01,x,y,rot,fuse]
+  pk?: [number, number, number, number, number, number, number, number, number?][]; // [id,x,y,kindIdx,wIdxOr-1,life,bob,flags,ammo?]
+  kn?: [number, number, number, number, number, number?, number?][]; // [id,x,y,rot,stateIdx,ownerId?,nonce?]
+  gr?: [number, number, number, number, number, number, number?, number?][]; // [id,kind01,x,y,rot,fuse,ownerId?,nonce?]
   sm?: [number, number, number, number, number, number][]; // [id,x,y,r,life,maxLife]
   nb?: [number, number, number, number][]; // [id,x,y,rot]
   fl?: [number, number, number, number, number, number, number, number][]; // [team,hx,hy,x,y,carrierId,atBase01,dropT]
@@ -302,22 +308,53 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     out.cr = s.crates.map((c) => [c.id, c.x, c.y, c.hp, c.alive ? 1 : 0, Math.round(c.flash * 100) / 100]);
   }
   if (s.pickups.length > 0) {
-    out.pk = s.pickups.map((pk) => [
-      pk.id,
-      pk.x,
-      pk.y,
-      Math.max(0, PICKUP_LIST.indexOf(pk.kind)),
-      pk.weaponId ? wToIdx(pk.weaponId) : -1,
-      pk.life,
-      Math.round(pk.bob * 100) / 100,
-      (pk.grounded ? 1 : 0) | (pk.damaged ? 2 : 0) | (pk.parachute ? 4 : 0),
-    ]);
+    out.pk = s.pickups.map((pk) => {
+      const tuple: [number, number, number, number, number, number, number, number, number?] = [
+        pk.id,
+        pk.x,
+        pk.y,
+        Math.max(0, PICKUP_LIST.indexOf(pk.kind)),
+        pk.weaponId ? wToIdx(pk.weaponId) : -1,
+        pk.life,
+        Math.round(pk.bob * 100) / 100,
+        (pk.grounded ? 1 : 0) | (pk.damaged ? 2 : 0) | (pk.parachute ? 4 : 0),
+      ];
+      if (typeof pk.weaponAmmo === 'number') tuple.push(Math.round(pk.weaponAmmo));
+      return tuple;
+    });
   }
   if (s.knives.length > 0) {
-    out.kn = s.knives.map((k) => [k.id, k.x, k.y, k.rot, Math.max(0, KNIFE_STATES.indexOf(k.state))]);
+    out.kn = s.knives.map((k) => {
+      const tuple: [number, number, number, number, number, number?, number?] = [
+        k.id,
+        k.x,
+        k.y,
+        k.rot,
+        Math.max(0, KNIFE_STATES.indexOf(k.state)),
+      ];
+      if (typeof k.ownerId === 'number' && k.ownerId >= 0) {
+        tuple.push(k.ownerId);
+        if (typeof k.nonce === 'number' && k.nonce > 0) tuple.push(k.nonce);
+      }
+      return tuple;
+    });
   }
   if (s.grenades.length > 0) {
-    out.gr = s.grenades.map((g) => [g.id, g.kind === 'smoke' ? 1 : 0, g.x, g.y, g.rot, g.fuse]);
+    out.gr = s.grenades.map((g) => {
+      const tuple: [number, number, number, number, number, number, number?, number?] = [
+        g.id,
+        g.kind === 'smoke' ? 1 : 0,
+        g.x,
+        g.y,
+        g.rot,
+        g.fuse,
+      ];
+      if (typeof g.ownerId === 'number' && g.ownerId >= 0) {
+        tuple.push(g.ownerId);
+        if (typeof g.nonce === 'number' && g.nonce > 0) tuple.push(g.nonce);
+      }
+      return tuple;
+    });
   }
   if (s.smokes.length > 0) {
     out.sm = s.smokes.map((sc) => [sc.id, sc.x, sc.y, sc.r, sc.life, sc.maxLife]);
@@ -438,26 +475,37 @@ export function unpackWorldSnapshot(raw: WireWorldSnapshot | NetWorldSnapshot): 
     players,
     projectiles: (w.pr ?? []).map(([x, y, vx, vy, wi, o]) => ({ x, y, vx, vy, w: idxToW(wi), o })),
     crates: (w.cr ?? []).map(([id, x, y, hp, alive, flash]) => ({ id, x, y, hp, alive: alive === 1, flash })),
-    pickups: (w.pk ?? []).map(([id, x, y, ki, wi, life, bob, fl]) => ({
+    pickups: (w.pk ?? []).map(([id, x, y, ki, wi, life, bob, fl, ammo]) => ({
       id,
       x,
       y,
       kind: PICKUP_LIST[ki] ?? 'medkit',
       weaponId: wi >= 0 ? idxToW(wi) : undefined,
+      weaponAmmo: typeof ammo === 'number' ? ammo : undefined,
       life,
       bob,
       grounded: Boolean(fl & 1),
       damaged: Boolean(fl & 2),
       parachute: Boolean(fl & 4),
     })),
-    knives: (w.kn ?? []).map(([id, x, y, rot, si]) => ({ id, x, y, rot, state: KNIFE_STATES[si] ?? 'flying' })),
-    grenades: (w.gr ?? []).map(([id, k, x, y, rot, fuse]) => ({
+    knives: (w.kn ?? []).map(([id, x, y, rot, si, ownerId, nonce]) => ({
+      id,
+      x,
+      y,
+      rot,
+      state: KNIFE_STATES[si] ?? 'flying',
+      ownerId: typeof ownerId === 'number' ? ownerId : undefined,
+      nonce: typeof nonce === 'number' ? nonce : undefined,
+    })),
+    grenades: (w.gr ?? []).map(([id, k, x, y, rot, fuse, ownerId, nonce]) => ({
       id,
       kind: (k === 1 ? 'smoke' : 'frag') as GrenadeKind,
       x,
       y,
       rot,
       fuse,
+      ownerId: typeof ownerId === 'number' ? ownerId : undefined,
+      nonce: typeof nonce === 'number' ? nonce : undefined,
     })),
     smokes: (w.sm ?? []).map(([id, x, y, r, life, maxLife]) => ({ id, x, y, r, life, maxLife })),
     nukeBombs: (w.nb ?? []).map(([id, x, y, rot]) => ({ id, x, y, rot })),

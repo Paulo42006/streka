@@ -172,14 +172,32 @@ export interface NetWorldSnapshot {
     y: number;
     kind: PickupKind;
     weaponId?: WeaponId;
+    weaponAmmo?: number;
     life: number;
     bob: number;
     grounded: boolean;
     damaged: boolean;
     parachute: boolean;
   }[];
-  knives: { id: number; x: number; y: number; rot: number; state: 'flying' | 'stuck_world' | 'stuck_player' | 'dropped' }[];
-  grenades: { id: number; kind: GrenadeKind; x: number; y: number; rot: number; fuse: number }[];
+  knives: {
+    id: number;
+    x: number;
+    y: number;
+    rot: number;
+    state: 'flying' | 'stuck_world' | 'stuck_player' | 'dropped';
+    ownerId?: number;
+    nonce?: number;
+  }[];
+  grenades: {
+    id: number;
+    kind: GrenadeKind;
+    x: number;
+    y: number;
+    rot: number;
+    fuse: number;
+    ownerId?: number;
+    nonce?: number;
+  }[];
   smokes: { id: number; x: number; y: number; r: number; life: number; maxLife: number }[];
   nukeBombs: { id: number; x: number; y: number; rot: number }[];
   flags: { team: 1 | 2; homeX: number; homeY: number; x: number; y: number; carrierId: number; atBase: boolean; dropT: number }[];

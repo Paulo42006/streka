@@ -133,6 +133,10 @@ export interface ThrownKnife {
   offsetX: number;
   offsetY: number;
   life: number;
+  /** Optional client-side correlation nonce for optimistic non-host knife prediction. */
+  clientNonce?: number;
+  /** True only for a non-host client's local predicted visual knife before host confirmation. */
+  predicted?: boolean;
 }
 
 export interface Grenade {
@@ -148,6 +152,10 @@ export interface Grenade {
   fuse: number;
   age: number;
   bounces: number;
+  /** Optional client-side correlation nonce for optimistic non-host grenade prediction. */
+  clientNonce?: number;
+  /** True only for a non-host client's local predicted visual grenade before host confirmation. */
+  predicted?: boolean;
 }
 
 export interface SmokeCloud {
@@ -858,12 +866,16 @@ export function drawSentryTurret(
   t: SentryTurret,
   time: number,
   isFriendly: boolean,
+  preview = false,
 ): void {
   const accent = t.team === 1 ? '#ff4d4f' : t.team === 2 ? '#3d8bff' : isFriendly ? '#4ade80' : '#f59e0b';
   const hx = t.x;
   const hy = t.y - TURRET_HEAD_Y_OFF;
 
   ctx.save();
+  if (preview) {
+    ctx.globalAlpha = 0.56 + 0.14 * Math.sin(time * 16);
+  }
 
   // Subtle targeting laser glint when locking onto or firing at an enemy
   if (t.locked && (t.laserEndX !== 0 || t.laserEndY !== 0)) {
@@ -981,12 +993,17 @@ export function drawSentryTurret(
   ctx.fillStyle = hpFrac > 0.45 ? accent : hpFrac > 0.22 ? '#f59e0b' : '#ef4444';
   ctx.fillRect(bx, by, bw * hpFrac, 4);
 
-  // Compact remaining seconds tag
+  // Compact remaining seconds tag (or DEPLOYING cue for optimistic non-host preview)
   ctx.font = '700 9px "Chakra Petch", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillStyle = t.life <= 4.0 ? '#fca5a5' : '#cbd5e1';
-  ctx.fillText(`${Math.ceil(Math.max(0, t.life))}s`, t.x, by - 2);
+  if (preview) {
+    ctx.fillStyle = '#fde047';
+    ctx.fillText('DEPLOYING...', t.x, by - 2);
+  } else {
+    ctx.fillStyle = t.life <= 4.0 ? '#fca5a5' : '#cbd5e1';
+    ctx.fillText(`${Math.ceil(Math.max(0, t.life))}s`, t.x, by - 2);
+  }
 
   ctx.restore();
 }
