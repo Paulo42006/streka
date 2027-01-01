@@ -32,6 +32,7 @@ let nextJoinOrder = 1;
 
 const app = express();
 app.use(cors({ origin: CLIENT_ORIGIN === '*' ? true : CLIENT_ORIGIN.split(',').map((s) => s.trim()) }));
+app.use(express.json({ limit: '16kb' }));
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -136,6 +137,7 @@ function buildAdminStats() {
       return {
         socketId: m.socketId,
         userId: ident?.userId ?? null,
+        guestId: !ident ? (meta?.guestId || null) : null,
         callsign: m.name,
         isGuest: !ident,
         isAdmin: isSocketAdmin(m.socketId),
@@ -175,6 +177,7 @@ function buildAdminStats() {
     connectedClients.push({
       socketId: sock.id,
       userId,
+      guestId: isGuest ? (meta?.guestId || null) : null,
       callsign,
       isGuest,
       isAdmin,
@@ -222,7 +225,90 @@ app.get('/admin/stats', async (req, res) => {
   res.json(buildAdminStats());
 });
 
-// Admin-only single-player last IP / geo lookup (live socket -> in-memory history -> Supabase player_network_info)
+// Universal lightweight telemetry ping (accounts + persistent guests) triggered immediately on app load/entry.
+// Captures real client IP server-side, resolves geo headers + cached async geo-IP fallback, and never stalls.
+app.post('/api/telemetry/ping', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const ip = extractIpFromHeaders(req.headers, req.socket?.remoteAddress || req.ip || '');
+  const headerGeo = extractProxyGeo(req.headers);
+
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+
+  let rawUserId = sanitizeTelemetryId(body.userId);
+  const rawGuestId = sanitizeTelemetryId(body.guestId || (body.isGuest ? body.id : ''));
+  let isGuest = Boolean(body.isGuest) || !rawUserId;
+
+  // Prevent userId spoofing when Supabase auth is configured; fall back cleanly to guestId if unverified
+  if (rawUserId && !isGuest) {
+    const valid = await verifyUserTokenForTelemetry(rawUserId, token);
+    if (!valid) {
+      rawUserId = '';
+      isGuest = true;
+    }
+  }
+
+  const displayName = String(body.displayName || body.callsign || (isGuest ? 'Guest' : 'Operator'))
+    .trim()
+    .slice(0, 24);
+  const source = body.source === 'itch' ? 'itch' : detectRequestSource(req.headers);
+  const mode = String(body.mode || '').trim().slice(0, 16);
+  const map = String(body.map || '').trim().slice(0, 24);
+  const kit = String(body.kit || '').trim().slice(0, 24);
+  const promoteFromGuest = Boolean(body.promoteFromGuest);
+
+  const instantGeo = getInstantGeo(ip, headerGeo);
+  const record = recordPlayerTelemetry({
+    userId: isGuest ? null : rawUserId,
+    guestId: rawGuestId || null,
+    isGuest,
+    displayName,
+    source,
+    mode,
+    map,
+    kit,
+    ip,
+    geo: instantGeo,
+    promoteFromGuest,
+  });
+
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    id: record?.id || rawUserId || rawGuestId || '',
+    isGuest: Boolean(record?.isGuest ?? isGuest),
+    lastSeen: record?.lastSeen || new Date().toISOString(),
+  });
+
+  // Trigger non-blocking geo-IP fallback when IP is public and city/country are still incomplete
+  if (record && ip && !isPrivateOrLocalIp(ip) && (!instantGeo.city || !instantGeo.country)) {
+    void resolveApproxGeo(ip, headerGeo).then((geo) => {
+      if (!geo.country && !geo.countryCode && !geo.city) return;
+      const cur = lastSeenNetInfo.get(record.identityKey);
+      if (!cur || cur.ip !== ip) return;
+      if (geo.country) cur.country = geo.country;
+      if (geo.countryCode) cur.countryCode = geo.countryCode;
+      if (geo.city) cur.city = geo.city;
+      upsertSupabaseNetworkInfo(cur, true);
+    });
+  }
+});
+
+// Admin-only unified player telemetry list (registered accounts + guests) combining live sockets,
+// server in-memory telemetry store, and optional persistent Supabase `player_network_info`.
+app.get('/admin/telemetry', async (req, res) => {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!(await verifyAdminToken(token))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  const payload = await buildAdminTelemetryPayload(token);
+  res.json(payload);
+});
+
+// Admin-only single-player last IP / geo lookup (live socket -> in-memory telemetry -> Supabase player_network_info)
 app.get('/admin/net-info', async (req, res) => {
   const auth = String(req.headers.authorization || '');
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -231,6 +317,8 @@ app.get('/admin/net-info', async (req, res) => {
     return;
   }
   const userId = String(req.query.userId || '').trim();
+  const guestId = sanitizeTelemetryId(req.query.guestId);
+  const rawId = sanitizeTelemetryId(req.query.id);
   const callsign = String(req.query.callsign || '').trim();
   const cleanLower = callsign.toLowerCase();
   res.set('Cache-Control', 'no-store');
@@ -243,39 +331,88 @@ app.get('/admin/net-info', async (req, res) => {
     const member = room ? room.members.find((m) => m.socketId === sock.id) : null;
     const liveName = (member?.name || ident?.username || meta?.callsign || '').trim();
     const uidMatch = Boolean(userId && ident?.userId && ident.userId === userId);
+    const gidMatch = Boolean(guestId && meta?.guestId && meta.guestId === guestId);
+    const idMatch = Boolean(rawId && ((ident?.userId && ident.userId === rawId) || (meta?.guestId && meta.guestId === rawId)));
     const nameMatch = Boolean(cleanLower && liveName.toLowerCase() === cleanLower);
-    if (uidMatch || nameMatch) {
+    if (uidMatch || gidMatch || idMatch || nameMatch) {
+      const nowIso = new Date().toISOString();
+      const resolvedId = ident?.userId || meta?.guestId || rawId || '';
       res.json({
         found: true,
         online: true,
+        id: resolvedId,
         userId: ident?.userId ?? null,
+        guestId: meta?.guestId || null,
+        displayName: liveName || callsign,
         callsign: liveName || callsign,
         isGuest: !ident,
         ip: meta?.ip || '',
         country: meta?.country || '',
         countryCode: meta?.countryCode || '',
         city: meta?.city || '',
-        lastSeenAt: new Date().toISOString(),
+        lastSeen: nowIso,
+        lastSeenAt: nowIso,
       });
       return;
     }
   }
 
-  // 2. Check server in-memory recent history
-  const memHit =
-    (userId && lastSeenNetInfo.get(`user:${userId}`)) ||
-    (cleanLower && lastSeenNetInfo.get(`guest:${cleanLower}`)) ||
-    (cleanLower &&
-      [...lastSeenNetInfo.values()].find((v) => v.callsign.toLowerCase() === cleanLower)) ||
-    null;
+  // 2. Check server in-memory recent telemetry store (supports userId, guestId, id, or callsign)
+  const memHit = findInMemoryTelemetry({ userId, guestId, id: rawId, callsign: cleanLower });
   if (memHit) {
     res.json({ found: true, online: false, ...memHit });
     return;
   }
 
-  // 3. Fallback to persistent Supabase table (using verified Admin JWT via RPC or service role)
+  // 3. Fallback to persistent Supabase table (direct RLS query by identity_key + admin_get_network_info RPC)
   if (SUPABASE_URL && SUPABASE_KEY) {
     try {
+      const candidateKey = userId
+        ? `user:${userId}`
+        : guestId
+          ? `guest:${guestId}`
+          : rawId
+            ? rawId.startsWith('guest_')
+              ? `guest:${rawId}`
+              : `user:${rawId}`
+            : '';
+      if (candidateKey) {
+        const directResp = await fetch(
+          `${SUPABASE_URL}/rest/v1/player_network_info?identity_key=eq.${encodeURIComponent(candidateKey)}&limit=1`,
+          {
+            headers: {
+              apikey: SUPABASE_KEY,
+              Authorization: `Bearer ${token}`,
+            },
+          },
+        );
+        if (directResp.ok) {
+          const rows = await directResp.json();
+          const row = Array.isArray(rows) ? rows[0] : null;
+          if (row) {
+            const parsedId = row.user_id || String(row.identity_key || '').replace(/^guest:/, '');
+            const seen = row.last_seen_at || null;
+            res.json({
+              found: true,
+              online: false,
+              id: parsedId,
+              userId: row.user_id || null,
+              guestId: row.is_guest ? parsedId : null,
+              displayName: row.callsign || callsign,
+              callsign: row.callsign || callsign,
+              isGuest: Boolean(row.is_guest),
+              ip: row.last_ip || '',
+              country: row.last_country || '',
+              countryCode: row.last_country_code || '',
+              city: row.last_city || '',
+              lastSeen: seen,
+              lastSeenAt: seen,
+            });
+            return;
+          }
+        }
+      }
+
       const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/admin_get_network_info`, {
         method: 'POST',
         headers: {
@@ -292,17 +429,23 @@ app.get('/admin/net-info', async (req, res) => {
         const rows = await resp.json();
         const row = Array.isArray(rows) ? rows[0] : null;
         if (row) {
+          const parsedId = row.user_id || String(row.identity_key || '').replace(/^guest:/, '');
+          const seen = row.last_seen_at || null;
           res.json({
             found: true,
             online: false,
+            id: parsedId,
             userId: row.user_id || null,
+            guestId: row.is_guest ? parsedId : null,
+            displayName: row.callsign || callsign,
             callsign: row.callsign || callsign,
             isGuest: Boolean(row.is_guest),
             ip: row.last_ip || '',
             country: row.last_country || '',
             countryCode: row.last_country_code || '',
             city: row.last_city || '',
-            lastSeenAt: row.last_seen_at || null,
+            lastSeen: seen,
+            lastSeenAt: seen,
           });
           return;
         }
@@ -395,14 +538,584 @@ const socketIdentity = new Map();
  */
 const clientMeta = new Map();
 
-/** In-memory IP -> approximate geo cache (12h TTL, max 500 entries). */
+/** In-memory IP -> approximate geo cache (12h TTL for hits, 5m for misses, max 1000 entries). */
 const IP_GEO_TTL_MS = 12 * 60 * 60 * 1000;
+const IP_GEO_MISS_TTL_MS = 5 * 60 * 1000;
 const ipGeoCache = new Map();
+/** Deduplicates concurrent outbound geo-IP lookups for the same IP. */
+const ipGeoInflight = new Map();
+/** Short-lived cache for verified user tokens on /api/telemetry/ping (60s TTL, max 500 entries). */
+const userTokenCache = new Map();
 /**
- * In-memory recent network telemetry cache (survives disconnects; backed by Supabase
- * `public.player_network_info` when SUPABASE_SERVICE_ROLE_KEY is configured).
+ * Unified server telemetry store (accounts + persistent guests).
+ * Keyed by `user:<userId>`, `guest:<guestId>`, or legacy `guest-name:<callsign_lower>`.
+ * Survives disconnects and works even when SUPABASE_SERVICE_ROLE_KEY is not configured;
+ * also mirrors asynchronously to Supabase `public.player_network_info` when configured.
  */
+const MAX_TELEMETRY_RECORDS = 2000;
 const lastSeenNetInfo = new Map();
+const supabasePersistMeta = new Map();
+
+let regionDisplayNames = null;
+try {
+  regionDisplayNames = new Intl.DisplayNames(['en'], { type: 'region' });
+} catch {
+  regionDisplayNames = null;
+}
+
+function countryNameFromCode(code) {
+  if (!code || !/^[A-Z]{2}$/.test(code) || !regionDisplayNames) return '';
+  try {
+    return String(regionDisplayNames.of(code) || '').slice(0, 48);
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeTelemetryId(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(trimmed)) return '';
+  return trimmed;
+}
+
+function detectRequestSource(headers) {
+  const raw = `${headers?.origin || ''} ${headers?.referer || ''}`.toLowerCase();
+  if (raw.includes('itch.zone') || raw.includes('itch.io') || raw.includes('hwcdn.net')) return 'itch';
+  return 'web';
+}
+
+function decodeHeaderValue(raw) {
+  if (!raw) return '';
+  const str = String(Array.isArray(raw) ? raw[0] : raw).trim();
+  if (!str) return '';
+  try {
+    return decodeURIComponent(str.replace(/\+/g, ' ')).trim();
+  } catch {
+    return str;
+  }
+}
+
+function normalizeIp(raw) {
+  if (!raw) return '';
+  let str = String(Array.isArray(raw) ? raw[0] : raw).split(',')[0].trim();
+  if (!str) return '';
+  if (str.startsWith('::ffff:')) str = str.slice(7);
+  // Strip IPv6 brackets and optional port (e.g. [::1]:12345 or 1.2.3.4:5678)
+  if (str.startsWith('[')) {
+    const end = str.indexOf(']');
+    if (end > 1) str = str.slice(1, end);
+  } else if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(str)) {
+    str = str.slice(0, str.lastIndexOf(':'));
+  }
+  return str.slice(0, 64);
+}
+
+function extractIpFromHeaders(headers, fallbackAddr) {
+  const h = headers || {};
+  const candidates = [
+    h['cf-connecting-ip'],
+    h['true-client-ip'],
+    h['x-forwarded-for'],
+    h['x-real-ip'],
+    fallbackAddr,
+  ];
+  for (const c of candidates) {
+    const ip = normalizeIp(c);
+    if (ip) return ip;
+  }
+  return '';
+}
+
+function extractClientIp(socket) {
+  return extractIpFromHeaders(socket?.handshake?.headers, socket?.handshake?.address);
+}
+
+function extractProxyGeo(headers) {
+  const h = headers || {};
+  const rawCode = String(
+    h['cf-ipcountry'] ||
+      h['x-vercel-ip-country'] ||
+      h['cloudfront-viewer-country'] ||
+      h['x-country-code'] ||
+      '',
+  )
+    .trim()
+    .toUpperCase();
+  const countryCode = /^[A-Z]{2}$/.test(rawCode) && rawCode !== 'XX' && rawCode !== 'T1' ? rawCode : '';
+  const rawCountryName = decodeHeaderValue(
+    h['x-vercel-ip-country-name'] || h['cloudfront-viewer-country-name'] || '',
+  ).slice(0, 48);
+  const country = rawCountryName || countryNameFromCode(countryCode);
+  const city = decodeHeaderValue(
+    h['cf-ipcity'] || h['x-vercel-ip-city'] || h['cloudfront-viewer-city'] || '',
+  ).slice(0, 48);
+  return { country, countryCode, city };
+}
+
+function isLoopbackIp(ip) {
+  return ip === '::1' || ip === '127.0.0.1' || ip === 'localhost' || ip.startsWith('127.');
+}
+
+function isPrivateOrLocalIp(ip) {
+  if (!ip) return true;
+  if (isLoopbackIp(ip)) return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  return false;
+}
+
+function localGeoLabel(ip) {
+  if (!ip) return { country: '', countryCode: '', city: '' };
+  if (isLoopbackIp(ip)) return { country: 'Localhost', countryCode: '', city: '' };
+  return { country: 'Local Network', countryCode: '', city: '' };
+}
+
+/** Synchronously returns best-available geo (local label, proxy headers, or cached geo-IP) without stalling. */
+function getInstantGeo(ip, headerGeo) {
+  const base = headerGeo || { country: '', countryCode: '', city: '' };
+  if (!ip) return base;
+  if (isPrivateOrLocalIp(ip)) return localGeoLabel(ip);
+
+  const cached = ipGeoCache.get(ip);
+  if (cached && Date.now() - cached.at < cached.ttl) {
+    const g = cached.geo;
+    const countryCode = g.countryCode || base.countryCode;
+    return {
+      country: g.country || base.country || countryNameFromCode(countryCode),
+      countryCode,
+      city: g.city || base.city,
+    };
+  }
+  return {
+    country: base.country || countryNameFromCode(base.countryCode),
+    countryCode: base.countryCode || '',
+    city: base.city || '',
+  };
+}
+
+/** Non-blocking approximate IP geolocation with header priority, in-memory cache, dedupe & 2.5s timeout. */
+async function resolveApproxGeo(ip, headerGeoInput) {
+  const headerGeo =
+    typeof headerGeoInput === 'string'
+      ? { country: countryNameFromCode(headerGeoInput), countryCode: headerGeoInput, city: '' }
+      : headerGeoInput || { country: '', countryCode: '', city: '' };
+
+  if (!ip) return { country: '', countryCode: '', city: '' };
+  if (isPrivateOrLocalIp(ip)) return localGeoLabel(ip);
+
+  // If proxy headers already supplied both country and city, skip external HTTP lookup completely
+  if (headerGeo.city && (headerGeo.country || headerGeo.countryCode)) {
+    return {
+      country: headerGeo.country || countryNameFromCode(headerGeo.countryCode),
+      countryCode: headerGeo.countryCode || '',
+      city: headerGeo.city,
+    };
+  }
+
+  const now = Date.now();
+  const cached = ipGeoCache.get(ip);
+  if (cached && now - cached.at < cached.ttl) {
+    const g = cached.geo;
+    const countryCode = g.countryCode || headerGeo.countryCode || '';
+    return {
+      country: g.country || headerGeo.country || countryNameFromCode(countryCode),
+      countryCode,
+      city: g.city || headerGeo.city || '',
+    };
+  }
+
+  if (ipGeoInflight.has(ip)) {
+    return ipGeoInflight.get(ip);
+  }
+
+  const lookupPromise = (async () => {
+    let geo = { country: '', countryCode: '', city: '' };
+
+    // Provider 1: ipwho.is (fast, free, JSON)
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const resp = await fetch(
+        `https://ipwho.is/${encodeURIComponent(ip)}?fields=success,country,country_code,city,region`,
+        { signal: controller.signal },
+      );
+      clearTimeout(timer);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.success !== false) {
+          geo.country = typeof data.country === 'string' ? data.country.trim().slice(0, 48) : '';
+          geo.countryCode =
+            typeof data.country_code === 'string' && /^[A-Za-z]{2}$/.test(data.country_code)
+              ? data.country_code.toUpperCase()
+              : '';
+          geo.city =
+            typeof data.city === 'string' && data.city.trim()
+              ? data.city.trim().slice(0, 48)
+              : typeof data.region === 'string'
+                ? data.region.trim().slice(0, 48)
+                : '';
+        }
+      }
+    } catch {
+      /* try fallback provider */
+    }
+
+    // Provider 2 fallback: get.geojs.io (if provider 1 failed or missed country/city)
+    if (!geo.country && !geo.city) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        const resp = await fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, {
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && typeof data === 'object') {
+            geo.country = typeof data.country === 'string' ? data.country.trim().slice(0, 48) : '';
+            geo.countryCode =
+              typeof data.country_code === 'string' && /^[A-Za-z]{2}$/.test(data.country_code)
+                ? data.country_code.toUpperCase()
+                : '';
+            geo.city =
+              typeof data.city === 'string' && data.city.trim()
+                ? data.city.trim().slice(0, 48)
+                : typeof data.region === 'string'
+                  ? data.region.trim().slice(0, 48)
+                  : '';
+          }
+        }
+      } catch {
+        /* fall back cleanly to headerGeo */
+      }
+    }
+
+    const countryCode = geo.countryCode || headerGeo.countryCode || '';
+    const merged = {
+      country: geo.country || headerGeo.country || countryNameFromCode(countryCode),
+      countryCode,
+      city: geo.city || headerGeo.city || '',
+    };
+
+    const hasHit = Boolean(merged.country || merged.countryCode || merged.city);
+    if (ipGeoCache.size >= 1000) {
+      const oldestKey = ipGeoCache.keys().next().value;
+      if (oldestKey) ipGeoCache.delete(oldestKey);
+    }
+    ipGeoCache.set(ip, { at: Date.now(), ttl: hasHit ? IP_GEO_TTL_MS : IP_GEO_MISS_TTL_MS, geo: merged });
+    return merged;
+  })();
+
+  ipGeoInflight.set(ip, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    ipGeoInflight.delete(ip);
+  }
+}
+
+function upsertSupabaseNetworkInfo(record, force = false) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !record || !record.identityKey || !record.ip) return;
+  const dedupSig = `${record.identityKey}|${record.displayName}|${record.ip}|${record.countryCode}|${record.city}`;
+  const prev = supabasePersistMeta.get(record.identityKey);
+  const now = Date.now();
+  if (!force && prev && prev.sig === dedupSig && now - prev.at < 45_000) return;
+  if (supabasePersistMeta.size > 2500) supabasePersistMeta.clear();
+  supabasePersistMeta.set(record.identityKey, { sig: dedupSig, at: now });
+
+  void fetch(`${SUPABASE_URL}/rest/v1/player_network_info?on_conflict=identity_key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      Prefer: 'resolution=merge-duplicates,return=minimal',
+    },
+    body: JSON.stringify({
+      identity_key: record.identityKey.slice(0, 80),
+      user_id: record.userId || null,
+      callsign: String(record.displayName || 'Guest').slice(0, 24),
+      is_guest: Boolean(record.isGuest),
+      last_ip: String(record.ip || '').slice(0, 64),
+      last_country: String(record.country || '').slice(0, 64),
+      last_country_code: String(record.countryCode || '').slice(0, 8),
+      last_city: String(record.city || '').slice(0, 64),
+      last_seen_at: record.lastSeen || new Date().toISOString(),
+    }),
+  }).catch(() => {});
+}
+
+function recordPlayerTelemetry(input) {
+  const userId = input.userId && !input.isGuest ? String(input.userId).trim() : null;
+  const guestId = sanitizeTelemetryId(input.guestId || '');
+  const isGuest = !userId;
+  const cleanName = String(input.displayName || input.callsign || '').trim().slice(0, 24);
+
+  let identityKey = '';
+  let id = '';
+  if (userId) {
+    identityKey = `user:${userId}`;
+    id = userId;
+  } else if (guestId) {
+    identityKey = `guest:${guestId}`;
+    id = guestId;
+  } else if (cleanName) {
+    identityKey = `guest-name:${cleanName.toLowerCase()}`;
+    id = identityKey;
+  } else {
+    return null;
+  }
+
+  // If a returning account just finished restoring its session right after initial guest load ping,
+  // clean up the transient <20s guest record from the same IP so reloads don't leave phantom guests.
+  if (userId && input.promoteFromGuest && guestId) {
+    const tempKey = `guest:${guestId}`;
+    const tempRec = lastSeenNetInfo.get(tempKey);
+    if (tempRec) {
+      const ageMs = Date.now() - Date.parse(tempRec.firstSeen || tempRec.lastSeen || '');
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 20_000 && (!input.ip || tempRec.ip === input.ip)) {
+        lastSeenNetInfo.delete(tempKey);
+      }
+    }
+  }
+
+  const existing = lastSeenNetInfo.get(identityKey);
+  const nowIso = new Date().toISOString();
+  const nextIp = String(input.ip || existing?.ip || '').slice(0, 64);
+  const sameIp = Boolean(existing && existing.ip && existing.ip === nextIp);
+  const geo = input.geo || {};
+  const countryCode = geo.countryCode || (sameIp ? existing.countryCode : '') || '';
+  const country = geo.country || (sameIp ? existing.country : '') || countryNameFromCode(countryCode);
+  const city = geo.city || (sameIp ? existing.city : '') || '';
+
+  const displayName = cleanName || existing?.displayName || (isGuest ? 'Guest' : 'Operator');
+  const record = {
+    identityKey,
+    id,
+    userId,
+    guestId: guestId || existing?.guestId || null,
+    isGuest,
+    displayName,
+    callsign: displayName,
+    source: input.source === 'itch' ? 'itch' : existing?.source === 'itch' && !input.source ? 'itch' : 'web',
+    mode: input.mode || existing?.mode || '',
+    map: input.map || existing?.map || '',
+    kit: input.kit || existing?.kit || '',
+    ip: nextIp,
+    country,
+    countryCode,
+    city,
+    firstSeen: existing?.firstSeen || nowIso,
+    lastSeen: nowIso,
+    lastSeenAt: nowIso,
+  };
+
+  if (lastSeenNetInfo.has(identityKey)) {
+    lastSeenNetInfo.delete(identityKey);
+  } else if (lastSeenNetInfo.size >= MAX_TELEMETRY_RECORDS) {
+    const oldest = lastSeenNetInfo.keys().next().value;
+    if (oldest) lastSeenNetInfo.delete(oldest);
+  }
+  lastSeenNetInfo.set(identityKey, record);
+
+  upsertSupabaseNetworkInfo(record, false);
+  return record;
+}
+
+function findInMemoryTelemetry({ userId, guestId, id, callsign }) {
+  if (userId) {
+    const hit = lastSeenNetInfo.get(`user:${userId}`);
+    if (hit) return hit;
+  }
+  if (guestId) {
+    const hit = lastSeenNetInfo.get(`guest:${guestId}`);
+    if (hit) return hit;
+  }
+  if (id) {
+    const hit =
+      lastSeenNetInfo.get(`user:${id}`) ||
+      lastSeenNetInfo.get(`guest:${id}`) ||
+      [...lastSeenNetInfo.values()].find((v) => v.id === id);
+    if (hit) return hit;
+  }
+  if (callsign) {
+    const lower = callsign.toLowerCase();
+    const legacy = lastSeenNetInfo.get(`guest-name:${lower}`) || lastSeenNetInfo.get(`guest:${lower}`);
+    if (legacy) return legacy;
+    let latest = null;
+    for (const v of lastSeenNetInfo.values()) {
+      if ((v.displayName || '').toLowerCase() === lower) {
+        if (!latest || String(v.lastSeen) > String(latest.lastSeen)) latest = v;
+      }
+    }
+    if (latest) return latest;
+  }
+  return null;
+}
+
+async function buildAdminTelemetryPayload(adminToken) {
+  const merged = new Map();
+
+  // 1. Seed with server in-memory telemetry (both accounts & guests)
+  for (const rec of lastSeenNetInfo.values()) {
+    merged.set(rec.identityKey, {
+      id: rec.id,
+      identityKey: rec.identityKey,
+      userId: rec.userId,
+      guestId: rec.guestId,
+      isGuest: rec.isGuest,
+      displayName: rec.displayName,
+      callsign: rec.displayName,
+      source: rec.source || 'web',
+      mode: rec.mode || '',
+      map: rec.map || '',
+      kit: rec.kit || '',
+      ip: rec.ip || '',
+      country: rec.country || '',
+      countryCode: rec.countryCode || '',
+      city: rec.city || '',
+      lastSeen: rec.lastSeen,
+      lastSeenAt: rec.lastSeen,
+      online: false,
+      status: 'OFFLINE',
+      roomCode: null,
+      isAdmin: Boolean(ADMIN_USER_ID && rec.userId && String(rec.userId).toLowerCase() === ADMIN_USER_ID),
+    });
+  }
+
+  // 2. Overlay live connected Socket.io clients so active sessions show LIVE status + freshest metadata
+  for (const sock of io.sockets.sockets.values()) {
+    const meta = clientMeta.get(sock.id);
+    const ident = socketIdentity.get(sock.id);
+    const room = sock.data.roomCode ? rooms.get(sock.data.roomCode) : null;
+    const member = room ? room.members.find((m) => m.socketId === sock.id) : null;
+    const userId = ident?.userId ?? null;
+    const guestId = meta?.guestId || null;
+    const isGuest = !userId;
+    const displayName = (member?.name || ident?.username || meta?.callsign || (isGuest ? 'Guest' : 'Operator')).trim();
+    const key = userId
+      ? `user:${userId}`
+      : guestId
+        ? `guest:${guestId}`
+        : `guest-name:${displayName.toLowerCase()}`;
+    const existing = merged.get(key);
+    const nowIso = new Date().toISOString();
+    merged.set(key, {
+      id: userId || guestId || existing?.id || sock.id,
+      identityKey: key,
+      userId,
+      guestId: guestId || existing?.guestId || null,
+      isGuest,
+      displayName,
+      callsign: displayName,
+      source: meta?.source === 'itch' ? 'itch' : existing?.source || 'web',
+      mode: room?.mode || existing?.mode || '',
+      map: room?.map || existing?.map || '',
+      kit: member?.kit || meta?.kit || existing?.kit || '',
+      ip: meta?.ip || existing?.ip || '',
+      country: meta?.country || existing?.country || '',
+      countryCode: meta?.countryCode || existing?.countryCode || '',
+      city: meta?.city || existing?.city || '',
+      lastSeen: nowIso,
+      lastSeenAt: nowIso,
+      online: true,
+      status: room ? 'IN_ROOM' : 'LOBBY',
+      roomCode: room ? room.code : null,
+      isAdmin: isSocketAdmin(sock.id),
+    });
+  }
+
+  // 3. Supplement with historical Supabase `player_network_info` rows if configured (survives server restarts)
+  if (SUPABASE_URL && SUPABASE_KEY && adminToken) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      const resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/player_network_info?select=identity_key,user_id,callsign,is_guest,last_ip,last_country,last_country_code,last_city,last_seen_at&order=last_seen_at.desc&limit=250`,
+        {
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${adminToken}`,
+          },
+          signal: controller.signal,
+        },
+      );
+      clearTimeout(timer);
+      if (resp.ok) {
+        const rows = await resp.json();
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const key = String(row.identity_key || '').trim();
+            if (!key) continue;
+            const prev = merged.get(key);
+            const rowSeen = String(row.last_seen_at || '');
+            if (prev) {
+              // Fill in any missing geo/ip without overwriting fresher in-memory data
+              if (!prev.ip && row.last_ip) prev.ip = String(row.last_ip);
+              if (!prev.country && row.last_country) prev.country = String(row.last_country);
+              if (!prev.countryCode && row.last_country_code) prev.countryCode = String(row.last_country_code);
+              if (!prev.city && row.last_city) prev.city = String(row.last_city);
+              continue;
+            }
+            const uid = row.user_id ? String(row.user_id) : null;
+            const isGuest = Boolean(row.is_guest) || !uid;
+            const parsedId = uid || key.replace(/^guest:/, '');
+            const displayName = String(row.callsign || (isGuest ? 'Guest' : 'Operator'));
+            merged.set(key, {
+              id: parsedId,
+              identityKey: key,
+              userId: uid,
+              guestId: isGuest ? parsedId : null,
+              isGuest,
+              displayName,
+              callsign: displayName,
+              source: 'web',
+              mode: '',
+              map: '',
+              kit: '',
+              ip: String(row.last_ip || ''),
+              country: String(row.last_country || ''),
+              countryCode: String(row.last_country_code || ''),
+              city: String(row.last_city || ''),
+              lastSeen: rowSeen,
+              lastSeenAt: rowSeen,
+              online: false,
+              status: 'OFFLINE',
+              roomCode: null,
+              isAdmin: Boolean(ADMIN_USER_ID && uid && uid.toLowerCase() === ADMIN_USER_ID),
+            });
+          }
+        }
+      }
+    } catch {
+      /* fail silently — server in-memory telemetry is still returned */
+    }
+  }
+
+  const players = [...merged.values()].sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return String(b.lastSeen || '').localeCompare(String(a.lastSeen || ''));
+  });
+
+  let guestCount = 0;
+  let accountCount = 0;
+  let onlineCount = 0;
+  for (const p of players) {
+    if (p.isGuest) guestCount++;
+    else accountCount++;
+    if (p.online) onlineCount++;
+  }
+
+  return {
+    players: players.slice(0, 300),
+    totalCount: players.length,
+    guestCount,
+    accountCount,
+    onlineCount,
+  };
+}
 
 /**
  * Persists only the latest IP/country/city for an account or guest in memory and
@@ -415,127 +1128,36 @@ function persistSocketNetInfo(socketId) {
   const userId = ident?.userId ?? null;
   const isGuest = !userId;
   const callsign = String(ident?.username || meta.callsign || '').trim().slice(0, 24);
-  if (!userId && !callsign) return;
+  if (!userId && !meta.guestId && !callsign) return;
 
-  const identityKey = userId ? `user:${userId}` : `guest:${callsign.toLowerCase()}`;
-  const nowIso = new Date().toISOString();
-  const record = {
-    identityKey,
+  recordPlayerTelemetry({
     userId,
-    callsign: callsign || 'Guest',
+    guestId: meta.guestId || null,
     isGuest,
+    displayName: callsign || 'Guest',
+    source: meta.source || 'web',
+    kit: meta.kit || '',
     ip: meta.ip,
-    country: meta.country || '',
-    countryCode: meta.countryCode || '',
-    city: meta.city || '',
-    lastSeenAt: nowIso,
-  };
-
-  if (lastSeenNetInfo.size >= 800 && !lastSeenNetInfo.has(identityKey)) {
-    const oldest = lastSeenNetInfo.keys().next().value;
-    if (oldest) lastSeenNetInfo.delete(oldest);
-  }
-  lastSeenNetInfo.set(identityKey, record);
-
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
-  const dedupSig = `${identityKey}|${record.callsign}|${record.ip}|${record.countryCode}|${record.city}`;
-  if (meta.lastPersistedSig === dedupSig && Date.now() - (meta.lastPersistedAt || 0) < 60_000) return;
-  meta.lastPersistedSig = dedupSig;
-  meta.lastPersistedAt = Date.now();
-
-  void fetch(`${SUPABASE_URL}/rest/v1/player_network_info?on_conflict=identity_key`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      Prefer: 'resolution=merge-duplicates,return=minimal',
+    geo: {
+      country: meta.country || '',
+      countryCode: meta.countryCode || '',
+      city: meta.city || '',
     },
-    body: JSON.stringify({
-      identity_key: identityKey,
-      user_id: userId,
-      callsign: record.callsign,
-      is_guest: isGuest,
-      last_ip: record.ip,
-      last_country: record.country,
-      last_country_code: record.countryCode,
-      last_city: record.city,
-      last_seen_at: nowIso,
-    }),
-  }).catch(() => {});
+  });
 }
 
-function extractClientIp(socket) {
-  const headers = socket?.handshake?.headers || {};
-  const xff = headers['x-forwarded-for'];
-  const cfIp = headers['cf-connecting-ip'];
-  let raw = '';
-  if (typeof xff === 'string' && xff.trim()) {
-    raw = xff.split(',')[0].trim();
-  } else if (Array.isArray(xff) && xff[0]) {
-    raw = String(xff[0]).split(',')[0].trim();
-  } else if (typeof cfIp === 'string' && cfIp.trim()) {
-    raw = cfIp.trim();
-  } else if (socket?.handshake?.address) {
-    raw = String(socket.handshake.address).trim();
-  }
-  if (raw.startsWith('::ffff:')) raw = raw.slice(7);
-  return raw.slice(0, 64);
-}
-
-function isPrivateOrLocalIp(ip) {
-  if (!ip) return true;
-  if (ip === '::1' || ip === '127.0.0.1' || ip === 'localhost') return true;
-  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('127.')) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
-  return false;
-}
-
-/** Non-blocking approximate IP geolocation via ipwho.is with in-memory cache & 2.5s timeout. */
-async function resolveApproxGeo(ip, cfCountry) {
-  const fallback = { country: '', countryCode: cfCountry || '', city: '' };
-  if (!ip || isPrivateOrLocalIp(ip)) return fallback;
-
+async function verifyUserTokenForTelemetry(expectedUserId, accessToken) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return true;
+  if (!accessToken || typeof accessToken !== 'string' || accessToken.length < 20) return false;
+  const cacheKey = `${expectedUserId}:${accessToken.slice(-24)}`;
   const now = Date.now();
-  const cached = ipGeoCache.get(ip);
-  if (cached && now - cached.at < IP_GEO_TTL_MS) {
-    return cached.geo;
-  }
+  const cached = userTokenCache.get(cacheKey);
+  if (cached && cached.until > now) return cached.ok;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    const resp = await fetch(
-      `https://ipwho.is/${encodeURIComponent(ip)}?fields=success,country,country_code,city,region`,
-      { signal: controller.signal },
-    );
-    clearTimeout(timer);
-    if (!resp.ok) return fallback;
-    const data = await resp.json();
-    if (!data || data.success === false) return fallback;
-
-    const geo = {
-      country: typeof data.country === 'string' ? data.country.slice(0, 48) : '',
-      countryCode:
-        typeof data.country_code === 'string' && /^[A-Za-z]{2}$/.test(data.country_code)
-          ? data.country_code.toUpperCase()
-          : cfCountry || '',
-      city: typeof data.city === 'string' && data.city.trim()
-        ? data.city.trim().slice(0, 48)
-        : typeof data.region === 'string'
-          ? data.region.trim().slice(0, 48)
-          : '',
-    };
-    if (ipGeoCache.size >= 500) {
-      const oldestKey = ipGeoCache.keys().next().value;
-      if (oldestKey) ipGeoCache.delete(oldestKey);
-    }
-    ipGeoCache.set(ip, { at: now, geo });
-    return geo;
-  } catch {
-    return fallback;
-  }
+  const ok = await verifySupabaseUser(expectedUserId, accessToken);
+  if (userTokenCache.size > 500) userTokenCache.clear();
+  userTokenCache.set(cacheKey, { ok, until: now + (ok ? 60_000 : 10_000) });
+  return ok;
 }
 
 /**
@@ -809,32 +1431,33 @@ function removeFromRoom(socket, reason = 'left') {
 
 io.on('connection', (socket) => {
   const clientIp = extractClientIp(socket);
-  const rawCf = String(socket?.handshake?.headers?.['cf-ipcountry'] || '').trim().toUpperCase();
-  const cfCountry = /^[A-Z]{2}$/.test(rawCf) && rawCf !== 'XX' && rawCf !== 'T1' ? rawCf : '';
+  const headerGeo = extractProxyGeo(socket?.handshake?.headers);
+  const instantGeo = getInstantGeo(clientIp, headerGeo);
 
   const initialMeta = {
     connectedAt: Date.now(),
     callsign: '',
+    guestId: '',
     source: detectSocketSource(socket),
     ping: 0,
     level: 1,
     kit: 'assault',
     skin: { color: '#3d8bff', head: 'bandana', visor: 'none', weapon: 'default', backGear: 'none' },
     ip: clientIp,
-    country: '',
-    countryCode: cfCountry,
-    city: '',
+    country: instantGeo.country,
+    countryCode: instantGeo.countryCode,
+    city: instantGeo.city,
   };
   clientMeta.set(socket.id, initialMeta);
 
   // Fire-and-forget non-blocking geo resolution (admin-only metadata; never delays connection)
-  if (clientIp && !isPrivateOrLocalIp(clientIp)) {
-    void resolveApproxGeo(clientIp, cfCountry).then((geo) => {
+  if (clientIp && !isPrivateOrLocalIp(clientIp) && (!instantGeo.city || !instantGeo.country)) {
+    void resolveApproxGeo(clientIp, headerGeo).then((geo) => {
       const cur = clientMeta.get(socket.id);
       if (!cur) return;
-      cur.country = geo.country;
+      cur.country = geo.country || cur.country;
       cur.countryCode = geo.countryCode || cur.countryCode;
-      cur.city = geo.city;
+      cur.city = geo.city || cur.city;
       persistSocketNetInfo(socket.id);
     });
   }
@@ -860,6 +1483,8 @@ io.on('connection', (socket) => {
     if (!meta) return;
     if (payload?.source === 'itch' || payload?.source === 'web') meta.source = payload.source;
     if (payload?.callsign) meta.callsign = String(payload.callsign).trim().slice(0, 16);
+    const gid = sanitizeTelemetryId(payload?.guestId);
+    if (gid) meta.guestId = gid;
     if (payload?.level) meta.level = Math.max(1, Number(payload.level) || 1);
     if (payload?.kit) meta.kit = String(payload.kit).slice(0, 20);
     if (payload?.skin && typeof payload.skin === 'object') meta.skin = payload.skin;

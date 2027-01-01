@@ -24,6 +24,8 @@ import { formatJoinDate, formatTimePlayed } from './SocialPanel';
 export interface ProfileTarget {
   name: string;
   userId?: string;
+  guestId?: string;
+  isGuest?: boolean;
   level?: number;
   isBot?: boolean;
   isAdmin?: boolean;
@@ -73,6 +75,25 @@ function countryCodeToFlag(cc?: string): string {
   return String.fromCodePoint(0x1f1e6 + up.charCodeAt(0) - 65, 0x1f1e6 + up.charCodeAt(1) - 65);
 }
 
+function fmtRelativeLastSeen(iso: string | null | undefined): { short: string; full: string } {
+  if (!iso) return { short: 'Recorded', full: '' };
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return { short: 'Recorded', full: '' };
+  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  let rel = 'Just now';
+  if (sec >= 5 && sec < 60) rel = `${sec}s ago`;
+  else if (sec >= 60 && sec < 3600) rel = `${Math.floor(sec / 60)}m ago`;
+  else if (sec >= 3600 && sec < 48 * 3600) rel = `${Math.floor(sec / 3600)}h ago`;
+  else if (sec >= 48 * 3600) rel = `${Math.floor(sec / 86400)}d ago`;
+  const exact = new Date(ts).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return { short: `${rel} • ${exact}`, full: exact };
+}
+
 /**
  * Reusable dark-gold tactical Player Profile Modal.
  * Works identically from the Lobby and mid-match (without pausing or disrupting online gameplay).
@@ -118,15 +139,20 @@ export class ProfileModal {
     this.devInfoData = null;
     this.devIpCopied = false;
 
+    const isKnownGuest = Boolean(target.isGuest && !target.userId);
     const isSelf =
       Boolean(target.isSelf) ||
       (!target.isBot &&
         ((Boolean(target.userId) && target.userId === this.deps.profile.userId) ||
-          (!target.userId && cleanName.toLowerCase() === this.deps.profile.data.name.trim().toLowerCase())));
+          (Boolean(target.guestId) && this.deps.profile.isGuest && target.guestId === this.deps.profile.guestId) ||
+          (!target.userId &&
+            !target.guestId &&
+            !isKnownGuest &&
+            cleanName.toLowerCase() === this.deps.profile.data.name.trim().toLowerCase())));
     this.currentTarget.isSelf = isSelf;
 
     const token = ++this.fetchToken;
-    this.loading = !target.isBot && !isSelf;
+    this.loading = !target.isBot && !isSelf && !isKnownGuest;
 
     if (!this.backdrop) {
       this.backdrop = document.createElement('div');
@@ -161,7 +187,7 @@ export class ProfileModal {
 
     this.render();
 
-    if (!target.isBot && !isSelf) {
+    if (!target.isBot && !isSelf && !isKnownGuest) {
       void fetchPublicPlayerProfile({ userId: target.userId, username: cleanName })
         .then((res) => {
           if (token !== this.fetchToken || !this.isOpen) return;
@@ -266,6 +292,7 @@ export class ProfileModal {
 
     const skin: SkinLoadout = isSelf ? p.data.equipped : cloud?.equipped ?? t.skin ?? DEFAULT_SKIN;
     const targetUserId = isSelf ? p.userId : cloud?.userId ?? t.userId ?? null;
+    const targetGuestId = isSelf && p.isGuest ? p.guestId : t.guestId ?? null;
     const isAdmin =
       Boolean(t.isAdmin) ||
       (Boolean(targetUserId) && displayName.trim().toLowerCase() === ADMIN_USERNAME.toLowerCase());
@@ -366,9 +393,19 @@ export class ProfileModal {
             : d.countryCode
               ? `${flag ? `${flag} ` : ''}${d.countryCode}`
               : 'Unknown';
-          const cityDisplay = d.city || 'Unknown';
+          const cityDisplay = d.city || '—';
           const ipVal = d.ip || '—';
+          const resolvedIsGuest = typeof d.isGuest === 'boolean' ? d.isGuest : Boolean(t.isGuest || !targetUserId);
+          const resolvedId = d.id || targetUserId || targetGuestId || '';
+          const seenFmt = fmtRelativeLastSeen(d.lastSeen || d.lastSeenAt);
           devBody = `<div class="pm-dev-box">
+            <div class="pm-dev-row">
+              <span class="pm-dev-lbl">Identity</span>
+              <span class="pm-dev-val">
+                <span class="dev-tag ${resolvedIsGuest ? 'guest' : 'acct'}">${resolvedIsGuest ? 'GUEST' : 'ACCOUNT'}</span>
+                ${resolvedId ? `<code style="margin-left:5px;font-size:10.5px;opacity:0.8;" title="${esc(resolvedId)}">${esc(resolvedId.length > 18 ? `${resolvedId.slice(0, 18)}…` : resolvedId)}</code>` : ''}
+              </span>
+            </div>
             <div class="pm-dev-row">
               <span class="pm-dev-lbl">Last IP</span>
               <div class="pm-dev-ip-val">
@@ -385,8 +422,8 @@ export class ProfileModal {
               <span class="pm-dev-val">${esc(cityDisplay)}</span>
             </div>
             <div class="pm-dev-row">
-              <span class="pm-dev-lbl">Telemetry</span>
-              <span class="pm-dev-val ${d.online ? 'live' : ''}">${d.online ? '● Live Connection' : d.lastSeenAt ? `Last seen ${esc(formatJoinDate(d.lastSeenAt))}` : 'Recorded'}</span>
+              <span class="pm-dev-lbl">Last Seen</span>
+              <span class="pm-dev-val ${d.online ? 'live' : ''}" title="${esc(seenFmt.full)}">${d.online ? '● Online now' : esc(seenFmt.short)}</span>
             </div>
           </div>`;
         } else {
@@ -451,10 +488,10 @@ export class ProfileModal {
 
     this.bindCommonEvents(skin);
     this.bindFriendActions();
-    if (viewerIsAdmin) this.bindDevInfoEvents(targetUserId, displayName);
+    if (viewerIsAdmin) this.bindDevInfoEvents(targetUserId, targetGuestId, displayName);
   }
 
-  private bindDevInfoEvents(targetUserId: string | null, callsign: string): void {
+  private bindDevInfoEvents(targetUserId: string | null, targetGuestId: string | null, callsign: string): void {
     if (!this.backdrop) return;
     this.backdrop.querySelector('[data-pm-toggle-dev]')?.addEventListener('click', () => {
       this.deps.onUiSound();
@@ -468,6 +505,7 @@ export class ProfileModal {
             const jwt = (await this.deps.getAdminAccessToken?.()) || '';
             const info = await fetchAdminPlayerNetInfo(jwt, {
               userId: targetUserId || undefined,
+              guestId: targetGuestId || undefined,
               callsign,
             });
             if (token !== this.fetchToken || !this.isOpen) return;

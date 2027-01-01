@@ -162,6 +162,7 @@ export class Menu {
     });
     void this.social.init().then(() => {
       this.syncLobbyPresence();
+      this.cb.onIdentityChanged?.();
     });
   }
 

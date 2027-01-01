@@ -10,10 +10,12 @@ import {
   adminSetSkins,
   adminUpdateStats,
   fetchAdminAnalytics,
+  fetchAdminTelemetry,
   fetchLiveServerStats,
   isAdminAccount,
   renderStyledNameHtml,
   type AdminPlayerRecord,
+  type AdminTelemetrySummary,
   type AnalyticsSummary,
   type LiveServerStats,
 } from '../services/admin';
@@ -56,12 +58,26 @@ function fmtAgo(iso: string | null): string {
   const ms = Date.now() - Date.parse(iso);
   if (Number.isNaN(ms)) return '—';
   const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 5) return 'Just now';
   if (sec < 60) return `${sec}s ago`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}m ago`;
   const hr = Math.floor(min / 60);
   if (hr < 48) return `${hr}h ago`;
   return `${Math.floor(hr / 24)}d ago`;
+}
+
+function fmtExactTime(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 function fmtConnectedFor(iso: string): string {
@@ -81,16 +97,22 @@ function fmtGeoLocation(c: { city?: string; country?: string; countryCode?: stri
   const cc = c.countryCode ? c.countryCode.toUpperCase() : '';
   const city = (c.city || '').trim();
   const country = (c.country || '').trim();
+  if (city && country) {
+    return {
+      short: `${flag ? `${flag} ` : ''}${city}, ${country}`,
+      full: `${city}, ${country}${cc ? ` (${cc})` : ''}`,
+    };
+  }
   if (city && cc) {
     return {
       short: `${flag ? `${flag} ` : ''}${city}, ${cc}`,
-      full: `${city}${country ? `, ${country}` : ` (${cc})`}`,
+      full: `${city} (${cc})`,
     };
   }
   if (country) {
     return {
       short: `${flag ? `${flag} ` : ''}${country}`,
-      full: country,
+      full: `${country}${cc ? ` (${cc})` : ''}`,
     };
   }
   if (cc) {
@@ -98,6 +120,9 @@ function fmtGeoLocation(c: { city?: string; country?: string; countryCode?: stri
       short: `${flag ? `${flag} ` : ''}${cc}`,
       full: cc,
     };
+  }
+  if (city) {
+    return { short: city, full: city };
   }
   return { short: 'Unknown', full: 'Unknown location' };
 }
@@ -121,6 +146,8 @@ export class AdminPanel {
 
   private liveStats: LiveServerStats | null = null;
   private analytics: AnalyticsSummary | null = null;
+  private telemetry: AdminTelemetrySummary | null = null;
+  private telemetryFilter: 'all' | 'guests' | 'accounts' = 'all';
   private players: AdminPlayerRecord[] = [];
   private playerSearch = '';
   private announceTarget = 'ALL';
@@ -193,26 +220,32 @@ export class AdminPanel {
     try {
       const token = await this.cb.getFreshAccessToken();
       if (this.tab === 'analytics') {
-        const [analyticsRes, liveRes] = await Promise.allSettled([
+        const [analyticsRes, liveRes, telemetryRes] = await Promise.allSettled([
           fetchAdminAnalytics(),
           token ? fetchLiveServerStats(token) : Promise.reject(new Error('Missing JWT')),
+          token ? fetchAdminTelemetry(token) : Promise.reject(new Error('Missing JWT')),
         ]);
         if (analyticsRes.status === 'fulfilled') {
           this.analytics = analyticsRes.value;
-        } else {
-          this.statusErr = true;
-          this.statusMsg = `Analytics query failed: ${analyticsRes.reason instanceof Error ? analyticsRes.reason.message : String(analyticsRes.reason)}`;
         }
         if (liveRes.status === 'fulfilled') {
           this.liveStats = liveRes.value;
+        }
+        if (telemetryRes.status === 'fulfilled') {
+          this.telemetry = telemetryRes.value;
+        }
+        if (analyticsRes.status === 'rejected' && telemetryRes.status === 'rejected') {
+          this.statusErr = true;
+          this.statusMsg = `Analytics query failed: ${analyticsRes.reason instanceof Error ? analyticsRes.reason.message : String(analyticsRes.reason)}`;
         }
       } else if (this.tab === 'rooms') {
         if (!token) throw new Error('Missing Supabase access token.');
         this.liveStats = await fetchLiveServerStats(token);
       } else {
-        const [playersRes, liveRes] = await Promise.allSettled([
+        const [playersRes, liveRes, telemetryRes] = await Promise.allSettled([
           adminListPlayers(this.playerSearch),
           token ? fetchLiveServerStats(token) : Promise.reject(new Error('Missing JWT')),
+          token ? fetchAdminTelemetry(token) : Promise.reject(new Error('Missing JWT')),
         ]);
         if (playersRes.status === 'fulfilled') {
           this.players = playersRes.value;
@@ -221,6 +254,9 @@ export class AdminPanel {
         }
         if (liveRes.status === 'fulfilled') {
           this.liveStats = liveRes.value;
+        }
+        if (telemetryRes.status === 'fulfilled') {
+          this.telemetry = telemetryRes.value;
         }
       }
     } catch (err) {
@@ -293,15 +329,24 @@ export class AdminPanel {
   private renderAnalyticsHtml(): string {
     const a = this.analytics;
     const live = this.liveStats;
+    const tel = this.telemetry;
     const nonAdmin = live ? (live.onlineNonAdmin ?? live.onlinePlayers) : null;
-    const onlineNow = nonAdmin !== null ? String(nonAdmin) : '—';
+    const onlineNow = nonAdmin !== null ? String(nonAdmin) : tel ? String(tel.onlineCount) : '—';
     const onlineSub = live
       ? `Excl. Admin • ${live.onlinePlayers} Total Socket${live.onlinePlayers === 1 ? '' : 's'}`
       : 'Render Socket.io';
     const activeRooms = live ? String(live.activeRooms) : '—';
     const sessionsToday = a ? String(a.sessionsToday) : '—';
-    const guestSplit = a ? `${a.guestCount}G / ${a.accountCount}A` : '—';
-    const sourceSplit = a ? `itch ${a.itchCount} • web ${a.webCount} (last ${a.totalSampled})` : 'Run migration_admin_panel.sql';
+    const guestSplit = a
+      ? `${a.guestCount}G / ${a.accountCount}A`
+      : tel
+        ? `${tel.guestCount}G / ${tel.accountCount}A`
+        : '—';
+    const sourceSplit = a
+      ? `itch ${a.itchCount} • web ${a.webCount} (last ${a.totalSampled})`
+      : tel
+        ? `${tel.totalCount} tracked (server telemetry)`
+        : 'Run migration_admin_panel.sql';
     const avgPlay = a ? fmtDur(a.avgPlaytimeSec) : '—';
 
     const rankBlock = (title: string, list: { key: string; count: number }[]) => {
@@ -325,35 +370,101 @@ export class AdminPanel {
     };
 
     const liveClients = live?.connectedClients ?? [];
-    const findLiveNet = (uid: string | null, callsign: string) => {
+    const telPlayers = tel?.players ?? [];
+    const findNetRecord = (uid: string | null, callsign: string) => {
       const lower = callsign.trim().toLowerCase();
-      return liveClients.find(
+      const liveHit = liveClients.find(
         (c) => (uid && c.userId && c.userId === uid) || (lower && c.callsign.trim().toLowerCase() === lower),
       );
+      if (liveHit && (liveHit.ip || liveHit.country || liveHit.city)) {
+        return {
+          ip: liveHit.ip || '',
+          city: liveHit.city || '',
+          country: liveHit.country || '',
+          countryCode: liveHit.countryCode || '',
+          guestId: liveHit.guestId || null,
+          lastSeen: null as string | null,
+        };
+      }
+      const telHit = telPlayers.find(
+        (p) => (uid && p.userId && p.userId === uid) || (lower && p.displayName.trim().toLowerCase() === lower),
+      );
+      if (telHit) {
+        return {
+          ip: telHit.ip || '',
+          city: telHit.city || '',
+          country: telHit.country || '',
+          countryCode: telHit.countryCode || '',
+          guestId: telHit.guestId || null,
+          lastSeen: telHit.lastSeen || null,
+        };
+      }
+      return null;
     };
+
+    const filteredTel = telPlayers.filter((p) => {
+      if (this.telemetryFilter === 'guests') return p.isGuest;
+      if (this.telemetryFilter === 'accounts') return !p.isGuest;
+      return true;
+    });
+
+    const telemetryRowsHtml =
+      filteredTel.length === 0
+        ? `<tr><td colspan="6" class="dev-empty-cell">${
+            tel
+              ? 'No matching players captured yet.'
+              : 'Waiting for streka-server telemetry...'
+          }</td></tr>`
+        : filteredTel
+            .slice(0, 80)
+            .map((p) => {
+              const loc = fmtGeoLocation(p);
+              const locShort = p.ip || loc.short !== 'Unknown' ? loc.short : '—';
+              const statusLabel = p.online
+                ? p.status === 'IN_ROOM'
+                  ? 'IN ROOM'
+                  : 'ONLINE'
+                : p.isGuest
+                  ? 'GUEST'
+                  : 'OFFLINE';
+              const idHint = p.isGuest ? p.guestId || p.id : p.userId || p.id;
+              return `<tr class="${p.isAdmin ? 'dev-row-admin' : ''}">
+                <td>
+                  <b class="clickable-name" data-dev-prof-name="${esc(p.displayName)}" data-dev-prof-uid="${esc(p.userId ?? '')}" data-dev-prof-gid="${esc(p.guestId ?? '')}" data-dev-prof-guest="${p.isGuest ? '1' : '0'}" data-dev-prof-admin="${p.isAdmin ? '1' : '0'}" data-dev-prof-status="${esc(statusLabel)}" title="View Profile (${esc(idHint)})">${p.isAdmin ? renderStyledNameHtml(p.displayName, true) : esc(p.displayName)}</b>
+                  ${p.online ? '<span class="dev-tag live">LIVE</span>' : ''}
+                </td>
+                <td><span class="dev-tag ${p.isGuest ? 'guest' : 'acct'}">${p.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
+                <td><span class="dev-tag ${p.source === 'itch' ? 'gold' : ''}">${esc(p.source.toUpperCase())}</span></td>
+                <td class="dev-loc-cell" title="${esc(loc.full)}">${esc(locShort)}</td>
+                <td class="mono dev-ip-cell" title="${esc(p.ip || '—')}">${esc(p.ip || '—')}</td>
+                <td class="mono" title="${esc(fmtExactTime(p.lastSeen))}">${p.online ? '<span style="color:#4ade80;">Online</span> • ' : ''}${esc(fmtAgo(p.lastSeen))}</td>
+              </tr>`;
+            })
+            .join('');
 
     const rowsHtml =
       !a || a.recentSessions.length === 0
         ? `<tr><td colspan="8" class="dev-empty-cell">No non-admin sessions logged yet (Paulo42006 is excluded from tracking).</td></tr>`
         : a.recentSessions
             .map((r) => {
-              const liveMatch = findLiveNet(r.userId, r.callsign);
-              const ip = liveMatch?.ip || r.ip || '';
+              const netHit = findNetRecord(r.userId, r.callsign);
+              const ip = netHit?.ip || r.ip || '';
               const loc = fmtGeoLocation({
-                city: liveMatch?.city || r.city,
-                country: liveMatch?.country || r.country,
-                countryCode: liveMatch?.countryCode || r.countryCode,
+                city: netHit?.city || r.city,
+                country: netHit?.country || r.country,
+                countryCode: netHit?.countryCode || r.countryCode,
               });
               const locShort = ip || loc.short !== 'Unknown' ? loc.short : '—';
+              const bestLastSeen = netHit?.lastSeen && netHit.lastSeen > r.lastSeenAt ? netHit.lastSeen : r.lastSeenAt;
               return `<tr>
-                <td><b class="clickable-name" data-dev-prof-name="${esc(r.callsign)}" data-dev-prof-uid="${esc(r.userId ?? '')}" data-dev-prof-status="${r.isGuest ? 'GUEST' : ''}" title="View Profile">${esc(r.callsign)}</b></td>
+                <td><b class="clickable-name" data-dev-prof-name="${esc(r.callsign)}" data-dev-prof-uid="${esc(r.userId ?? '')}" data-dev-prof-gid="${esc(netHit?.guestId ?? '')}" data-dev-prof-guest="${r.isGuest ? '1' : '0'}" data-dev-prof-status="${r.isGuest ? 'GUEST' : ''}" title="View Profile">${esc(r.callsign)}</b></td>
                 <td><span class="dev-tag ${r.isGuest ? 'guest' : 'acct'}">${r.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
                 <td><span class="dev-tag">${r.source.toUpperCase()}</span></td>
                 <td class="dev-loc-cell" title="${esc(loc.full)}">${esc(locShort)}</td>
                 <td class="mono dev-ip-cell" title="${esc(ip || '—')}">${esc(ip || '—')}</td>
                 <td class="mono">${esc((r.mode || '—').toUpperCase())} • ${esc(r.map || '—')} • ${esc(r.kit || '—')}</td>
                 <td class="mono">${fmtDur(r.durationSeconds)}</td>
-                <td class="mono">${fmtAgo(r.lastSeenAt)}</td>
+                <td class="mono" title="${esc(fmtExactTime(bestLastSeen))}">${esc(fmtAgo(bestLastSeen))}</td>
               </tr>`;
             })
             .join('');
@@ -371,6 +482,30 @@ export class AdminPanel {
         ${rankBlock('Top Maps', a?.topMaps ?? [])}
         ${rankBlock('Top Modes', a?.topModes ?? [])}
         ${rankBlock('Top Kits', a?.topKits ?? [])}
+      </div>
+
+      <div class="dev-section-head dev-row-between" style="margin-top:6px;">
+        <span>Player Network Telemetry — Accounts &amp; Guests (${filteredTel.length})</span>
+        <div class="dev-btn-group">
+          <button type="button" class="dev-act-btn ${this.telemetryFilter === 'all' ? 'primary' : ''}" data-tel-filter="all">All (${tel?.totalCount ?? 0})</button>
+          <button type="button" class="dev-act-btn ${this.telemetryFilter === 'guests' ? 'primary' : ''}" data-tel-filter="guests">Guests (${tel?.guestCount ?? 0})</button>
+          <button type="button" class="dev-act-btn ${this.telemetryFilter === 'accounts' ? 'primary' : ''}" data-tel-filter="accounts">Accounts (${tel?.accountCount ?? 0})</button>
+        </div>
+      </div>
+      <div class="dev-table-wrap" style="margin-bottom:14px;">
+        <table class="dev-table compact">
+          <thead>
+            <tr>
+              <th>Player</th>
+              <th>Type</th>
+              <th>Source</th>
+              <th>Location</th>
+              <th>IP</th>
+              <th>Last Seen</th>
+            </tr>
+          </thead>
+          <tbody>${telemetryRowsHtml}</tbody>
+        </table>
       </div>
 
       <div class="dev-section-head">Recent Player Sessions (Last 30)</div>
@@ -444,7 +579,7 @@ export class AdminPanel {
                   const plIp = pl.ip || '—';
                   return `<tr class="${pl.isAdmin ? 'dev-row-admin' : ''}">
                     <td>
-                      <span class="clickable-name" data-dev-prof-name="${esc(pl.callsign)}" data-dev-prof-uid="${esc(pl.userId ?? '')}" data-dev-prof-lv="${pl.level}" data-dev-prof-admin="${pl.isAdmin ? '1' : '0'}" data-dev-prof-status="${rm.inMatch ? `IN MATCH • ${rm.mode.toUpperCase()}` : 'IN ROOM'}" title="View Profile">${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}</span>
+                      <span class="clickable-name" data-dev-prof-name="${esc(pl.callsign)}" data-dev-prof-uid="${esc(pl.userId ?? '')}" data-dev-prof-gid="${esc(pl.guestId ?? '')}" data-dev-prof-guest="${pl.isGuest ? '1' : '0'}" data-dev-prof-lv="${pl.level}" data-dev-prof-admin="${pl.isAdmin ? '1' : '0'}" data-dev-prof-status="${rm.inMatch ? `IN MATCH • ${rm.mode.toUpperCase()}` : 'IN ROOM'}" title="View Profile">${pl.isAdmin ? renderStyledNameHtml(pl.callsign, true) : `<b>${esc(pl.callsign)}</b>`}</span>
                       <span class="chat-lv">Lv.${pl.level}</span>
                       ${pl.isHost ? '<span class="dev-tag gold">HOST</span>' : ''}
                       ${pl.ghost ? '<span class="dev-tag purple">GHOST</span>' : pl.spectator ? '<span class="dev-tag">SPEC</span>' : ''}
@@ -563,7 +698,7 @@ export class AdminPanel {
 
               return `<tr class="${c.isAdmin ? 'dev-row-admin' : ''}">
                 <td>
-                  <span class="clickable-name" data-dev-prof-name="${esc(c.callsign)}" data-dev-prof-uid="${esc(c.userId ?? '')}" data-dev-prof-admin="${c.isAdmin ? '1' : '0'}" data-dev-prof-status="${c.status === 'IN_ROOM' ? 'IN ROOM' : 'ONLINE'}" title="View Profile">${c.isAdmin ? renderStyledNameHtml(c.callsign, true) : `<b>${esc(c.callsign)}</b>`}</span>
+                  <span class="clickable-name" data-dev-prof-name="${esc(c.callsign)}" data-dev-prof-uid="${esc(c.userId ?? '')}" data-dev-prof-gid="${esc(c.guestId ?? '')}" data-dev-prof-guest="${c.isGuest ? '1' : '0'}" data-dev-prof-admin="${c.isAdmin ? '1' : '0'}" data-dev-prof-status="${c.status === 'IN_ROOM' ? 'IN ROOM' : 'ONLINE'}" title="View Profile">${c.isAdmin ? renderStyledNameHtml(c.callsign, true) : `<b>${esc(c.callsign)}</b>`}</span>
                   ${isSelf ? '<span class="dev-tag acct">YOU</span>' : ''}
                 </td>
                 <td><span class="dev-tag ${c.isGuest ? 'guest' : 'acct'}">${c.isGuest ? 'GUEST' : 'ACCOUNT'}</span></td>
@@ -633,6 +768,7 @@ export class AdminPanel {
     const totalSkins = SKIN_ITEMS.length;
     const totalKits = KITS.length;
     const liveClients = this.liveStats?.connectedClients ?? [];
+    const telPlayers = this.telemetry?.players ?? [];
 
     const listHtml =
       this.players.length === 0
@@ -641,12 +777,14 @@ export class AdminPanel {
             .map((u) => {
               const reasonVal = this.banReasonDraft[u.userId] ?? u.banReason ?? '';
               const liveMatch = liveClients.find((c) => c.userId === u.userId);
-              const ip = liveMatch?.ip || u.ip || '';
+              const telMatch = telPlayers.find((t) => t.userId === u.userId);
+              const ip = liveMatch?.ip || telMatch?.ip || u.ip || '';
               const loc = fmtGeoLocation({
-                city: liveMatch?.city || u.city,
-                country: liveMatch?.country || u.country,
-                countryCode: liveMatch?.countryCode || u.countryCode,
+                city: liveMatch?.city || telMatch?.city || u.city,
+                country: liveMatch?.country || telMatch?.country || u.country,
+                countryCode: liveMatch?.countryCode || telMatch?.countryCode || u.countryCode,
               });
+              const seenIso = telMatch?.lastSeen && (!u.lastSeen || telMatch.lastSeen > u.lastSeen) ? telMatch.lastSeen : u.lastSeen;
               const netDisplay =
                 ip || loc.short !== 'Unknown'
                   ? `<span class="dev-player-net" title="${esc(`${loc.full}${ip ? ` • ${ip}` : ''}`)}">${esc(loc.short)}${ip ? ` • <span class="mono">${esc(ip)}</span>` : ''}</span>`
@@ -658,7 +796,7 @@ export class AdminPanel {
                     <span class="dev-tag acct">Lv. ${u.level} (${u.xp} XP)</span>
                     ${liveMatch ? '<span class="dev-tag live">ONLINE</span>' : ''}
                     ${u.banned ? `<span class="dev-tag danger">BANNED${u.banReason ? `: ${esc(u.banReason)}` : ''}</span>` : ''}
-                    <span class="dev-room-meta">Kills ${u.kills} • Wins ${u.wins} • Skins ${u.unlockedSkins.length}/${totalSkins} • Kits ${u.unlockedKits.length}/${totalKits} • Seen ${fmtAgo(u.lastSeen)}</span>
+                    <span class="dev-room-meta" title="${esc(fmtExactTime(seenIso))}">Kills ${u.kills} • Wins ${u.wins} • Skins ${u.unlockedSkins.length}/${totalSkins} • Kits ${u.unlockedKits.length}/${totalKits} • Seen ${fmtAgo(seenIso)}</span>
                     ${netDisplay}
                   </div>
                   <div class="dev-streka-readout">${strekasIconSvg(15)} <b>${u.strekas.toLocaleString()}</b></div>
@@ -715,6 +853,16 @@ export class AdminPanel {
       }
     });
 
+    r.querySelectorAll<HTMLElement>('[data-tel-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.telFilter as 'all' | 'guests' | 'accounts';
+        if (!next || next === this.telemetryFilter) return;
+        this.cb.onUiSound();
+        this.telemetryFilter = next;
+        this.render();
+      });
+    });
+
     r.querySelectorAll<HTMLElement>('[data-dev-prof-name]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -723,6 +871,8 @@ export class AdminPanel {
         this.cb.onOpenPlayerProfile?.({
           name,
           userId: el.dataset.devProfUid || undefined,
+          guestId: el.dataset.devProfGid || undefined,
+          isGuest: el.dataset.devProfGuest === '1' ? true : undefined,
           level: el.dataset.devProfLv ? Number(el.dataset.devProfLv) : undefined,
           isAdmin: el.dataset.devProfAdmin === '1',
           statusLabel: el.dataset.devProfStatus || undefined,

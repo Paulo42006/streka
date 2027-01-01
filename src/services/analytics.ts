@@ -1,8 +1,11 @@
 import type { Profile } from '../data/storage';
+import { SERVER_URL } from '../network/NetworkClient';
 import { getSupabase, isSupabaseConfigured } from './supabase';
 
 const ADMIN_USERNAME_LOWER = 'paulo42006';
 const HEARTBEAT_MS = 30_000;
+const TELEMETRY_PING_DEDUP_MS = 1_500;
+const TOKEN_CACHE_MS = 25_000;
 
 function makeUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -36,10 +39,13 @@ export function detectClientSource(): 'itch' | 'web' {
 }
 
 /**
- * Lightweight, fail-silent player session tracker (`public.player_sessions`).
- * - Tracks Guest and Logged-in sessions (heartbeats every 30s + match start/end + tab hide/unload).
- * - Automatically skips `Paulo42006` so developer testing never skews analytics.
- * - Never throws or blocks gameplay.
+ * Lightweight, fail-silent player telemetry & session tracker:
+ * - Server-side IP / Country / City / `last_seen` ping (`POST /api/telemetry/ping`)
+ *   immediately on app load, on identity change, on match start/end, every 30s, and on unload
+ *   for BOTH signed-in accounts and persistent guests (`streka_guest_id`).
+ * - Supabase session metrics (`public.player_sessions`) when configured (skips `Paulo42006`
+ *   so developer playtesting does not skew session KPIs).
+ * - Never throws or blocks rendering/gameplay even offline or during local dev.
  */
 export class SessionTracker {
   private profile: Profile;
@@ -48,6 +54,11 @@ export class SessionTracker {
   private startedAtMs = 0;
   private inserted = false;
   private inflight = false;
+  private pingInflight = false;
+  private lastPingSig = '';
+  private lastPingAt = 0;
+  private cachedToken = '';
+  private cachedTokenAt = 0;
   private timer = 0;
   private activeMode = '';
   private activeMap = '';
@@ -56,11 +67,13 @@ export class SessionTracker {
 
   private readonly onVisChange = (): void => {
     if (document.visibilityState === 'hidden') {
+      void this.sendTelemetryPing({ keepalive: true, force: true });
       void this.beat();
     }
   };
 
   private readonly onUnload = (): void => {
+    void this.sendTelemetryPing({ keepalive: true, force: true });
     void this.beat();
   };
 
@@ -69,13 +82,21 @@ export class SessionTracker {
   }
 
   start(): void {
-    if (this.timer || !isSupabaseConfigured()) return;
+    if (this.timer) return;
     this.resetSession();
-    // Initial insert slightly deferred so restoreAccountSession() finishes first when logged in
-    window.setTimeout(() => {
-      void this.beat();
-    }, 1800);
+
+    // Immediately capture IP, location & last_seen on app entry (never blocks rendering)
+    void this.sendTelemetryPing({ force: true });
+
+    // Initial Supabase session insert slightly deferred so restoreAccountSession() finishes first
+    if (isSupabaseConfigured()) {
+      window.setTimeout(() => {
+        void this.beat();
+      }, 1800);
+    }
+
     this.timer = window.setInterval(() => {
+      void this.sendTelemetryPing({ force: true });
       void this.beat();
     }, HEARTBEAT_MS);
     document.addEventListener('visibilitychange', this.onVisChange);
@@ -93,8 +114,13 @@ export class SessionTracker {
     window.removeEventListener('beforeunload', this.onUnload);
   }
 
-  /** Called when account identity changes (e.g. Guest -> Login or Logout -> Guest). */
+  /** Called when account identity or guest callsign changes (Login, Logout, Guest entry). */
   onIdentityChanged(): void {
+    const isAccount = !this.profile.isGuest && Boolean(this.profile.userId);
+    this.cachedToken = '';
+    this.cachedTokenAt = 0;
+    void this.sendTelemetryPing({ promoteFromGuest: isAccount });
+
     const nextKey = this.currentIdentityKey();
     if (nextKey !== this.sessionUserKey) {
       this.resetSession();
@@ -106,10 +132,12 @@ export class SessionTracker {
     this.activeMode = mode;
     this.activeMap = map;
     this.activeKit = kit;
+    void this.sendTelemetryPing({ force: true });
     void this.beat();
   }
 
   onMatchEnd(): void {
+    void this.sendTelemetryPing({ force: true });
     void this.beat();
   }
 
@@ -119,7 +147,7 @@ export class SessionTracker {
   }
 
   private currentIdentityKey(): string {
-    if (this.profile.isGuest || !this.profile.userId) return 'guest';
+    if (this.profile.isGuest || !this.profile.userId) return `guest:${this.profile.guestId}`;
     return `user:${this.profile.userId}`;
   }
 
@@ -128,6 +156,91 @@ export class SessionTracker {
     this.sessionUserKey = this.currentIdentityKey();
     this.startedAtMs = Date.now();
     this.inserted = false;
+  }
+
+  private async getOptionalAccessToken(): Promise<string> {
+    if (this.profile.isGuest || !this.profile.userId) return '';
+    const now = Date.now();
+    if (this.cachedToken && now - this.cachedTokenAt < TOKEN_CACHE_MS) {
+      return this.cachedToken;
+    }
+    try {
+      const sb = getSupabase();
+      if (!sb) return '';
+      const { data } = await sb.auth.getSession();
+      const tok = data.session?.access_token || '';
+      this.cachedToken = tok;
+      this.cachedTokenAt = now;
+      return tok;
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Sends a lightweight fire-and-forget telemetry ping to the game server (`POST /api/telemetry/ping`)
+   * so server-side IP, geo-IP (country/city), and `last_seen` are captured immediately on entry
+   * for both signed-in accounts and persistent guests.
+   */
+  async sendTelemetryPing(opts?: {
+    keepalive?: boolean;
+    promoteFromGuest?: boolean;
+    force?: boolean;
+  }): Promise<void> {
+    if (this.pingInflight && !opts?.keepalive) return;
+
+    const hasAccount = !this.profile.isGuest && Boolean(this.profile.userId);
+    const isGuest = !hasAccount;
+    const userId = hasAccount ? this.profile.userId : null;
+    const guestId = this.profile.guestId;
+    const id = hasAccount && userId ? userId : guestId;
+    const rawName = (this.profile.data.name || '').trim();
+    const displayName = (rawName || (isGuest ? 'Guest' : 'Operator')).slice(0, 24);
+    const mode = String(this.activeMode || this.profile.data.mode || 'tdm').slice(0, 16);
+    const map = String(this.activeMap || this.profile.data.map || 'industrial').slice(0, 24);
+    const kit = String(this.activeKit || this.profile.data.kit || 'assault').slice(0, 24);
+
+    const sig = `${id}|${isGuest ? 'G' : 'A'}|${displayName}|${mode}|${map}|${kit}`;
+    const now = Date.now();
+    if (!opts?.force && !opts?.keepalive && sig === this.lastPingSig && now - this.lastPingAt < TELEMETRY_PING_DEDUP_MS) {
+      return;
+    }
+    this.lastPingSig = sig;
+    this.lastPingAt = now;
+
+    const endpoint = `${SERVER_URL.replace(/\/+$/, '')}/api/telemetry/ping`;
+    const body = JSON.stringify({
+      id,
+      userId,
+      guestId,
+      isGuest,
+      displayName,
+      source: this.source,
+      mode,
+      map,
+      kit,
+      promoteFromGuest: Boolean(opts?.promoteFromGuest),
+    });
+
+    this.pingInflight = true;
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (hasAccount) {
+        // Avoid async getSession() on unload keepalive where synchronous dispatch is safest
+        const tok = opts?.keepalive ? this.cachedToken : await this.getOptionalAccessToken();
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+      }
+      await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body,
+        keepalive: Boolean(opts?.keepalive),
+      });
+    } catch {
+      /* fail silently — never interrupt rendering or offline local dev */
+    } finally {
+      this.pingInflight = false;
+    }
   }
 
   async beat(): Promise<void> {

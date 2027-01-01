@@ -44,6 +44,7 @@ export interface LiveRoomChatEntry {
 export interface LiveRoomPlayerStat {
   socketId: string;
   userId: string | null;
+  guestId?: string | null;
   callsign: string;
   isGuest: boolean;
   isAdmin?: boolean;
@@ -79,6 +80,7 @@ export interface LiveRoomStat {
 export interface ConnectedClientStat {
   socketId: string;
   userId: string | null;
+  guestId?: string | null;
   callsign: string;
   isGuest: boolean;
   isAdmin: boolean;
@@ -157,13 +159,49 @@ export interface AdminPlayerRecord {
   city?: string;
 }
 
-export interface AdminNetInfo {
-  found: boolean;
-  online: boolean;
+export interface TelemetryPlayerRecord {
+  id: string;
+  identityKey: string;
+  userId: string | null;
+  guestId: string | null;
+  isGuest: boolean;
+  displayName: string;
+  source: 'itch' | 'web';
+  mode: string;
+  map: string;
+  kit: string;
   ip: string;
   country: string;
   countryCode: string;
   city: string;
+  lastSeen: string;
+  online: boolean;
+  status: 'IN_ROOM' | 'LOBBY' | 'OFFLINE';
+  roomCode: string | null;
+  isAdmin?: boolean;
+}
+
+export interface AdminTelemetrySummary {
+  players: TelemetryPlayerRecord[];
+  totalCount: number;
+  guestCount: number;
+  accountCount: number;
+  onlineCount: number;
+}
+
+export interface AdminNetInfo {
+  found: boolean;
+  online: boolean;
+  id?: string;
+  userId?: string | null;
+  guestId?: string | null;
+  isGuest?: boolean;
+  displayName?: string;
+  ip: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  lastSeen?: string | null;
   lastSeenAt: string | null;
 }
 
@@ -189,6 +227,30 @@ export async function fetchLiveServerStats(accessToken: string): Promise<LiveSer
     throw new Error(body.error || `Server returned HTTP ${resp.status}`);
   }
   return (await resp.json()) as LiveServerStats;
+}
+
+/**
+ * Fetches unified server-side telemetry (registered accounts + persistent guests) from streka-server.
+ * Always includes live & recent IP, country, city, and `lastSeen` even when Supabase service-role
+ * persistence is not configured.
+ */
+export async function fetchAdminTelemetry(accessToken: string): Promise<AdminTelemetrySummary> {
+  const resp = await fetch(`${SERVER_URL.replace(/\/+$/, '')}/admin/telemetry`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!resp.ok) {
+    const body = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || `Server returned HTTP ${resp.status}`);
+  }
+  const raw = (await resp.json()) as Partial<AdminTelemetrySummary>;
+  const players = Array.isArray(raw.players) ? raw.players : [];
+  return {
+    players,
+    totalCount: Number(raw.totalCount ?? players.length),
+    guestCount: Number(raw.guestCount ?? players.filter((p) => p.isGuest).length),
+    accountCount: Number(raw.accountCount ?? players.filter((p) => !p.isGuest).length),
+    onlineCount: Number(raw.onlineCount ?? players.filter((p) => p.online).length),
+  };
 }
 
 export async function fetchAdminAnalytics(): Promise<AnalyticsSummary> {
@@ -325,7 +387,7 @@ export async function adminListPlayers(search: string): Promise<AdminPlayerRecor
  */
 export async function fetchAdminPlayerNetInfo(
   accessToken: string,
-  target: { userId?: string; callsign?: string },
+  target: { userId?: string; guestId?: string; id?: string; callsign?: string },
 ): Promise<AdminNetInfo> {
   const empty: AdminNetInfo = {
     found: false,
@@ -334,14 +396,17 @@ export async function fetchAdminPlayerNetInfo(
     country: '',
     countryCode: '',
     city: '',
+    lastSeen: null,
     lastSeenAt: null,
   };
   if (!accessToken) return empty;
 
-  // 1. Query streka-server admin endpoint (live socket -> in-memory history -> Supabase RPC)
+  // 1. Query streka-server admin endpoint (live socket -> in-memory telemetry -> Supabase fallback)
   try {
     const qs = new URLSearchParams();
     if (target.userId) qs.set('userId', target.userId);
+    if (target.guestId) qs.set('guestId', target.guestId);
+    if (target.id) qs.set('id', target.id);
     if (target.callsign) qs.set('callsign', target.callsign);
     const resp = await fetch(`${SERVER_URL.replace(/\/+$/, '')}/admin/net-info?${qs.toString()}`, {
       headers: { Authorization: `Bearer ${accessToken}` },
@@ -349,14 +414,21 @@ export async function fetchAdminPlayerNetInfo(
     if (resp.ok) {
       const data = (await resp.json()) as Partial<AdminNetInfo>;
       if (data?.found) {
+        const seen = data.lastSeen || data.lastSeenAt ? String(data.lastSeen || data.lastSeenAt) : null;
         return {
           found: true,
           online: Boolean(data.online),
+          id: data.id ? String(data.id) : undefined,
+          userId: data.userId ? String(data.userId) : null,
+          guestId: data.guestId ? String(data.guestId) : null,
+          isGuest: typeof data.isGuest === 'boolean' ? data.isGuest : undefined,
+          displayName: data.displayName ? String(data.displayName) : undefined,
           ip: String(data.ip || ''),
           country: String(data.country || ''),
           countryCode: String(data.countryCode || ''),
           city: String(data.city || ''),
-          lastSeenAt: data.lastSeenAt ? String(data.lastSeenAt) : null,
+          lastSeen: seen,
+          lastSeenAt: seen,
         };
       }
     }
@@ -364,24 +436,62 @@ export async function fetchAdminPlayerNetInfo(
     /* fall through to direct Supabase RPC */
   }
 
-  // 2. Fallback: direct admin-only Supabase SECURITY DEFINER RPC
+  // 2. Fallback: direct admin-only Supabase RLS table query (by guestId) + SECURITY DEFINER RPC
   const sb = getSupabase();
   if (!sb) return empty;
   try {
+    if (target.guestId) {
+      const { data: gRows, error: gErr } = await sb
+        .from('player_network_info')
+        .select('identity_key, user_id, callsign, is_guest, last_ip, last_country, last_country_code, last_city, last_seen_at')
+        .eq('identity_key', `guest:${target.guestId}`)
+        .limit(1);
+      if (!gErr && Array.isArray(gRows) && gRows.length > 0) {
+        const row = gRows[0] as Record<string, unknown>;
+        const seen = row.last_seen_at ? String(row.last_seen_at) : null;
+        return {
+          found: true,
+          online: false,
+          id: target.guestId,
+          userId: null,
+          guestId: target.guestId,
+          isGuest: true,
+          displayName: String(row.callsign || target.callsign || 'Guest'),
+          ip: String(row.last_ip || ''),
+          country: String(row.last_country || ''),
+          countryCode: String(row.last_country_code || ''),
+          city: String(row.last_city || ''),
+          lastSeen: seen,
+          lastSeenAt: seen,
+        };
+      }
+    }
+
     const { data, error } = await sb.rpc('admin_get_network_info', {
       p_user_id: target.userId || null,
       p_callsign: target.callsign || null,
     });
     if (!error && Array.isArray(data) && data.length > 0) {
       const row = data[0] as Record<string, unknown>;
+      const seen = row.last_seen_at ? String(row.last_seen_at) : null;
+      const uid = row.user_id ? String(row.user_id) : null;
+      const isGuest = Boolean(row.is_guest) || !uid;
+      const key = String(row.identity_key || '');
+      const parsedId = uid || key.replace(/^guest:/, '');
       return {
         found: true,
         online: false,
+        id: parsedId || undefined,
+        userId: uid,
+        guestId: isGuest && parsedId ? parsedId : null,
+        isGuest,
+        displayName: String(row.callsign || target.callsign || ''),
         ip: String(row.last_ip || ''),
         country: String(row.last_country || ''),
         countryCode: String(row.last_country_code || ''),
         city: String(row.last_city || ''),
-        lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+        lastSeen: seen,
+        lastSeenAt: seen,
       };
     }
   } catch {

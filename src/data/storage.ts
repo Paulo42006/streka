@@ -21,6 +21,49 @@ import { DEFAULT_SKIN, FREE_SKIN_IDS, SKIN_ITEMS, type SkinItem, type SkinLoadou
 
 const KEY = 'streka.save.v1';
 const GUEST_PROG_KEY = 'streka.guest.prog.v1';
+const GUEST_ID_KEY = 'streka_guest_id';
+
+let fallbackGuestId = '';
+
+function generateGuestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `guest_${crypto.randomUUID()}`;
+  }
+  const rand = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+  return `guest_${rand}`;
+}
+
+/**
+ * Returns a persistent, stable guest identifier stored in localStorage (`streka_guest_id`)
+ * so returning guests update their existing telemetry record instead of creating duplicates.
+ */
+export function getOrCreateGuestId(): string {
+  try {
+    const existing = localStorage.getItem(GUEST_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing.trim())) {
+      return existing.trim();
+    }
+    const created = generateGuestId();
+    localStorage.setItem(GUEST_ID_KEY, created);
+    return created;
+  } catch {
+    if (!fallbackGuestId) fallbackGuestId = generateGuestId();
+    return fallbackGuestId;
+  }
+}
+
+function stableGuestTag(guestId: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < guestId.length; i++) {
+    h ^= guestId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return 100 + (Math.abs(h) % 900);
+}
 
 export const STARTING_STREKAS = 500;
 export const CONTRABAND_CRATE_PRICE = 150;
@@ -175,12 +218,13 @@ export function computeFavoriteKit(usage: Partial<Record<KitId, number>>, fallba
   return bestCount > 0 ? bestKit : fallback;
 }
 
-export function createGuestSaveData(): SaveData {
+export function createGuestSaveData(guestId?: string): SaveData {
   const skinCounts: Record<string, number> = {};
   for (const id of FREE_SKIN_IDS) skinCounts[id] = 1;
+  const gid = guestId || getOrCreateGuestId();
   return {
     version: 1,
-    name: `Guest_${Math.floor(100 + Math.random() * 900)}`,
+    name: `Guest_${stableGuestTag(gid)}`,
     createdAt: new Date().toISOString(),
     coins: STARTING_STREKAS,
     xp: 0,
@@ -237,6 +281,8 @@ export class Profile {
   data: SaveData;
   isGuest = false;
   userId: string | null = null;
+  /** Persistent browser-scoped guest identifier (`localStorage['streka_guest_id']`). */
+  readonly guestId: string = getOrCreateGuestId();
   /** False only if `player_inventory` failed to load on login, preventing partial-read fallback from overwriting DB unlocks. */
   cloudInventoryHydrated = true;
   /** True if local same-account career stats were ahead of cloud during monotonic hydration and should be pushed up. */
@@ -325,7 +371,7 @@ export class Profile {
     this.isGuest = true;
     this.userId = null;
     this.cloudInventoryHydrated = true;
-    this.data = createGuestSaveData();
+    this.data = createGuestSaveData(this.guestId);
     this.data.muted = muted;
     this.data.masterVolume = masterVolume;
     this.data.sfxVolume = sfxVolume;
