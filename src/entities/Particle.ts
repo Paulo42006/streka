@@ -30,6 +30,8 @@ export interface Particle {
 const MAX_PARTICLES_HARD = 240;
 const MAX_BLOOD_DECALS = 42;
 const MAX_SCORCH_DECALS = 14;
+const BLOOD_DECAL_LIFE = 14;
+const SCORCH_DECAL_LIFE = 12;
 
 interface BloodBlob {
   x: number;
@@ -40,6 +42,7 @@ interface BloodBlob {
 interface BloodDecal {
   x: number;
   y: number;
+  life: number;
   count: number;
   b0: BloodBlob;
   b1: BloodBlob;
@@ -51,6 +54,7 @@ interface ScorchDecal {
   y: number;
   rx: number;
   ry: number;
+  life: number;
 }
 
 /**
@@ -65,6 +69,7 @@ export class ParticleSystem {
   private pool: Particle[] = [];
   private solids: Solid[];
   private glowSprites = new Map<string, HTMLCanvasElement>();
+  private scorchSprite: HTMLCanvasElement | null = null;
 
   // Zero-GC capped ring buffers for persistent blood splatters & explosion scorches
   private bloodRing: BloodDecal[] = [];
@@ -89,6 +94,7 @@ export class ParticleSystem {
       this.bloodRing.push({
         x: 0,
         y: 0,
+        life: 0,
         count: 0,
         b0: { x: 0, y: 0, r: 2 },
         b1: { x: 0, y: 0, r: 2 },
@@ -96,7 +102,7 @@ export class ParticleSystem {
       });
     }
     for (let i = 0; i < MAX_SCORCH_DECALS; i++) {
-      this.scorchRing.push({ x: 0, y: 0, rx: 0, ry: 0 });
+      this.scorchRing.push({ x: 0, y: 0, rx: 0, ry: 0, life: 0 });
     }
     // Pre-warm common dynamic glow sprites once at load
     this.getGlowSprite('255,190,90');
@@ -115,10 +121,19 @@ export class ParticleSystem {
     this.maxBloodDecals = Math.min(MAX_BLOOD_DECALS, Math.max(0, b.maxBloodDecals));
     this.maxScorchDecals = Math.min(MAX_SCORCH_DECALS, Math.max(0, b.maxScorchDecals));
     if (this.bloodCount > this.maxBloodDecals) {
+      for (let i = this.maxBloodDecals; i < this.bloodRing.length; i++) {
+        this.bloodRing[i].life = 0;
+        this.bloodRing[i].count = 0;
+      }
       this.bloodCount = this.maxBloodDecals;
       this.bloodWrite = this.maxBloodDecals > 0 ? this.bloodWrite % this.maxBloodDecals : 0;
     }
     if (this.scorchCount > this.maxScorchDecals) {
+      for (let i = this.maxScorchDecals; i < this.scorchRing.length; i++) {
+        this.scorchRing[i].life = 0;
+        this.scorchRing[i].rx = 0;
+        this.scorchRing[i].ry = 0;
+      }
       this.scorchCount = this.maxScorchDecals;
       this.scorchWrite = this.maxScorchDecals > 0 ? this.scorchWrite % this.maxScorchDecals : 0;
     }
@@ -152,6 +167,23 @@ export class ParticleSystem {
     return spr;
   }
 
+  private getScorchSprite(): HTMLCanvasElement | null {
+    if (!this.scorchSprite && typeof document !== 'undefined') {
+      const spr = document.createElement('canvas');
+      spr.width = 64;
+      spr.height = 64;
+      const sctx = spr.getContext('2d')!;
+      const g = sctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+      g.addColorStop(0, 'rgba(18, 13, 10, 0.34)');
+      g.addColorStop(0.45, 'rgba(20, 15, 12, 0.16)');
+      g.addColorStop(1, 'rgba(18, 13, 10, 0)');
+      sctx.fillStyle = g;
+      sctx.fillRect(0, 0, 64, 64);
+      this.scorchSprite = spr;
+    }
+    return this.scorchSprite;
+  }
+
   clear(): void {
     for (let i = 0; i < this.list.length; i++) {
       if (this.pool.length < MAX_PARTICLES_HARD) this.pool.push(this.list[i]);
@@ -161,6 +193,15 @@ export class ParticleSystem {
     this.bloodWrite = 0;
     this.scorchCount = 0;
     this.scorchWrite = 0;
+    for (let i = 0; i < this.bloodRing.length; i++) {
+      this.bloodRing[i].life = 0;
+      this.bloodRing[i].count = 0;
+    }
+    for (let i = 0; i < this.scorchRing.length; i++) {
+      this.scorchRing[i].life = 0;
+      this.scorchRing[i].rx = 0;
+      this.scorchRing[i].ry = 0;
+    }
   }
 
   add(p: Partial<Particle> & { kind: PKind; x: number; y: number }): Particle {
@@ -812,6 +853,7 @@ export class ParticleSystem {
     if (this.bloodCount < this.maxBloodDecals) this.bloodCount++;
     d.x = x;
     d.y = y;
+    d.life = BLOOD_DECAL_LIFE;
     d.count = Math.random() < 0.5 ? 2 : 3;
     d.b0.x = x + rand(-3, 3);
     d.b0.y = y + rand(-2, 2);
@@ -826,21 +868,43 @@ export class ParticleSystem {
     }
   }
 
-  /** Records an explosion scorch mark in the pre-allocated ring buffer when near solid geometry. */
+  /**
+   * Records a surface-snapped, soft-feathered explosion scorch mark in the pre-allocated ring buffer.
+   * Snaps strictly onto permanent solid floor/wall surfaces so scorch marks never float in mid-air.
+   */
   addScorch(x: number, y: number, radius = 34): void {
     if (this.maxScorchDecals <= 0) return;
-    const nearFloor = pointInSolid(this.solids, x, y + 18, false) || pointInSolid(this.solids, x, y + 6, false);
-    const nearWall =
-      pointInSolid(this.solids, x - 18, y, false) ||
-      pointInSolid(this.solids, x + 18, y, false);
-    if (!nearFloor && !nearWall) return;
-    const s = this.scorchRing[this.scorchWrite];
-    this.scorchWrite = (this.scorchWrite + 1) % this.maxScorchDecals;
-    if (this.scorchCount < this.maxScorchDecals) this.scorchCount++;
-    s.x = x;
-    s.y = nearFloor ? y + 6 : y;
-    s.rx = radius * 0.85;
-    s.ry = nearFloor ? radius * 0.28 : radius * 0.65;
+    const floor = pointInSolid(this.solids, x, y + 14, false) ?? pointInSolid(this.solids, x, y + 4, false);
+    if (floor && floor.w >= 20) {
+      const rx = Math.min(radius * 0.72, floor.w * 0.44);
+      const ry = Math.min(radius * 0.18, 6.5);
+      const sx = Math.max(floor.x + rx * 0.65, Math.min(floor.x + floor.w - rx * 0.65, x));
+      const s = this.scorchRing[this.scorchWrite];
+      this.scorchWrite = (this.scorchWrite + 1) % this.maxScorchDecals;
+      if (this.scorchCount < this.maxScorchDecals) this.scorchCount++;
+      s.x = sx;
+      s.y = floor.y + 1.5;
+      s.rx = rx;
+      s.ry = ry;
+      s.life = SCORCH_DECAL_LIFE;
+      return;
+    }
+    const leftWall = pointInSolid(this.solids, x - 14, y, false);
+    const rightWall = !leftWall ? pointInSolid(this.solids, x + 14, y, false) : null;
+    const wall = leftWall ?? rightWall;
+    if (wall && wall.h >= 24) {
+      const rx = Math.min(radius * 0.18, 6.5);
+      const ry = Math.min(radius * 0.6, wall.h * 0.42);
+      const sy = Math.max(wall.y + ry * 0.65, Math.min(wall.y + wall.h - ry * 0.65, y));
+      const s = this.scorchRing[this.scorchWrite];
+      this.scorchWrite = (this.scorchWrite + 1) % this.maxScorchDecals;
+      if (this.scorchCount < this.maxScorchDecals) this.scorchCount++;
+      s.x = leftWall ? wall.x + wall.w - 1.5 : wall.x + 1.5;
+      s.y = sy;
+      s.rx = rx;
+      s.ry = ry;
+      s.life = SCORCH_DECAL_LIFE;
+    }
   }
 
   update(dt: number): void {
@@ -894,30 +958,37 @@ export class ParticleSystem {
       this.list[w++] = p;
     }
     this.list.length = w;
+    for (let i = 0; i < this.scorchCount; i++) {
+      if (this.scorchRing[i].life > 0) this.scorchRing[i].life = Math.max(0, this.scorchRing[i].life - dt);
+    }
+    for (let i = 0; i < this.bloodCount; i++) {
+      if (this.bloodRing[i].life > 0) this.bloodRing[i].life = Math.max(0, this.bloodRing[i].life - dt);
+    }
   }
 
-  /** Batched, viewport-culled blood & scorch decals (single path fill per type; zero offscreen canvas bloat). */
+  /** Viewport-culled soft scorch sprites & batched blood splatters (zero GC, clean alpha isolation). */
   renderDecals(ctx: CanvasRenderingContext2D, vl = -1e9, vt = -1e9, vr = 1e9, vb = 1e9): void {
+    if (this.scorchCount <= 0 && this.bloodCount <= 0) return;
+    ctx.save();
     if (this.scorchCount > 0) {
-      let drewScorch = false;
-      ctx.beginPath();
-      for (let i = 0; i < this.scorchCount; i++) {
-        const s = this.scorchRing[i];
-        if (s.x + s.rx < vl || s.x - s.rx > vr || s.y + s.ry < vt || s.y - s.ry > vb) continue;
-        ctx.moveTo(s.x + s.rx, s.y);
-        ctx.ellipse(s.x, s.y, s.rx, s.ry, 0, 0, Math.PI * 2);
-        drewScorch = true;
-      }
-      if (drewScorch) {
-        ctx.fillStyle = 'rgba(14, 11, 10, 0.32)';
-        ctx.fill();
+      const spr = this.getScorchSprite();
+      if (spr) {
+        for (let i = 0; i < this.scorchCount; i++) {
+          const s = this.scorchRing[i];
+          if (s.life <= 0 || s.rx <= 0 || s.ry <= 0) continue;
+          if (s.x + s.rx < vl || s.x - s.rx > vr || s.y + s.ry < vt || s.y - s.ry > vb) continue;
+          ctx.globalAlpha = Math.min(1, s.life / 2.5);
+          ctx.drawImage(spr, s.x - s.rx, s.y - s.ry, s.rx * 2, s.ry * 2);
+        }
       }
     }
     if (this.bloodCount > 0) {
+      ctx.globalAlpha = 1;
       let drewBlood = false;
       ctx.beginPath();
       for (let i = 0; i < this.bloodCount; i++) {
         const d = this.bloodRing[i];
+        if (d.life <= 0 || d.count <= 0) continue;
         if (d.x < vl || d.x > vr || d.y < vt || d.y > vb) continue;
         const b0 = d.b0;
         ctx.moveTo(b0.x + b0.r, b0.y);
@@ -937,6 +1008,7 @@ export class ParticleSystem {
         ctx.fill();
       }
     }
+    ctx.restore();
   }
 
   /** Normal-blended particles (smoke, blood, shells) with zero per-frame string allocations & viewport culling. */

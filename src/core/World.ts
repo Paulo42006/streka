@@ -166,6 +166,7 @@ export class World {
   private activeSolids: Solid[] = [];
   private collisionMap: CollisionMap;
   private airdropT = 18;
+  private jetpackRespawnT = 24;
   private mirrorPickupT = 9;
   private lastAckSeq = new Map<number, number>();
   private playerRewindSec = new Map<number, number>();
@@ -261,6 +262,7 @@ export class World {
     this.hitboxHead = 0;
     this.hitboxCount = 0;
     this.playerRewindSec.clear();
+    this.jetpackRespawnT = this.map.id === 'sandbox' ? 12 : 24;
     if (this.mode === 'ctf') {
       const bases = this.map.flagBases ?? {
         1: { x: 155, y: this.map.spawns[0]?.y ?? 1000 },
@@ -317,13 +319,14 @@ export class World {
     return pick(uncapped);
   }
 
-  /** Crate table: 16% Shield, 26% Grenades, 26% Medkit, 14% Power Weapon, 18% Sentry Turret (no turret cap). */
+  /** Crate table: 14% Jetpack, 14% Shield, 22% Grenades, 22% Medkit, 13% Power Weapon, 15% Sentry Turret. */
   private rollCrateLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.16) return { kind: 'shield' };
-    if (r < 0.42) return { kind: 'grenade' };
-    if (r < 0.68) return { kind: 'medkit' };
-    if (r < 0.82) {
+    if (r < 0.14) return { kind: 'jetpack' };
+    if (r < 0.28) return { kind: 'shield' };
+    if (r < 0.50) return { kind: 'grenade' };
+    if (r < 0.72) return { kind: 'medkit' };
+    if (r < 0.85) {
       const pw = this.pickUncappedPowerWeapon();
       if (pw) return { kind: 'rare_weapon', weaponId: pw };
       return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
@@ -331,12 +334,13 @@ export class World {
     return { kind: 'turret' };
   }
 
-  /** Airdrop table (no grenades): 22% Shield, 24% Medkit, 28% Power Weapon, 26% Sentry Turret (no turret cap). */
+  /** Airdrop table (no grenades): 20% Jetpack, 18% Shield, 20% Medkit, 22% Power Weapon, 20% Sentry Turret. */
   private rollAirdropLoot(): { kind: PickupKind; weaponId?: WeaponId } {
     const r = Math.random();
-    if (r < 0.22) return { kind: 'shield' };
-    if (r < 0.46) return { kind: 'medkit' };
-    if (r < 0.74) {
+    if (r < 0.20) return { kind: 'jetpack' };
+    if (r < 0.38) return { kind: 'shield' };
+    if (r < 0.58) return { kind: 'medkit' };
+    if (r < 0.80) {
       const pw = this.pickUncappedPowerWeapon();
       if (pw) return { kind: 'rare_weapon', weaponId: pw };
       return { kind: Math.random() < 0.5 ? 'medkit' : 'shield' };
@@ -404,8 +408,8 @@ export class World {
       kind,
       weaponId: resolvedWid,
       weaponAmmo,
-      // Power Weapons persist longer on the ground (28s) so players/bots can recover them; empty Power Weapons despawn immediately
-      life: damaged ? 3.5 : isPower ? 28 : 18,
+      // Jetpacks & Power Weapons persist longer on the ground so players can reach/recover them; empty Power Weapons despawn immediately
+      life: damaged ? 3.5 : kind === 'jetpack' ? 36 : isPower ? 28 : 18,
       bob: rand(0, Math.PI * 2),
       grounded: false,
       damaged,
@@ -1947,6 +1951,22 @@ export class World {
         if (this.airdrops.length < 3 && this.pickups.length < 10) {
           const ax = rand(220, this.map.width - 220);
           this.spawnAirdrop(ax);
+        }
+      }
+      // Periodically respawn designated map pickup pads (e.g. center Jetpacks) when cleared
+      if (this.map.pickupSpawns.length > 0) {
+        this.jetpackRespawnT -= dt;
+        if (this.jetpackRespawnT <= 0) {
+          this.jetpackRespawnT = this.map.id === 'sandbox' ? 12 : 24;
+          for (const ps of this.map.pickupSpawns) {
+            if (this.pickups.length >= 10) break;
+            const occupied = this.pickups.some(
+              (pk) => !pk.damaged && pk.kind === ps.kind && Math.hypot(pk.x - ps.x, pk.y - ps.y) < 85,
+            );
+            if (!occupied) {
+              this.spawnPickup(ps.x, ps.y, ps.kind, false, false);
+            }
+          }
         }
       }
     }
