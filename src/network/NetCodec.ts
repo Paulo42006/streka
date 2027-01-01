@@ -215,7 +215,9 @@ export interface WireWorldSnapshot {
 }
 
 export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
-  const pl: WirePlayer[] = s.players.map((p) => {
+  const pl: WirePlayer[] = new Array(s.players.length);
+  for (let idx = 0; idx < s.players.length; idx++) {
+    const p = s.players[idx];
     let f = 0;
     if (p.alive) f |= 1 << 0;
     if (p.reloading) f |= 1 << 1;
@@ -236,7 +238,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
       i: p.id,
       x: p.x,
       y: p.y,
-      a: p.aim,
+      a: Math.round(p.aim * 100) / 100,
       fc: p.facing,
       hp: p.hp,
       f,
@@ -246,49 +248,53 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
       pw: wToIdx(p.primaryWeaponId),
     };
     if (p.ackSeq) wp.q = p.ackSeq;
-    if (p.vx) wp.vx = p.vx;
-    if (p.vy) wp.vy = p.vy;
-    if (p.shield) wp.sh = p.shield;
     if (p.kills) wp.k = p.kills;
     if (p.deaths) wp.d = p.deaths;
     if (p.headshots) wp.hs = p.headshots;
     if (p.nukesCalled) wp.nk = p.nukesCalled;
-    if (p.grenades) wp.gr = p.grenades;
-    if (p.smokeGrenades) wp.sg = p.smokeGrenades;
-    if (p.killStreak) wp.ks = p.killStreak;
     if (p.gunTier) wp.gt = p.gunTier;
-    if (p.carryingFlag) wp.cf = p.carryingFlag;
-    if (p.reloadT > 0) wp.rt = p.reloadT;
-    if (p.rollT > 0) {
-      wp.rlt = p.rollT;
-      wp.rld = p.rollDir;
-    }
-    if (p.rollCd > 0) wp.rlc = p.rollCd;
-    if (p.onWall) wp.ow = p.onWall;
-    if (p.wallDetachT > 0) {
-      wp.wdt = p.wallDetachT;
-      wp.wdd = p.wallDetachDir;
-    }
-    if (p.jumpsUsed) wp.ju = p.jumpsUsed;
-    if (p.coyote > 0) wp.cy = p.coyote;
-    if (p.wallCoyote > 0) {
-      wp.wc = p.wallCoyote;
-      wp.lw = p.lastWallDir;
-    }
-    if (p.wallJumpLock > 0) {
-      wp.wl = p.wallJumpLock;
-      wp.wld = p.wallJumpLockDir;
-    }
-    if (p.dropT > 0) wp.dt = p.dropT;
-    if (p.jetpackHeat > 0) wp.jh = p.jetpackHeat;
     if (p.respawnT > 0) wp.rsp = p.respawnT;
-    if (p.spawnProtect > 0) wp.sp = p.spawnProtect;
-    if (p.flash > 0) wp.fl = p.flash;
-    if (p.slashT >= 0) wp.st = p.slashT;
-    if (p.recoil > 0) wp.rc = p.recoil;
-    if (p.switchT > 0) wp.sw = p.switchT;
-    return wp;
-  });
+
+    // Omit transient physics/combat timers for dead players to trim snapshot bytes during respawns
+    if (p.alive) {
+      if (p.vx) wp.vx = p.vx;
+      if (p.vy) wp.vy = p.vy;
+      if (p.shield) wp.sh = p.shield;
+      if (p.grenades) wp.gr = p.grenades;
+      if (p.smokeGrenades) wp.sg = p.smokeGrenades;
+      if (p.killStreak) wp.ks = p.killStreak;
+      if (p.carryingFlag) wp.cf = p.carryingFlag;
+      if (p.reloadT > 0) wp.rt = p.reloadT;
+      if (p.rollT > 0) {
+        wp.rlt = p.rollT;
+        wp.rld = p.rollDir;
+      }
+      if (p.rollCd > 0) wp.rlc = p.rollCd;
+      if (p.onWall) wp.ow = p.onWall;
+      if (p.wallDetachT > 0) {
+        wp.wdt = p.wallDetachT;
+        wp.wdd = p.wallDetachDir;
+      }
+      if (p.jumpsUsed) wp.ju = p.jumpsUsed;
+      if (p.coyote > 0) wp.cy = p.coyote;
+      if (p.wallCoyote > 0) {
+        wp.wc = p.wallCoyote;
+        wp.lw = p.lastWallDir;
+      }
+      if (p.wallJumpLock > 0) {
+        wp.wl = p.wallJumpLock;
+        wp.wld = p.wallJumpLockDir;
+      }
+      if (p.dropT > 0) wp.dt = p.dropT;
+      if (p.jetpackHeat > 0) wp.jh = p.jetpackHeat;
+      if (p.spawnProtect > 0) wp.sp = p.spawnProtect;
+      if (p.flash > 0) wp.fl = p.flash;
+      if (p.slashT >= 0) wp.st = p.slashT;
+      if (p.recoil > 0) wp.rc = p.recoil;
+      if (p.switchT > 0) wp.sw = p.switchT;
+    }
+    pl[idx] = wp;
+  }
 
   const out: WireWorldSnapshot = {
     v: 2,
@@ -304,10 +310,20 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
   if (s.mirrorWeapon) out.mw = wToIdx(s.mirrorWeapon);
   if (s.result) out.res = s.result;
   if (s.projectiles.length > 0) {
-    out.pr = s.projectiles.map((p) => [p.x, p.y, p.vx, p.vy, wToIdx(p.w), p.o]);
+    const pr = new Array<[number, number, number, number, number, number]>(s.projectiles.length);
+    for (let i = 0; i < s.projectiles.length; i++) {
+      const p = s.projectiles[i];
+      pr[i] = [p.x, p.y, p.vx, p.vy, wToIdx(p.w), p.o];
+    }
+    out.pr = pr;
   }
   if (s.crates.length > 0) {
-    out.cr = s.crates.map((c) => [c.id, c.x, c.y, c.hp, c.alive ? 1 : 0, Math.round(c.flash * 100) / 100]);
+    const cr = new Array<[number, number, number, number, number, number]>(s.crates.length);
+    for (let i = 0; i < s.crates.length; i++) {
+      const c = s.crates[i];
+      cr[i] = [c.id, Math.round(c.x), Math.round(c.y), Math.round(c.hp), c.alive ? 1 : 0, Math.round(c.flash * 100) / 100];
+    }
+    out.cr = cr;
   }
   if (s.pickups.length > 0) {
     out.pk = s.pickups.map((pk) => {
@@ -365,7 +381,7 @@ export function packWorldSnapshot(s: NetWorldSnapshot): WireWorldSnapshot {
     out.nb = s.nukeBombs.map((b) => [b.id, b.x, b.y, b.rot]);
   }
   if (s.flags.length > 0) {
-    out.fl = s.flags.map((f) => [f.team, f.homeX, f.homeY, f.x, f.y, f.carrierId, f.atBase ? 1 : 0, f.dropT]);
+    out.fl = s.flags.map((f) => [f.team, Math.round(f.homeX), Math.round(f.homeY), f.x, f.y, f.carrierId, f.atBase ? 1 : 0, f.dropT]);
   }
   if (s.airdrops && s.airdrops.length > 0) {
     out.ad = s.airdrops.map((a) => [

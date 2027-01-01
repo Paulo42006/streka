@@ -10,9 +10,12 @@ export interface InterpSnapshot {
   alive: boolean;
 }
 
-/** Base interpolation buffer delay (~65 ms ≈ ~2 snapshots at 30 Hz); adapts smoothly to arrival jitter. */
-export const ENTITY_INTERP_DELAY_SEC = 0.065;
-const MIN_INTERP_DELAY_SEC = 0.052;
+/**
+ * Base interpolation buffer delay (~48 ms ≈ 1.45 snapshots at 30 Hz); drops cleanly to 38 ms on low-jitter
+ * same-region/LAN P2P links and expands smoothly up to 130 ms on higher-jitter connections.
+ */
+export const ENTITY_INTERP_DELAY_SEC = 0.048;
+const MIN_INTERP_DELAY_SEC = 0.038;
 const MAX_INTERP_DELAY_SEC = 0.13;
 /** Brief velocity extrapolation clamp when a host snapshot arrives late (prevents freezing or wall overshoot). */
 export const ENTITY_MAX_EXTRAP_SEC = 0.10;
@@ -31,15 +34,16 @@ function lerpAngle(a: number, b: number, t: number): number {
 /**
  * Adaptive time-stamped snapshot interpolation buffer for remote players & host-simulated bots.
  * Tracks snapshot arrival jitter + host simulation clock, dynamically tunes interpolation delay
- * between 52 ms and 130 ms, and exposes exact `viewTime` for host-side lag compensation.
+ * between 38 ms and 130 ms, and exposes exact `viewTime` for host-side lag compensation.
  */
 export class EntityInterpBuffer {
   private buffers = new Map<number, InterpSnapshot[]>();
   private clockReady = false;
   private estHostTime = 0;
+  private lastHostTime = -1;
   private lastArrivalMs = 0;
   private emaIntervalSec = 1 / 30;
-  private emaJitterSec = 0.008;
+  private emaJitterSec = 0.004;
   private currentDelaySec = ENTITY_INTERP_DELAY_SEC;
   private readonly sampleOut = { x: 0, y: 0, aim: 0 };
 
@@ -47,9 +51,10 @@ export class EntityInterpBuffer {
     this.buffers.clear();
     this.clockReady = false;
     this.estHostTime = 0;
+    this.lastHostTime = -1;
     this.lastArrivalMs = 0;
     this.emaIntervalSec = 1 / 30;
-    this.emaJitterSec = 0.008;
+    this.emaJitterSec = 0.004;
     this.currentDelaySec = ENTITY_INTERP_DELAY_SEC;
   }
 
@@ -67,6 +72,10 @@ export class EntityInterpBuffer {
     players: readonly { id: number; x: number; y: number; vx: number; vy: number; aim: number; alive: boolean }[],
     excludeId: number,
   ): void {
+    // Drop out-of-order / duplicate unordered UDP snapshots BEFORE updating jitter or clock estimates
+    if (this.lastHostTime >= 0 && hostTime <= this.lastHostTime) return;
+    this.lastHostTime = hostTime;
+
     const nowMs = performance.now();
     if (this.lastArrivalMs > 0) {
       const arrivalDt = (nowMs - this.lastArrivalMs) / 1000;
@@ -74,9 +83,13 @@ export class EntityInterpBuffer {
         const diff = Math.abs(arrivalDt - this.emaIntervalSec);
         this.emaIntervalSec += (arrivalDt - this.emaIntervalSec) * 0.14;
         this.emaJitterSec += (diff - this.emaJitterSec) * 0.2;
-        const targetDelay = clamp(this.emaIntervalSec * 1.65 + this.emaJitterSec * 2.0, MIN_INTERP_DELAY_SEC, MAX_INTERP_DELAY_SEC);
-        // Expand quickly on jitter spikes, tighten gently once connection stabilizes
-        const rate = targetDelay > this.currentDelaySec ? 0.28 : 0.06;
+        const targetDelay = clamp(
+          this.emaIntervalSec * 1.12 + this.emaJitterSec * 2.2 + 0.002,
+          MIN_INTERP_DELAY_SEC,
+          MAX_INTERP_DELAY_SEC,
+        );
+        // Expand quickly on jitter spikes, tighten smoothly once same-region P2P stabilizes
+        const rate = targetDelay > this.currentDelaySec ? 0.28 : 0.1;
         this.currentDelaySec += (targetDelay - this.currentDelaySec) * rate;
       }
     }
@@ -86,11 +99,14 @@ export class EntityInterpBuffer {
       this.estHostTime = hostTime;
       this.clockReady = true;
     } else {
-      // Gently steer local host-clock estimate toward arriving snapshot timestamp
-      this.estHostTime += (hostTime - this.estHostTime) * 0.25;
+      const err = hostTime - this.estHostTime;
+      // Gentle steering under normal micro-jitter (< 40 ms) to keep motion silk-smooth; faster catch-up on drift
+      const steer = Math.abs(err) < 0.04 ? 0.15 : 0.3;
+      this.estHostTime += err * steer;
     }
 
-    for (const ps of players) {
+    for (let i = 0; i < players.length; i++) {
+      const ps = players[i];
       if (ps.id === excludeId) continue;
       let buf = this.buffers.get(ps.id);
       if (!buf) {
@@ -98,7 +114,7 @@ export class EntityInterpBuffer {
         this.buffers.set(ps.id, buf);
       }
       const last = buf[buf.length - 1];
-      if (last && hostTime <= last.t) continue; // Ignore out-of-order / duplicate volatile snapshot
+      if (last && hostTime <= last.t) continue;
       buf.push({
         t: hostTime,
         x: ps.x,

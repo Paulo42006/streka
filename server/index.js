@@ -321,9 +321,9 @@ app.get('/rooms/public', (_req, res) => {
 });
 
 app.get('/net/ice-servers', (_req, res) => {
+  // Minimal, low-latency STUN list (regional Cloudflare Anycast + Google) for fast P2P hole-punching
   const iceServers = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
   ];
   if (TURN_URLS.length > 0) {
     const turnEntry = { urls: TURN_URLS.length === 1 ? TURN_URLS[0] : TURN_URLS };
@@ -1358,11 +1358,30 @@ io.on('connection', (socket) => {
   });
 
   // Host -> Clients: volatile authoritative world snapshots capped at <= 30 Hz (never drops match-end phase).
-  // Supports optional `{ d, skip }` envelope so peers already served over WebRTC P2P don't get duplicate Socket.io packets,
-  // while fallback clients and Ghost Spectators still receive every update seamlessly.
+  // Supports optional `{ d, skip }` envelope and lightweight `{ probe: 1, skip }` P2P check so hosts skip uploading
+  // redundant 30 Hz snapshots to Render when every peer (including any Ghost Spectator) is already served via P2P.
   socket.on('world_state', (raw) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.inMatch || socket.id !== room.hostId) return;
+
+    // Lightweight 1 Hz relay-demand probe from P2P-only host: wakes relay immediately if a non-P2P/Ghost member exists
+    if (raw && typeof raw === 'object' && raw.probe === 1 && Array.isArray(raw.skip)) {
+      const skipSet = new Set(raw.skip);
+      let needsRelay = false;
+      for (const m of room.members) {
+        if (m.socketId !== socket.id && !skipSet.has(m.socketId)) {
+          needsRelay = true;
+          break;
+        }
+      }
+      if (needsRelay || room.lastRelayHint !== false || room.lastRelayHintHostId !== socket.id) {
+        room.lastRelayHint = needsRelay;
+        room.lastRelayHintHostId = socket.id;
+        socket.emit('relay_hint', { active: needsRelay });
+      }
+      return;
+    }
+
     const isWrapped = Boolean(raw && typeof raw === 'object' && 'd' in raw && Array.isArray(raw.skip));
     const snap = isWrapped ? raw.d : raw;
     const skipList = isWrapped ? raw.skip : null;
@@ -1376,12 +1395,20 @@ io.on('connection', (socket) => {
 
     if (skipList && skipList.length > 0) {
       const skipSet = new Set(skipList);
+      let relayedCount = 0;
       for (const m of room.members) {
         if (m.socketId === socket.id || skipSet.has(m.socketId)) continue;
         const dst = io.sockets.sockets.get(m.socketId);
         if (!dst) continue;
+        relayedCount++;
         if (isEnded) dst.emit('world_state', snap);
         else dst.volatile.emit('world_state', snap);
+      }
+      const needsRelay = relayedCount > 0;
+      if (room.lastRelayHint !== needsRelay || room.lastRelayHintHostId !== socket.id) {
+        room.lastRelayHint = needsRelay;
+        room.lastRelayHintHostId = socket.id;
+        socket.emit('relay_hint', { active: needsRelay });
       }
       return;
     }

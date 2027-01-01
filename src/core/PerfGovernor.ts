@@ -366,6 +366,7 @@ export class PerfGovernor {
     projCount: number,
     canvasW: number,
     canvasH: number,
+    netInfo = '',
   ): void {
     if (!this.devEnabled || !this.devPanelEl) return;
     if (!show) {
@@ -380,13 +381,14 @@ export class PerfGovernor {
     this.devPrintAcc = 0;
 
     const tm = this.timings;
-    const b = this._budget;
+    const b = this.budget;
+    const netLine = netInfo ? `\n${netInfo}` : '';
     const txt =
       `${b.label} (${canvasW}×${canvasH}) | ` +
       `work ${tm.total.toFixed(1)}ms (dt ${tm.frameMs.toFixed(1)}ms)\n` +
       `upd ${tm.update.toFixed(1)} ai ${tm.ai.toFixed(1)} map ${tm.map.toFixed(1)} ` +
       `ent ${tm.entities.toFixed(1)} fx ${tm.particles.toFixed(1)} hud ${tm.hud.toFixed(1)} | ` +
-      `p:${particleCount} b:${projCount}`;
+      `p:${particleCount} b:${projCount}${netLine}`;
     if (txt !== this.lastDevText) {
       this.lastDevText = txt;
       this.devPanelEl.style.display = 'block';

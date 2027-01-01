@@ -223,6 +223,10 @@ export class World {
   private dedupTurretDeployUntil = 0;
   private dedupLocalPickupUntil = 0;
 
+  // Reusable scratch collections for applyNetSnapshot() (eliminates 120+ Set/Map GC allocations/sec at 30 Hz)
+  private snapIdScratch = new Set<number>();
+  private prevAirdropsScratch = new Map<number, AirdropCrate>();
+
   private readonly emit = (e: GameEvent) => this.events.push(e);
 
   constructor(map: GameMap, mode: GameMode, duration: MatchDuration = 120, mirrorWeapon?: WeaponId) {
@@ -881,7 +885,7 @@ export class World {
           }
           break;
         case 'turret':
-          if (this.mode !== 'gungame' && !p.hasTurret) {
+          if (this.mode !== 'gungame' && this.mode !== 'mirror' && !p.hasTurret) {
             p.hasTurret = true;
             applied = true;
             label = 'SENTRY TURRET READY [E]';
@@ -3291,66 +3295,70 @@ export class World {
       nextMatchAt: this.nextMatchAt > 0 ? this.nextMatchAt : undefined,
       mirrorWeapon: this.mirrorWeapon ?? undefined,
       result: this.match.result,
-      players: this.players.map((p) => ({
-        id: p.id,
-        ackSeq: this.lastAckSeq.get(p.id) ?? 0,
-        x: Math.round(p.x * 10) / 10,
-        y: Math.round(p.y * 10) / 10,
-        vx: Math.round(p.vx),
-        vy: Math.round(p.vy),
-        aim: Math.round(p.aim * 1000) / 1000,
-        facing: p.facing,
-        hp: Math.ceil(p.hp),
-        shield: Math.ceil(p.shield),
-        alive: p.alive,
-        slot: p.slot,
-        ammo: p.weapon.ammo,
-        reserve: p.weapon.reserve,
-        reloading: p.weapon.reloading,
-        reloadT: Math.round(p.weapon.reloadT * 100) / 100,
-        rollT: Math.round(p.rollT * 100) / 100,
-        rollDir: p.rollDir,
-        rollCd: Math.round(p.rollCd * 100) / 100,
-        onWall: p.onWall,
-        onLadder: p.onLadder,
-        wallDetachT: Math.round(p.wallDetachT * 100) / 100,
-        wallDetachDir: p.wallDetachDir,
-        wallDetachJump: p.wallDetachJump,
-        crouching: p.crouching,
-        grounded: p.grounded,
-        jumpsUsed: p.jumpsUsed,
-        jumpCut: p.jumpCut,
-        coyote: Math.round(Math.max(0, p.coyote) * 1000) / 1000,
-        wallCoyote: Math.round(Math.max(0, p.wallCoyote) * 1000) / 1000,
-        lastWallDir: p.lastWallDir,
-        wallJumpLock: Math.round(Math.max(0, p.wallJumpLock) * 1000) / 1000,
-        wallJumpLockDir: p.wallJumpLockDir,
-        dropT: Math.round(Math.max(0, p.dropT) * 1000) / 1000,
-        hasJetpack: p.hasJetpack,
-        jetpacking: p.jetpacking,
-        jetpackHeat: Math.round(p.jetpackHeat * 100) / 100,
-        jetpackOverheated: p.jetpackOverheated,
-        hasPrimary: p.hasPrimary,
-        hasKnife: p.hasKnife,
-        hasTurret: p.hasTurret,
-        grenades: p.grenades,
-        smokeGrenades: p.smokeGrenades,
-        killStreak: p.killStreak,
-        gunTier: p.gunTier,
-        hasNuke: p.hasNuke,
-        carryingFlag: p.carryingFlag,
-        primaryWeaponId: p.weapons[0].def.id,
-        kills: p.kills,
-        deaths: p.deaths,
-        headshots: p.headshots,
-        nukesCalled: p.nukesCalled,
-        respawnT: Math.round(p.respawnT * 10) / 10,
-        spawnProtect: Math.round(p.spawnProtect * 10) / 10,
-        flash: Math.round(p.flash * 100) / 100,
-        slashT: Math.round(p.slashT * 100) / 100,
-        recoil: Math.round(p.recoil * 100) / 100,
-        switchT: Math.round(Math.max(0, p.switchT) * 100) / 100,
-      })),
+      players: this.players.map((p) => {
+        // Bots never run remote client reconciliation, so omit client-only physics timers to trim snapshot bytes
+        const isBot = p.isBot;
+        return {
+          id: p.id,
+          ackSeq: isBot ? 0 : (this.lastAckSeq.get(p.id) ?? 0),
+          x: Math.round(p.x * 10) / 10,
+          y: Math.round(p.y * 10) / 10,
+          vx: Math.round(p.vx),
+          vy: Math.round(p.vy),
+          aim: Math.round(p.aim * 100) / 100,
+          facing: p.facing,
+          hp: Math.ceil(p.hp),
+          shield: Math.ceil(p.shield),
+          alive: p.alive,
+          slot: p.slot,
+          ammo: p.weapon.ammo,
+          reserve: p.weapon.reserve,
+          reloading: p.weapon.reloading,
+          reloadT: Math.round(p.weapon.reloadT * 100) / 100,
+          rollT: Math.round(p.rollT * 100) / 100,
+          rollDir: p.rollDir,
+          rollCd: isBot ? 0 : Math.round(p.rollCd * 100) / 100,
+          onWall: p.onWall,
+          onLadder: p.onLadder,
+          wallDetachT: Math.round(p.wallDetachT * 100) / 100,
+          wallDetachDir: p.wallDetachDir,
+          wallDetachJump: p.wallDetachJump,
+          crouching: p.crouching,
+          grounded: p.grounded,
+          jumpsUsed: isBot ? 0 : p.jumpsUsed,
+          jumpCut: isBot ? false : p.jumpCut,
+          coyote: isBot ? 0 : Math.round(Math.max(0, p.coyote) * 1000) / 1000,
+          wallCoyote: isBot ? 0 : Math.round(Math.max(0, p.wallCoyote) * 1000) / 1000,
+          lastWallDir: isBot ? 0 : p.lastWallDir,
+          wallJumpLock: isBot ? 0 : Math.round(Math.max(0, p.wallJumpLock) * 1000) / 1000,
+          wallJumpLockDir: isBot ? 0 : p.wallJumpLockDir,
+          dropT: isBot ? 0 : Math.round(Math.max(0, p.dropT) * 1000) / 1000,
+          hasJetpack: p.hasJetpack,
+          jetpacking: p.jetpacking,
+          jetpackHeat: Math.round(p.jetpackHeat * 100) / 100,
+          jetpackOverheated: p.jetpackOverheated,
+          hasPrimary: p.hasPrimary,
+          hasKnife: p.hasKnife,
+          hasTurret: p.hasTurret,
+          grenades: p.grenades,
+          smokeGrenades: p.smokeGrenades,
+          killStreak: p.killStreak,
+          gunTier: p.gunTier,
+          hasNuke: p.hasNuke,
+          carryingFlag: p.carryingFlag,
+          primaryWeaponId: p.weapons[0].def.id,
+          kills: p.kills,
+          deaths: p.deaths,
+          headshots: p.headshots,
+          nukesCalled: p.nukesCalled,
+          respawnT: Math.round(p.respawnT * 10) / 10,
+          spawnProtect: Math.round(p.spawnProtect * 10) / 10,
+          flash: Math.round(p.flash * 100) / 100,
+          slashT: Math.round(p.slashT * 100) / 100,
+          recoil: Math.round(p.recoil * 100) / 100,
+          switchT: Math.round(Math.max(0, p.switchT) * 100) / 100,
+        };
+      }),
       projectiles: this.projectiles.map((pr) => ({
         x: Math.round(pr.x),
         y: Math.round(pr.y),
@@ -3361,9 +3369,9 @@ export class World {
       })),
       crates: this.crates.map((c) => ({
         id: c.id,
-        x: c.x,
-        y: c.y,
-        hp: c.hp,
+        x: Math.round(c.x),
+        y: Math.round(c.y),
+        hp: Math.round(c.hp),
         alive: c.alive,
         flash: c.flash,
       })),
@@ -3673,20 +3681,29 @@ export class World {
       p.h = ps.crouching || ps.rollT > 0 ? 32 : 60;
     }
 
-    // Keep local player's predicted cosmetic projectiles flying smoothly; sync remote projectiles from host
-    const localPredicted = localId >= 0 ? this.projectiles.filter((pr) => pr.ownerId === localId && pr.alive) : [];
-    const remoteProjs = snap.projectiles
-      .filter((pr) => pr.o !== localId)
-      .map((pr) => {
-        const proj = Projectile.acquire(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
-        proj.vx = pr.vx;
-        proj.vy = pr.vy;
-        return proj;
-      });
-    this.projectiles = [...localPredicted, ...remoteProjs];
+    // Keep local player's predicted cosmetic projectiles in-place; release old remote projectiles back to the pool
+    let keepCount = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i];
+      if (localId >= 0 && pr.ownerId === localId && pr.alive) {
+        this.projectiles[keepCount++] = pr;
+      } else {
+        Projectile.release(pr);
+      }
+    }
+    this.projectiles.length = keepCount;
+    for (let i = 0; i < snap.projectiles.length; i++) {
+      const pr = snap.projectiles[i];
+      if (pr.o === localId) continue;
+      const proj = Projectile.acquire(pr.o, 0, pr.x, pr.y, Math.atan2(pr.vy, pr.vx), WEAPONS[pr.w]);
+      proj.vx = pr.vx;
+      proj.vy = pr.vy;
+      this.projectiles.push(proj);
+    }
 
     // Sync pickups (hide optimistically collected IDs while pending; auto-restore if host rejected after TTL)
-    const snapPickupIds = new Set<number>();
+    const snapPickupIds = this.snapIdScratch;
+    snapPickupIds.clear();
     const nextPickups: Pickup[] = [];
     for (const pk of snap.pickups) {
       snapPickupIds.add(pk.id);
@@ -3711,7 +3728,8 @@ export class World {
 
     // Sync thrown knives (seamlessly promote predicted local knives when host twin arrives; hide optimistically recovered)
     const predictedKnives = this.knives.filter((k) => k.predicted && k.life > 0);
-    const snapKnifeIds = new Set<number>();
+    const snapKnifeIds = this.snapIdScratch;
+    snapKnifeIds.clear();
     const nextKnives: ThrownKnife[] = [];
     for (const k of snap.knives) {
       snapKnifeIds.add(k.id);
@@ -3786,9 +3804,11 @@ export class World {
     this.flags = (snap.flags ?? []).map((f) => ({ ...f }));
 
     // Sync blue balloon airdrops (respecting short optimistic pop/damage/break windows)
-    const prevAirdrops = new Map<number, AirdropCrate>();
+    const prevAirdrops = this.prevAirdropsScratch;
+    prevAirdrops.clear();
     for (const pa of this.airdrops) prevAirdrops.set(pa.id, pa);
-    const snapAirdropIds = new Set<number>();
+    const snapAirdropIds = this.snapIdScratch;
+    snapAirdropIds.clear();
     const nextAirdrops: AirdropCrate[] = [];
     for (const a of snap.airdrops ?? []) {
       snapAirdropIds.add(a.id);
