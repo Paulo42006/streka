@@ -289,6 +289,7 @@ export class NetworkClient {
   private clientHello: {
     callsign: string;
     isGuest: boolean;
+    guestId?: string;
     source: 'itch' | 'web';
     level: number;
     kit: KitId;
@@ -456,7 +457,7 @@ export class NetworkClient {
         this.rtc.prefetchIceServers();
         this.startPingLoop();
         if (this.clientHello) {
-          s.emit('client_hello', { ...this.clientHello, ping: this.pingMs });
+          s.emit('client_hello', { ...this.clientHello, ping: this.activePingMs });
         }
         if (this.socialIdentity) {
           s.emit('presence_identify', { ...this.socialIdentity, source: detectClientSource() });
@@ -686,6 +687,7 @@ export class NetworkClient {
   syncLobbyClient(info: {
     callsign: string;
     isGuest: boolean;
+    guestId?: string;
     level: number;
     kit: KitId;
     skin: SkinLoadout;
@@ -695,7 +697,7 @@ export class NetworkClient {
       source: detectClientSource(),
     };
     if (this.socket && this.socket.connected) {
-      this.socket.emit('client_hello', { ...this.clientHello, ping: this.pingMs });
+      this.socket.emit('client_hello', { ...this.clientHello, ping: this.activePingMs });
       return;
     }
     if (Date.now() >= this.kickedSuppressUntil) {

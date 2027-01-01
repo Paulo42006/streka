@@ -2038,6 +2038,21 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // If host is the only member left in the room (zero remote players and zero Ghost Spectators),
+    // clear relay_hint so the host stops uploading redundant 30 Hz snapshots to Render.
+    if (room.members.length <= 1) {
+      if (room.lastRelayHint !== false || room.lastRelayHintHostId !== socket.id) {
+        room.lastRelayHint = false;
+        room.lastRelayHintHostId = socket.id;
+        socket.emit('relay_hint', { active: false });
+      }
+      return;
+    }
+    if (room.lastRelayHint !== true || room.lastRelayHintHostId !== socket.id) {
+      room.lastRelayHint = true;
+      room.lastRelayHintHostId = socket.id;
+    }
+
     if (isEnded) {
       socket.to(room.code).emit('world_state', snap);
     } else {

@@ -170,6 +170,7 @@ export class Menu {
     this.net.syncLobbyClient({
       callsign: this.profile.data.name || 'Player_1',
       isGuest: this.profile.isGuest,
+      guestId: this.profile.guestId,
       level: this.profile.level,
       kit: this.profile.data.kit,
       skin: { ...this.profile.data.equipped },
