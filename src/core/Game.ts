@@ -97,6 +97,7 @@ interface HostRemoteQueue {
   queue: PlayerCommand[];
   lastCmd: PlayerCommand;
   pendingEdges: PlayerCommand;
+  lastReceivedSeq: number;
   lastProcessedSeq: number;
   creditTicks: number;
 }
@@ -161,6 +162,7 @@ export class Game {
   private lastSentCmd: PlayerCommand | null = null;
   private clientEdges: PlayerCommand = emptyCommand();
   private clientFirstSnap = true;
+  private lastClientSnapTime = -1;
   private remoteInterp = new EntityInterpBuffer();
   private bgWorker: Worker | null = null;
   private bgTimerActive = false;
@@ -545,12 +547,22 @@ export class Game {
             queue: [],
             lastCmd: emptyCommand(),
             pendingEdges: emptyCommand(),
+            lastReceivedSeq: 0,
             lastProcessedSeq: 0,
             creditTicks: 0,
           };
           this.remoteQueues.set(pid, st);
         }
-        // If host already simulated 1 tick ahead on credit during brief TCP jitter, absorb this packet's tick
+        // Guard unordered UDP `state` inputs: never let an older out-of-order packet rewind aim/movement,
+        // but still salvage any edge flags (e.g. reliable `events` packet retransmitted slightly late).
+        if (cmd.seq && st.lastReceivedSeq > 0 && cmd.seq <= st.lastReceivedSeq) {
+          mergeCommandEdges(st.pendingEdges, cmd);
+          return;
+        }
+        if (cmd.seq && cmd.seq > st.lastReceivedSeq) {
+          st.lastReceivedSeq = cmd.seq;
+        }
+        // If host already simulated 1 tick ahead on credit during brief jitter, absorb this packet's tick
         // while preserving any edge flags onto pendingEdges so zero jumps/rolls/shots are ever dropped!
         if (st.creditTicks > 0 && st.queue.length === 0) {
           st.creditTicks--;
@@ -560,8 +572,8 @@ export class Game {
           return;
         }
         st.queue.push(cmd);
-        // Cap queue to prevent lag-spike buffer buildup, merging edges before dropping oldest
-        while (st.queue.length > 5) {
+        // Cap queue to 4 ticks (~66 ms) to prevent lag-spike buffer buildup while preserving every edge
+        while (st.queue.length > 4) {
           const dropped = st.queue.shift()!;
           mergeCommandEdges(st.queue[0], dropped);
         }
@@ -1451,6 +1463,7 @@ export class Game {
     this.audio.unlock();
     this.netRole = 'client';
     this.clientFirstSnap = true;
+    this.lastClientSnapTime = -1;
     this.clientInputSeq = 0;
     this.clientActionNonce = 0;
     this.clientEdges = emptyCommand();
@@ -1517,6 +1530,11 @@ export class Game {
 
   private applyClientSnapshot(snap: NetWorldSnapshot): void {
     const first = this.clientFirstSnap;
+    // Drop out-of-order / duplicate snapshots arriving over the unordered UDP `state` channel
+    if (!first && snap.phase !== 'ended' && snap.t <= this.lastClientSnapTime) {
+      return;
+    }
+    this.lastClientSnapTime = snap.t;
     this.clientFirstSnap = false;
     this.world.applyNetSnapshot(snap, this.localId, first);
     this.remoteInterp.pushSnapshot(snap.t, snap.players, this.localId);
@@ -1614,6 +1632,7 @@ export class Game {
       // Remaining non-host client: flush stale command deltas while WebRTC reconnects to the new host
       this.clientEdges = emptyCommand();
       this.lastSentCmd = null;
+      this.lastClientSnapTime = -1;
       this.world.resetClientPrediction();
       this.remoteInterp.clear();
     }
@@ -1899,6 +1918,7 @@ export class Game {
       this.world.projectiles.length,
       this.canvas.width,
       this.canvas.height,
+      this.netRole !== 'offline' ? this.net.getDevNetSummary(Math.round(this.remoteInterp.getDelaySec() * 1000)) : '',
     );
 
     this.raf = requestAnimationFrame(this.loop);
@@ -2168,12 +2188,14 @@ export class Game {
       this.consumeEvents();
       if (this.perf.devEnabled) this.perf.addUpdateMs(performance.now() - updT0);
 
-      // Broadcast authoritative world snapshot at 24 Hz (~41.7 ms) when hosting or silently bridged to an Admin
+      // Broadcast authoritative world snapshot at 30 Hz (~33.3 ms) when hosting or silently bridged to an Admin
       if (this.netRole === 'host' || this.soloBridged) {
         this.netSnapTimer -= dt;
         if (this.netSnapTimer <= 0) {
           this.netSnapTimer = 1 / HOST_SNAPSHOT_HZ;
-          this.net.sendWorldState(this.world.serializeNet());
+          if (this.soloBridged || this.net.hasSnapshotConsumers()) {
+            this.net.sendWorldState(this.world.serializeNet());
+          }
         }
       }
     }

@@ -26,7 +26,7 @@ import {
   type WireCommand,
   type WireWorldSnapshot,
 } from './NetCodec';
-import { WebRTCTransport } from './WebRTCTransport';
+import { WebRTCTransport, type RtcPeerDiagnostics } from './WebRTCTransport';
 
 export type TransportMode = 'local' | 'p2p' | 'relay';
 
@@ -296,8 +296,14 @@ export class NetworkClient {
   } | null = null;
   private kickedSuppressUntil = 0;
   private pingTimer = 0;
+  private pingWarmupTimers: number[] = [];
+  private pingSamples: number[] = [];
+  private lastVisibleAt = 0;
   private reconnectTimer = 0;
   private isGhostSpectating = false;
+  /** True when the server signaled a non-P2P/Ghost observer requires Socket.io relay even if visible peers are P2P. */
+  private serverRelayNeeded = false;
+  private lastRelayProbeAt = 0;
   private rtc: WebRTCTransport;
 
   room: OnlineRoom | null = null;
@@ -308,6 +314,11 @@ export class NetworkClient {
   onlinePlayersCount = 0;
 
   constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) this.lastVisibleAt = performance.now();
+      });
+    }
     this.rtc = new WebRTCTransport(SERVER_URL, {
       sendOffer: (to, sdp) => {
         if (this.socket?.connected) this.socket.emit('webrtc_offer', { to, sdp });
@@ -364,6 +375,38 @@ export class NetworkClient {
     return this.pingMs;
   }
 
+  /** Active WebRTC ICE candidate pair & native ICE RTT diagnostics (null when not on P2P). */
+  get rtcDiagnostics(): RtcPeerDiagnostics | null {
+    return this.rtc.getPrimaryDiagnostics();
+  }
+
+  /** True when the host has at least one remote peer (or bridged observer) to send snapshots to. */
+  hasSnapshotConsumers(): boolean {
+    if (this.hiddenSoloCode && this.connected) return true;
+    if (!this.inRoom || !this.isHost || !this.room) return false;
+    if (this.serverRelayNeeded) return true;
+    const myId = this.socketId;
+    for (let i = 0; i < this.room.players.length; i++) {
+      if (this.room.players[i].socketId !== myId) return true;
+    }
+    // Even if alone in room, allow 1 Hz relay probe to detect an Admin Ghost Spectator
+    return performance.now() - this.lastRelayProbeAt >= 1000;
+  }
+
+  /** Compact DEV-only network diagnostics line (candidate type, protocol, ICE RTT, DC/relay RTT, interp). */
+  getDevNetSummary(interpDelayMs: number): string {
+    if (!this.inRoom) return '';
+    const mode = this.transportMode;
+    const diag = this.rtcDiagnostics;
+    if (mode === 'p2p' && diag) {
+      const icePart = diag.iceRttMs > 0 ? ` ice:${diag.iceRttMs}ms` : '';
+      const rttPart = this.isHost ? `peers:${this.rtc.openPeerCount}` : `${this.activePingMs}ms${icePart} interp:${interpDelayMs}ms`;
+      return `NET P2P [${diag.route}] ${rttPart}`;
+    }
+    const rttPart = this.isHost ? 'host' : `${this.activePingMs}ms interp:${interpDelayMs}ms`;
+    return `NET ${mode.toUpperCase()} ${rttPart}`;
+  }
+
   /** Ensures WebRTC host-star connections match current room membership (never used for Ghost Spectate). */
   private syncWebRtcForRoom(): void {
     if (!this.inRoom || !this.room || this.room.isHiddenSolo || this.isGhostSpectating) {
@@ -410,6 +453,7 @@ export class NetworkClient {
       const onConnect = () => {
         s.off('connect_error', onErr);
         this.connected = true;
+        this.rtc.prefetchIceServers();
         this.startPingLoop();
         if (this.clientHello) {
           s.emit('client_hello', { ...this.clientHello, ping: this.pingMs });
@@ -441,6 +485,8 @@ export class NetworkClient {
       // Cleanly dispose every RTCPeerConnection pointing at the previous host/peers
       this.rtc.closeAll();
       this.p2pPingMs = 0;
+      this.serverRelayNeeded = false;
+      this.lastRelayProbeAt = 0;
       if (!this.isGhostSpectating && !data.room.isHiddenSolo) {
         if (this.isHost) {
           // New host immediately ready to accept incoming WebRTC offers from remaining peers
@@ -489,15 +535,32 @@ export class NetworkClient {
     s.on('remote_input', (data: { socketId: string; cmd: WireCommand | PlayerCommand }) => {
       this.handlers.onRemoteInput?.(data.socketId, unpackCommand(data.cmd));
     });
+    s.on('relay_hint', (data: { active?: boolean }) => {
+      this.serverRelayNeeded = Boolean(data?.active);
+    });
     s.on('ping_res', (data: { t0?: number; online?: number }) => {
       if (typeof data?.online === 'number' && data.online >= 0) {
         this.onlinePlayersCount = data.online;
       }
       if (typeof data?.t0 !== 'number') return;
-      const sample = Math.max(1, Math.round(performance.now() - data.t0));
-      // Ignore absurd background-tab stalls (> 4s); blend smoothly for stable HUD/lag-comp RTT
-      if (sample > 4000) return;
-      this.pingMs = this.pingMs > 0 ? Math.max(1, Math.round(this.pingMs * 0.35 + sample * 0.65)) : sample;
+      const now = performance.now();
+      // Ignore background-tab throttled or just-woke samples so tab switching never poisons RTT
+      if (typeof document !== 'undefined' && (document.hidden || now - this.lastVisibleAt < 600)) return;
+      const sample = Math.max(1, Math.round(now - data.t0));
+      if (sample > 3000) return;
+      this.pingSamples.push(sample);
+      if (this.pingSamples.length > 5) this.pingSamples.shift();
+      const sorted = this.pingSamples.slice().sort((a, b) => a - b);
+      const mid = sorted.length >> 1;
+      const median =
+        sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) * 0.5);
+      if (this.pingMs <= 0) {
+        this.pingMs = median;
+      } else if (median < this.pingMs) {
+        this.pingMs = Math.max(1, Math.round(this.pingMs * 0.25 + median * 0.75));
+      } else {
+        this.pingMs = Math.max(1, Math.round(this.pingMs * 0.55 + median * 0.45));
+      }
     });
     s.on('chat_message', (msg: ChatMessage) => this.handlers.onChatMessage?.(msg));
     s.on('map_vote', (data: { socketId?: string; mapId?: MapId }) => {
@@ -524,6 +587,8 @@ export class NetworkClient {
     s.on('admin_kicked', (data: { reason?: string; disconnect?: boolean }) => {
       this.room = null;
       this.isGhostSpectating = false;
+      this.serverRelayNeeded = false;
+      this.lastRelayProbeAt = 0;
       this.rtc.closeAll();
       this.p2pPingMs = 0;
       if (data?.disconnect) {
@@ -535,6 +600,8 @@ export class NetworkClient {
       if (data?.room) {
         this.hiddenSoloCode = null;
         this.isGhostSpectating = false;
+        this.serverRelayNeeded = false;
+        this.lastRelayProbeAt = 0;
         this.rtc.closeAll();
         this.p2pPingMs = 0;
         this.room = data.room;
@@ -592,6 +659,8 @@ export class NetworkClient {
       this.connected = false;
       this.stopPingLoop();
       this.isGhostSpectating = false;
+      this.serverRelayNeeded = false;
+      this.lastRelayProbeAt = 0;
       this.rtc.closeAll();
       this.p2pPingMs = 0;
       const wasInRoom = this.room !== null;
@@ -692,12 +761,17 @@ export class NetworkClient {
 
   private startPingLoop(): void {
     this.stopPingLoop();
+    this.pingSamples.length = 0;
     const measure = () => {
       if (!this.socket || !this.socket.connected) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       const t0 = performance.now();
-      this.socket.volatile.emit('ping_req', { t0, ping: this.pingMs });
+      // Report activePingMs (direct P2P RTT when in a P2P match, else relay RTT) so server telemetry stays accurate
+      this.socket.volatile.emit('ping_req', { t0, ping: this.activePingMs });
     };
-    measure();
+    // Defer initial probe slightly past connect handshake burst so cold-connect overhead never inflates first RTT
+    this.pingWarmupTimers.push(window.setTimeout(measure, 150));
+    this.pingWarmupTimers.push(window.setTimeout(measure, 650));
     this.pingTimer = window.setInterval(measure, 2000);
   }
 
@@ -706,6 +780,8 @@ export class NetworkClient {
       clearInterval(this.pingTimer);
       this.pingTimer = 0;
     }
+    for (const id of this.pingWarmupTimers) clearTimeout(id);
+    this.pingWarmupTimers.length = 0;
   }
 
   async listPublicRooms(): Promise<PublicRoomSummary[]> {
@@ -745,6 +821,8 @@ export class NetworkClient {
         (res: { ok: boolean; room?: OnlineRoom; error?: string }) => {
           if (res?.ok && res.room) {
             this.isGhostSpectating = false;
+            this.serverRelayNeeded = false;
+            this.lastRelayProbeAt = 0;
             this.rtc.closeAll();
             this.p2pPingMs = 0;
             this.room = res.room;
@@ -847,6 +925,8 @@ export class NetworkClient {
       this.socket.emit('leave_room');
     }
     this.isGhostSpectating = false;
+    this.serverRelayNeeded = false;
+    this.lastRelayProbeAt = 0;
     this.rtc.closeAll();
     this.p2pPingMs = 0;
     this.room = null;
@@ -890,12 +970,36 @@ export class NetworkClient {
     }
   }
 
+  private areAllVisiblePeersOnP2p(delivered: readonly string[]): boolean {
+    if (!this.room || this.room.isHiddenSolo) return false;
+    const myId = this.socketId;
+    const players = this.room.players;
+    for (let i = 0; i < players.length; i++) {
+      const pid = players[i].socketId;
+      if (pid === myId) continue;
+      if (!delivered.includes(pid)) return false;
+    }
+    return true;
+  }
+
   sendWorldState(snap: NetWorldSnapshot): void {
     if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && this.socket) {
       const wire = packWorldSnapshot(snap);
       const isEnded = snap.phase === 'ended';
-      // Primary: push directly over WebRTC P2P to every open peer; relay via Socket.io only to non-P2P / Ghost peers
+      // Primary: push directly over WebRTC P2P to every open peer
       const skip = this.rtc.broadcastWorldState(wire, isEnded);
+
+      // When all visible room peers were served via direct P2P and no hidden observer needs relay,
+      // skip uploading full 30 Hz snapshots to Render; send only a tiny 1 Hz probe so Ghost Spectators still wake relay.
+      if (!isEnded && !this.hiddenSoloCode && !this.serverRelayNeeded && this.areAllVisiblePeersOnP2p(skip)) {
+        const now = performance.now();
+        if (now - this.lastRelayProbeAt >= 1000) {
+          this.lastRelayProbeAt = now;
+          this.socket.volatile.emit('world_state', { probe: 1, skip });
+        }
+        return;
+      }
+
       const payload = skip.length > 0 ? { d: wire, skip } : wire;
       if (isEnded) {
         this.socket.emit('world_state', payload);
@@ -908,6 +1012,10 @@ export class NetworkClient {
   sendWorldEvents(events: GameEvent[]): void {
     if (((this.inRoom && this.isHost) || (this.hiddenSoloCode && this.connected)) && events.length > 0 && this.socket) {
       const skip = this.rtc.broadcastWorldEvents(events);
+      // Skip uploading redundant Socket.io events to Render when all visible peers received them over P2P
+      if (!this.hiddenSoloCode && !this.serverRelayNeeded && this.areAllVisiblePeersOnP2p(skip)) {
+        return;
+      }
       const payload = skip.length > 0 ? { d: events, skip } : events;
       this.socket.emit('world_events', payload);
     }
@@ -1040,6 +1148,8 @@ export class NetworkClient {
   destroy(): void {
     this.stopPingLoop();
     this.isGhostSpectating = false;
+    this.serverRelayNeeded = false;
+    this.lastRelayProbeAt = 0;
     this.rtc.closeAll();
     this.p2pPingMs = 0;
     if (this.reconnectTimer) {
