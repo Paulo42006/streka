@@ -277,6 +277,11 @@ export interface SocialHandlers {
   onFriendUpdate?: (data: { fromUserId: string; fromUsername: string; kind: string }) => void;
 }
 
+export interface InboxSocketHandlers {
+  onGiftReceived?: (data: { gift: { id: string; senderName: string; amount: number; message?: string } }) => void;
+  onUpdatePublished?: (data: { update: { id: string; title: string; tag: string } }) => void;
+}
+
 /**
  * Clean Socket.io client for Phase 2 multiplayer + Social Presence / DMs.
  * Room flow remains strictly on-demand via `inRoom` (`room !== null && connected`).
@@ -285,6 +290,7 @@ export class NetworkClient {
   private socket: Socket | null = null;
   private handlers: NetworkHandlers = {};
   private socialHandlers: SocialHandlers = {};
+  private inboxHandlers: InboxSocketHandlers = {};
   private socialIdentity: { userId: string; username: string; accessToken: string; level?: number } | null = null;
   private clientHello: {
     callsign: string;
@@ -434,6 +440,10 @@ export class NetworkClient {
 
   setSocialHandlers(h: SocialHandlers): void {
     this.socialHandlers = h;
+  }
+
+  setInboxHandlers(h: InboxSocketHandlers): void {
+    this.inboxHandlers = h;
   }
 
   private ensureSocket(): Promise<Socket> {
@@ -654,6 +664,12 @@ export class NetworkClient {
     });
     s.on('friend_update', (data: { fromUserId: string; fromUsername: string; kind: string }) => {
       if (data?.fromUserId) this.socialHandlers.onFriendUpdate?.(data);
+    });
+    s.on('inbox_gift_received', (data: { gift?: { id: string; senderName: string; amount: number; message?: string } }) => {
+      if (data?.gift) this.inboxHandlers.onGiftReceived?.({ gift: data.gift });
+    });
+    s.on('inbox_update_published', (data: { update?: { id: string; title: string; tag: string } }) => {
+      if (data?.update) this.inboxHandlers.onUpdatePublished?.({ update: data.update });
     });
 
     s.on('disconnect', (reason: string) => {

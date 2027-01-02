@@ -2,6 +2,8 @@ import cors from 'cors';
 import express from 'express';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
+import { registerBunkerRoutes } from './bunkerRoutes.js';
+import { registerInboxRoutes } from './inboxRoutes.js';
 
 const PORT = Number(process.env.PORT) || 3001;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
@@ -32,7 +34,7 @@ let nextJoinOrder = 1;
 
 const app = express();
 app.use(cors({ origin: CLIENT_ORIGIN === '*' ? true : CLIENT_ORIGIN.split(',').map((s) => s.trim()) }));
-app.use(express.json({ limit: '16kb' }));
+app.use(express.json({ limit: '64kb' }));
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -2377,6 +2379,246 @@ io.on('connection', (socket) => {
     removeFromRoom(socket, 'disconnect');
   });
 });
+
+// ----------------------------------------------------------------------------
+// Phase 1 Modular API Routes: Unified Inbox (Gifts/Requests/Updates) & Bunker
+// ----------------------------------------------------------------------------
+function extractBearerToken(req) {
+  const auth = String(req?.headers?.authorization || '');
+  return auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+}
+
+/** @type {Map<string, { user: { userId: string; username?: string } | null; until: number }>} */
+const verifiedJwtUserCache = new Map();
+
+async function verifyUserToken(token) {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 4096) return null;
+  if (!SUPABASE_URL || !SUPABASE_KEY) return null;
+  const now = Date.now();
+  const cached = verifiedJwtUserCache.get(token);
+  if (cached && cached.until > now) return cached.user;
+
+  let resolved = null;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { Authorization: `Bearer ${token}`, apikey: SUPABASE_KEY },
+    });
+    if (resp.ok) {
+      const u = await resp.json();
+      if (u && typeof u.id === 'string' && u.id.trim()) {
+        const metaName =
+          typeof u.user_metadata?.username === 'string' ? u.user_metadata.username.trim().slice(0, 24) : undefined;
+        resolved = { userId: u.id.trim(), username: metaName };
+      }
+    }
+  } catch {
+    resolved = null;
+  }
+
+  let until = now + (resolved ? 60_000 : 10_000);
+  const exp = jwtExpMs(token);
+  if (exp) until = Math.min(until, exp);
+  if (verifiedJwtUserCache.size > 500) verifiedJwtUserCache.clear();
+  verifiedJwtUserCache.set(token, { user: resolved, until });
+  return resolved;
+}
+
+/** Bounded fallback Strekas ledger (used only when SUPABASE_SERVICE_ROLE_KEY is unset). */
+const MAX_MEM_BALANCES = 2000;
+const memEconomyBalances = new Map();
+/** Per-user async mutex to guarantee atomic Streka balance debits/credits. */
+const economyUserLocks = new Map();
+
+function withEconomyLock(userId, fn) {
+  const prev = economyUserLocks.get(userId) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const cleanup = run.finally(() => {
+    if (economyUserLocks.get(userId) === cleanup) economyUserLocks.delete(userId);
+  });
+  economyUserLocks.set(userId, cleanup);
+  return run;
+}
+
+function setMemBalance(userId, val) {
+  const clean = Math.max(0, Math.round(Number(val) || 0));
+  if (memEconomyBalances.has(userId)) memEconomyBalances.delete(userId);
+  memEconomyBalances.set(userId, clean);
+  if (memEconomyBalances.size > MAX_MEM_BALANCES) {
+    const oldest = memEconomyBalances.keys().next().value;
+    if (oldest !== undefined) memEconomyBalances.delete(oldest);
+  }
+  return clean;
+}
+
+async function fetchSupabaseBalance(userId, authBearer) {
+  if (!SUPABASE_URL || !SUPABASE_KEY || !authBearer) return null;
+  const headers = { apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_KEY, Authorization: `Bearer ${authBearer}` };
+  try {
+    const invResp = await fetch(
+      `${SUPABASE_URL}/rest/v1/player_inventory?user_id=eq.${encodeURIComponent(userId)}&select=strekas&limit=1`,
+      { headers },
+    );
+    if (invResp.ok) {
+      const rows = await invResp.json();
+      if (Array.isArray(rows) && rows[0] && rows[0].strekas != null) {
+        const n = Number(rows[0].strekas);
+        if (Number.isFinite(n)) return Math.max(0, Math.round(n));
+      }
+    }
+    const profResp = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=coins&limit=1`,
+      { headers },
+    );
+    if (profResp.ok) {
+      const rows = await profResp.json();
+      if (Array.isArray(rows) && rows[0] && rows[0].coins != null) {
+        const n = Number(rows[0].coins);
+        if (Number.isFinite(n)) return Math.max(0, Math.round(n));
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function writeSupabaseBalance(userId, newBalance, authBearer) {
+  if (!SUPABASE_URL || !SUPABASE_KEY || !authBearer) return false;
+  const headers = {
+    'Content-Type': 'application/json',
+    apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_KEY,
+    Authorization: `Bearer ${authBearer}`,
+    Prefer: 'return=minimal',
+  };
+  let anyOk = false;
+  try {
+    const r1 = await fetch(
+      `${SUPABASE_URL}/rest/v1/player_inventory?user_id=eq.${encodeURIComponent(userId)}`,
+      { method: 'PATCH', headers, body: JSON.stringify({ strekas: newBalance }) },
+    );
+    if (r1.ok) anyOk = true;
+  } catch {
+    /* ignore */
+  }
+  try {
+    const r2 = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+      { method: 'PATCH', headers, body: JSON.stringify({ coins: newBalance }) },
+    );
+    if (r2.ok) anyOk = true;
+  } catch {
+    /* ignore */
+  }
+  return anyOk;
+}
+
+const sharedEconomy = {
+  async getBalance(userId, userToken) {
+    if (!userId) return null;
+    const bearer = SUPABASE_SERVICE_ROLE_KEY || userToken || '';
+    if (bearer) {
+      const sbBal = await fetchSupabaseBalance(userId, bearer);
+      if (sbBal !== null) return setMemBalance(userId, sbBal);
+    }
+    if (memEconomyBalances.has(userId)) return memEconomyBalances.get(userId);
+    return 500;
+  },
+
+  async adjustBalance(userId, delta, opts = {}) {
+    const cleanDelta = Math.round(Number(delta));
+    if (!userId || !Number.isFinite(cleanDelta)) {
+      return { ok: false, balance: 0, error: 'Invalid balance adjustment.' };
+    }
+    return withEconomyLock(userId, async () => {
+      const bearer = SUPABASE_SERVICE_ROLE_KEY || opts.userToken || '';
+      let current = null;
+      if (bearer) {
+        current = await fetchSupabaseBalance(userId, bearer);
+      }
+      if (current === null) {
+        current = memEconomyBalances.has(userId) ? memEconomyBalances.get(userId) : 500;
+      }
+      const next = current + cleanDelta;
+      if (next < 0) {
+        return { ok: false, balance: current, error: 'Insufficient Strekas balance.' };
+      }
+      if (bearer) {
+        await writeSupabaseBalance(userId, next, bearer);
+      }
+      setMemBalance(userId, next);
+      return { ok: true, balance: next };
+    });
+  },
+
+  async getProfileSummary(userId) {
+    if (!userId) return null;
+    // Check live connected sockets first for freshest username/level
+    const sids = userSockets.get(userId);
+    if (sids) {
+      for (const sid of sids) {
+        const ident = socketIdentity.get(sid);
+        const meta = clientMeta.get(sid);
+        if (ident) {
+          return {
+            userId,
+            username: ident.username || meta?.callsign || 'Operator',
+            level: Math.max(1, Number(meta?.level) || 1),
+          };
+        }
+      }
+    }
+    if (SUPABASE_URL && SUPABASE_KEY) {
+      try {
+        const resp = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,level&limit=1`,
+          {
+            headers: {
+              apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_KEY,
+              Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY || SUPABASE_KEY}`,
+            },
+          },
+        );
+        if (resp.ok) {
+          const rows = await resp.json();
+          if (Array.isArray(rows) && rows[0]) {
+            return {
+              userId: String(rows[0].id || userId),
+              username: String(rows[0].username || 'Operator'),
+              level: Math.max(1, Number(rows[0].level) || 1),
+            };
+          }
+        }
+      } catch {
+        /* fallback */
+      }
+    }
+    const tel = lastSeenNetInfo.get(`user:${userId}`);
+    if (tel) {
+      return { userId, username: tel.displayName || 'Operator', level: 1 };
+    }
+    return null;
+  },
+};
+
+const sharedRouteDeps = {
+  io,
+  userSockets,
+  socketIdentity,
+  verifyAdminToken,
+  verifyUserToken,
+  extractBearerToken,
+  supabase: {
+    url: SUPABASE_URL,
+    serviceKey: SUPABASE_SERVICE_ROLE_KEY,
+    key: SUPABASE_KEY,
+    configured: Boolean(SUPABASE_URL && SUPABASE_KEY),
+    hasServiceRole: Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY),
+  },
+  economy: sharedEconomy,
+};
+
+registerInboxRoutes(app, sharedRouteDeps);
+registerBunkerRoutes(app, sharedRouteDeps);
 
 httpServer.listen(PORT, () => {
   console.log(`[streka-server] listening on http://localhost:${PORT} (CORS: ${CLIENT_ORIGIN})`);

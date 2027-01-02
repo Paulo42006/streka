@@ -139,6 +139,8 @@ export interface SaveData {
   playerListings: MarketListing[];
   marketHistory: MarketHistoryEntry[];
   stats: PlayerStatsData;
+  achievementProgress: Record<string, number>;
+  unlockedAchievements: Record<string, string>;
 }
 
 const clampUnit = (v: unknown, fallback = 1): number => {
@@ -156,6 +158,29 @@ const parseBotDifficulty = (v: unknown): BotDifficulty => {
   if (v === 'easy' || v === 'normal' || v === 'hard') return v;
   return 'normal';
 };
+
+export function sanitizeAchievementProgress(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const n = typeof v === 'number' ? v : Number(v);
+    if (typeof k === 'string' && k.length > 0 && k.length <= 48 && Number.isFinite(n) && n > 0) {
+      out[k] = Math.floor(n);
+    }
+  }
+  return out;
+}
+
+export function sanitizeUnlockedAchievements(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof k === 'string' && k.length > 0 && k.length <= 48 && typeof v === 'string' && v.length > 0) {
+      out[k] = v.slice(0, 40);
+    }
+  }
+  return out;
+}
 
 /**
  * Realistic, steadily increasing XP curve with no max cap:
@@ -263,6 +288,8 @@ export function createGuestSaveData(guestId?: string): SaveData {
       kitUsage: defaultKitUsage(),
       favoriteKit: 'assault',
     },
+    achievementProgress: {},
+    unlockedAchievements: {},
   };
 }
 
@@ -352,6 +379,8 @@ export class Profile {
       merged.announcerVolume = clampUnit(parsed.announcerVolume, 1);
       merged.aimAssist = parseAimAssist(parsed.aimAssist);
       merged.graphics = parseGraphicsSettings(parsed.graphics, parsed.perfMode, parsed.cameraShake);
+      merged.achievementProgress = sanitizeAchievementProgress(parsed.achievementProgress);
+      merged.unlockedAchievements = sanitizeUnlockedAchievements(parsed.unlockedAchievements);
       return merged;
     } catch {
       return d;
@@ -389,6 +418,8 @@ export class Profile {
           freeCrates: number;
           coins: number;
           dailyMissions: DailyMissionsState;
+          achievementProgress: Record<string, number>;
+          unlockedAchievements: Record<string, string>;
         }>;
         if (typeof gp.level === 'number' && gp.level >= 1) this.data.level = Math.floor(gp.level);
         if (typeof gp.xp === 'number' && gp.xp >= 0) this.data.xp = Math.floor(gp.xp);
@@ -398,6 +429,8 @@ export class Profile {
         if (typeof gp.freeCrates === 'number' && gp.freeCrates >= 0) this.data.freeCrates = Math.floor(gp.freeCrates);
         if (typeof gp.coins === 'number' && gp.coins >= 0) this.data.coins = Math.floor(gp.coins);
         this.data.dailyMissions = normalizeDailyMissions(gp.dailyMissions, 'guest');
+        this.data.achievementProgress = sanitizeAchievementProgress(gp.achievementProgress);
+        this.data.unlockedAchievements = sanitizeUnlockedAchievements(gp.unlockedAchievements);
       } else {
         this.data.dailyMissions = rollDailyMissions(getLocalDayKey(), 'guest');
       }
@@ -422,10 +455,21 @@ export class Profile {
           freeCrates: this.data.freeCrates,
           coins: this.data.coins,
           dailyMissions: this.data.dailyMissions,
+          achievementProgress: this.data.achievementProgress,
+          unlockedAchievements: this.data.unlockedAchievements,
         }),
       );
     } catch {
       /* storage unavailable */
+    }
+  }
+
+  /** Persists achievement progress/unlocks for both signed-in accounts (cloud sync) and guests (local guest cache). */
+  saveAchievements(): void {
+    if (this.isGuest) {
+      this.saveGuestProgression();
+    } else {
+      this.save();
     }
   }
 
@@ -449,6 +493,8 @@ export class Profile {
     playerListings?: MarketListing[];
     marketHistory?: MarketHistoryEntry[];
     stats?: Partial<PlayerStatsData>;
+    achievementProgress?: Record<string, number>;
+    unlockedAchievements?: Record<string, string>;
   }): void {
     const muted = this.data.muted;
     const masterVolume = this.data.masterVolume;
@@ -578,6 +624,25 @@ export class Profile {
       payload.dailyMissions ?? (sameUserCache ? cached.dailyMissions : undefined);
     const syncedMissions = normalizeDailyMissions(rawMissions, payload.userId);
 
+    // Monotonic union merge for achievement progress & unlocks (never regress local same-account progress)
+    const mergedAchProg = sanitizeAchievementProgress(payload.achievementProgress);
+    const mergedAchUnlocked = sanitizeUnlockedAchievements(payload.unlockedAchievements);
+    if (sameUserCache) {
+      for (const [k, v] of Object.entries(cached.achievementProgress ?? {})) {
+        const cur = mergedAchProg[k] ?? 0;
+        if (v > cur) {
+          mergedAchProg[k] = v;
+          this.needsCloudStatsReconcile = true;
+        }
+      }
+      for (const [id, iso] of Object.entries(cached.unlockedAchievements ?? {})) {
+        if (!mergedAchUnlocked[id]) {
+          mergedAchUnlocked[id] = iso;
+          this.needsCloudStatsReconcile = true;
+        }
+      }
+    }
+
     const normAccount = normalizeXpCarryover(Math.max(1, payload.level || 1), Math.max(0, payload.xp || 0));
     this.data = {
       ...d,
@@ -611,6 +676,8 @@ export class Profile {
       playerListings: Array.isArray(payload.playerListings) ? payload.playerListings : [],
       marketHistory: Array.isArray(payload.marketHistory) ? payload.marketHistory : [],
       stats,
+      achievementProgress: mergedAchProg,
+      unlockedAchievements: mergedAchUnlocked,
     };
     this.writeLocalCache();
   }

@@ -2,6 +2,7 @@ import { BotChatManager } from '../ai/BotChat';
 import { BotController, createShuffledPersonalities } from '../ai/BotController';
 import { Announcer } from '../audio/Announcer';
 import { KITS, getKit } from '../data/kits';
+import type { AchievementDef, AchievementMetric } from '../data/achievements';
 import { type MissionMetric } from '../data/missions';
 import { BOT_NAMES, randomSkin } from '../data/skins';
 import { Profile } from '../data/storage';
@@ -34,11 +35,14 @@ import {
   type OnlineRoom,
 } from '../network/NetworkClient';
 import { SessionTracker } from '../services/analytics';
+import { AchievementToast, evaluateAchievements, recordAchievementMetric } from '../services/achievements';
 import { flushCloudProfileSync, syncCareerStatsToCloud } from '../services/supabase';
 import { AdminPanel } from '../ui/AdminPanel';
 import { AdminBroadcastBanner } from '../ui/BroadcastBanner';
+import { BunkerPreviewModal } from '../ui/BunkerPreviewModal';
 import { Chat } from '../ui/Chat';
 import { HUD, type CoinBreakdown, type HudPlayerClickInfo } from '../ui/HUD';
+import { InboxModal } from '../ui/InboxModal';
 import { Menu } from '../ui/Menu';
 import { ProfileModal } from '../ui/ProfileModal';
 import { AudioSys } from './Audio';
@@ -193,6 +197,9 @@ export class Game {
   };
   private menu: Menu;
   private profileModal: ProfileModal;
+  private bunkerPreviewModal: BunkerPreviewModal;
+  private inboxModal: InboxModal;
+  private achToast: AchievementToast;
   private adminPanel: AdminPanel;
   private broadcastBanner: AdminBroadcastBanner;
   private tracker: SessionTracker;
@@ -311,6 +318,14 @@ export class Game {
       this.gamepad.notifyKbmActivity();
     };
     this.input.onEscape = () => {
+      if (this.inboxModal?.isOpen) {
+        this.inboxModal.close();
+        return;
+      }
+      if (this.bunkerPreviewModal?.isOpen) {
+        this.bunkerPreviewModal.close();
+        return;
+      }
       if (this.profileModal?.isOpen) {
         this.profileModal.close();
         return;
@@ -438,15 +453,66 @@ export class Game {
       onOpenAdmin: () => {
         this.adminPanel.open();
       },
+      onOpenInbox: () => {
+        this.inboxModal.open();
+      },
       onIdentityChanged: () => {
         this.tracker.onIdentityChanged();
         if (!this.menu.isAdmin() && this.adminPanel.isOpen) {
           this.adminPanel.close();
         }
+        // Silently sync retroactive achievements from hydrated career stats without login popup spam
+        evaluateAchievements(this.profile);
+        void this.inboxModal.refreshUnreadCount();
       },
       onOpenPlayerProfile: (target) => {
         this.profileModal.open(target);
       },
+    });
+
+    this.achToast = new AchievementToast();
+
+    this.inboxModal = new InboxModal(overlay, {
+      profile: this.profile,
+      getAccessToken: () => this.menu.getFreshAccessToken(),
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onCoinSound: () => {
+        this.audio.unlock();
+        this.audio.coin();
+      },
+      onUnreadChanged: (count) => {
+        this.menu.setInboxUnreadCount(count);
+      },
+      onBalanceChanged: () => {
+        this.menu.refresh();
+      },
+      onGiftClaimed: () => {
+        this.advanceAchievement('gifts_claimed', 1);
+      },
+      onUpdatesRead: () => {
+        this.advanceAchievement('updates_read', 1);
+      },
+      onOpenChange: () => {
+        this.syncInteractiveUiState();
+      },
+    });
+
+    this.bunkerPreviewModal = new BunkerPreviewModal(overlay, {
+      profile: this.profile,
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onOpenChange: () => {
+        this.syncInteractiveUiState();
+      },
+      onBalanceChanged: () => {
+        this.menu.refresh();
+      },
+      getUnlockedAchievements: () => Object.keys(this.profile.data.unlockedAchievements || {}),
     });
 
     this.profileModal = new ProfileModal(overlay, {
@@ -459,12 +525,50 @@ export class Game {
         this.audio.unlock();
         this.audio.ui();
       },
+      onCoinSound: () => {
+        this.audio.unlock();
+        this.audio.coin();
+      },
       onOpenChange: () => {
         this.syncInteractiveUiState();
       },
       isViewerAdmin: () => this.menu.isAdmin(),
       getAdminAccessToken: () => this.menu.getFreshAccessToken(),
+      getAccessToken: () => this.menu.getFreshAccessToken(),
+      onGiftSent: ({ amount }) => {
+        this.menu.refresh();
+        this.advanceAchievement('gifts_sent', 1);
+        this.advanceAchievement('strekas_gifted', amount);
+        this.advanceAchievement('bunker_social_actions', 1);
+        void this.inboxModal.refreshUnreadCount();
+      },
+      onVisitBunker: (target) => {
+        this.bunkerPreviewModal.open(target);
+        this.advanceAchievement('bunkers_visited', 1);
+        this.advanceAchievement('bunker_social_actions', 1);
+      },
     });
+
+    this.net.setInboxHandlers({
+      onGiftReceived: ({ gift }) => {
+        void this.inboxModal.refreshUnreadCount();
+        this.audio.coin();
+        const amtStr = Number(gift.amount || 0).toLocaleString();
+        const sender = String(gift.senderName || 'Someone');
+        if (this.state === 'menu') {
+          this.menu.showInboxToast(`🎁 ${sender} sent you +${amtStr} Strekas! Claim it in your Inbox.`);
+        } else {
+          this.hud.pushCallout('GIFT RECEIVED', `+${amtStr} STREKAS FROM ${sender.toUpperCase()}`, '#f5b942');
+        }
+      },
+      onUpdatePublished: ({ update }) => {
+        void this.inboxModal.refreshUnreadCount();
+        if (this.state === 'menu') {
+          this.menu.showInboxToast(`📰 New Dev Update: ${String(update.title || 'Patch Notes')}`);
+        }
+      },
+    });
+    void this.inboxModal.refreshUnreadCount();
 
     this.tracker = new SessionTracker(this.profile);
     this.tracker.start();
@@ -764,7 +868,7 @@ export class Game {
         this.adminPanel.toggle();
         return;
       }
-      if (isEditableTarget(e.target) || this.chat.typing || this.adminPanel.isOpen || this.profileModal.isOpen) return;
+      if (isEditableTarget(e.target) || this.chat.typing || this.adminPanel.isOpen || this.bunkerPreviewModal.isOpen || this.profileModal.isOpen || this.inboxModal.isOpen) return;
       if (e.code === 'Tab' && this.state === 'playing') {
         e.preventDefault();
         if (!this.tabHeld) {
@@ -952,6 +1056,8 @@ export class Game {
     this.bgWorker = null;
     this.adminPanel.close();
     this.profileModal.close();
+    this.inboxModal.close();
+    this.achToast.destroy();
     this.broadcastBanner.destroy();
     this.resetMatchAnnouncerState();
     this.tracker.destroy();
@@ -1006,7 +1112,7 @@ export class Game {
   }
 
   private syncInteractiveUiState(): void {
-    const uiOpen = Boolean(this.chat?.typing || this.adminPanel?.isOpen || this.profileModal?.isOpen);
+    const uiOpen = Boolean(this.chat?.typing || this.adminPanel?.isOpen || this.bunkerPreviewModal?.isOpen || this.profileModal?.isOpen || this.inboxModal?.isOpen);
     const cursorUnlocked = uiOpen || this.tabHeld || this.gpTabHeld || this.world?.match.phase === 'ended';
     if (this.state === 'playing' && this.world?.match.phase !== 'ended') {
       this.input.enabled = !uiOpen && !this.isSpectating;
@@ -1678,10 +1784,13 @@ export class Game {
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
     this.profileModal.close();
+    this.inboxModal.close();
     this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
     this.world = this.createWorld('tdm', true);
+    this.notifyAchievements(evaluateAchievements(this.profile));
+    void this.inboxModal.refreshUnreadCount();
     this.menu.show();
     this.menu.openWaitingRoomWithBanner(banner);
   }
@@ -1755,10 +1864,13 @@ export class Game {
     this.hud.setNetBadgeVisible(false);
     this.tabHeld = false;
     this.profileModal.close();
+    this.inboxModal.close();
     this.potg.reset();
     this.hud.hideModal();
     this.round = 1;
     this.world = this.createWorld('tdm', true);
+    this.notifyAchievements(evaluateAchievements(this.profile));
+    void this.inboxModal.refreshUnreadCount();
     this.menu.show();
   }
 
@@ -2845,6 +2957,19 @@ export class Game {
     this.matchNukes++;
     // Flush nuke immediately so even if the nuke ends the match or player leaves right away, it's never lost
     this.flushMatchStats({ finalize: false });
+    this.notifyAchievements(evaluateAchievements(this.profile));
+  }
+
+  private notifyAchievements(unlocked: AchievementDef[]): void {
+    if (!unlocked || unlocked.length === 0) return;
+    this.achToast.push(unlocked);
+    this.audio.coin();
+  }
+
+  private advanceAchievement(metric: AchievementMetric, delta = 1): void {
+    if (delta <= 0) return;
+    const newlyUnlocked = recordAchievementMetric(this.profile, metric, delta);
+    this.notifyAchievements(newlyUnlocked);
   }
 
   private isBotOnlyMatch(): boolean {
@@ -2989,11 +3114,20 @@ export class Game {
       this.profile.addCoins(total);
     }
 
-    // Advance end-of-match Daily Missions (bot matches & online matches both count)
+    // Advance end-of-match Daily Missions & Career Achievements (bot matches & online matches both count)
     if (!tooFewFighters) {
       if (isValidMatch) this.advanceMission('matches_played', 1);
       if (won) this.advanceMission('matches_won', 1);
-      if (won && res.mode === 'gungame') this.advanceMission('gungame_wins', 1);
+      if (won && res.mode === 'gungame') {
+        this.advanceMission('gungame_wins', 1);
+        this.advanceAchievement('gungame_wins', 1);
+      }
+      if (won && res.mode === 'mirror') {
+        this.advanceAchievement('mirror_wins', 1);
+      }
+      if (won && res.mode === 'lms') {
+        this.advanceAchievement('lms_wins', 1);
+      }
     }
 
     // Persist all remaining career stats (online AND solo/bot matches) using monotonic delta tracking
@@ -3003,6 +3137,7 @@ export class Game {
       isValidMatch,
       tooFewFighters,
     });
+    this.notifyAchievements(evaluateAchievements(this.profile));
     if (!this.profile.isGuest && this.profile.userId) {
       void flushCloudProfileSync(this.profile);
     }
@@ -3284,6 +3419,7 @@ export class Game {
             this.announcer.play('double_kill');
             this.hud.pushCallout('DOUBLE KILL', '2× MULTI-KILL', '#f5b942');
             this.advanceMission('double_kills', 1);
+            this.advanceAchievement('double_kills', 1);
           } else if (this.localMultiKillCount === 3) {
             this.announcer.play('triple_kill');
             this.hud.pushCallout('TRIPLE KILL', '3× MULTI-KILL', '#fb923c');
@@ -3304,23 +3440,31 @@ export class Game {
             this.announcer.play('unstoppable');
             this.hud.pushCallout('UNSTOPPABLE', '5 KILL STREAK', '#22d3ee');
             this.advanceMission('streak_5', 1);
+            this.advanceAchievement('streak_5', 1);
           } else if (this.localKillStreak === 8) {
             this.announcer.play('godlike');
             this.hud.pushCallout('GODLIKE', '8 KILL STREAK', '#facc15');
           }
 
-          // Daily Mission live combat progress (bot & human kills both count)
+          // Daily Mission & Career Achievement live combat progress (bot & human kills both count)
           const killDist = killer ? Math.hypot(victim.x - killer.x, victim.y - killer.y) : 0;
           this.advanceMission('kills', 1);
           if (e.headshot) {
             this.advanceMission('headshots', 1);
-            if (e.cause === 'sniper') this.advanceMission('sniper_headshots', 1);
+            if (e.cause === 'sniper') {
+              this.advanceMission('sniper_headshots', 1);
+              this.advanceAchievement('sniper_headshots', 1);
+            }
           }
           if (killer) {
             const airborne = !killer.grounded && killer.onWall === 0 && !killer.onLadder;
-            if (airborne) this.advanceMission('airborne_kills', 1);
+            if (airborne) {
+              this.advanceMission('airborne_kills', 1);
+              this.advanceAchievement('airborne_kills', 1);
+            }
             if (killer.jetpacking || (killer.hasJetpack && !killer.grounded)) {
               this.advanceMission('jetpack_kills', 1);
+              this.advanceAchievement('jetpack_kills', 1);
             }
             if (killer.crouching) this.advanceMission('crouch_kills', 1);
             if (killer.aiming) this.advanceMission('ads_kills', 1);
@@ -3330,15 +3474,22 @@ export class Game {
           }
           if (e.cause === 'knife') {
             this.advanceMission('melee_kills', 1);
+            this.advanceAchievement('knife_kills', 1);
             if (killDist > 72 || (killer && !killer.hasKnife)) {
               this.advanceMission('knife_throw_kills', 1);
+              this.advanceAchievement('knife_throw_kills', 1);
             }
-          } else if (e.cause === 'shotgun' && killDist <= 280) {
-            this.advanceMission('shotgun_close_kills', 1);
+          } else if (e.cause === 'shotgun') {
+            this.advanceAchievement('shotgun_kills', 1);
+            if (killDist <= 280) this.advanceMission('shotgun_close_kills', 1);
+          } else if (e.cause === 'sniper') {
+            this.advanceAchievement('sniper_kills', 1);
           } else if (e.cause === 'grenade') {
             this.advanceMission('frag_kills', 1);
+            this.advanceAchievement('frag_kills', 1);
           } else if (e.cause === 'gl' || e.cause === 'rpg' || e.cause === 'flamer') {
             this.advanceMission('power_weapon_kills', 1);
+            this.advanceAchievement('power_weapon_kills', 1);
           } else if (
             e.cause === 'pistol' ||
             e.cause === 'lpistol' ||
@@ -3347,10 +3498,15 @@ export class Game {
             e.cause === 'deagle'
           ) {
             this.advanceMission('pistol_kills', 1);
+            this.advanceAchievement('pistol_kills', 1);
+          } else if (e.cause === 'ar' || e.cause === 'smg') {
+            this.advanceAchievement('rifle_smg_kills', 1);
           } else if (e.cause === 'dmr') {
             this.advanceMission('dmr_kills', 1);
+            this.advanceAchievement('rifle_smg_kills', 1);
           } else if (e.cause === 'lmg') {
             this.advanceMission('lmg_kills', 1);
+            this.advanceAchievement('rifle_smg_kills', 1);
           }
 
           // Visual-only special badges (no .mp3 required)
@@ -3468,6 +3624,7 @@ export class Game {
           e.byPlayerId === this.localId
         ) {
           this.advanceMission('crates_broken', 1);
+          this.advanceAchievement('crates_broken', 1);
         }
         break;
       }
@@ -3488,6 +3645,7 @@ export class Game {
           e.byPlayerId === this.localId
         ) {
           this.advanceMission('balloons_popped', 1);
+          this.advanceAchievement('balloons_popped', 1);
         }
         break;
       }
@@ -3505,10 +3663,12 @@ export class Game {
               this.state === 'playing' &&
               this.isActiveLocalPlayer &&
               !this.endedHandled &&
-              this.world.match.phase === 'live' &&
-              (e.label.includes('HP') || e.label.includes('SHIELD'))
+              this.world.match.phase === 'live'
             ) {
-              this.advanceMission('pickups_heal_shield', 1);
+              this.advanceAchievement('pickups_collected', 1);
+              if (e.label.includes('HP') || e.label.includes('SHIELD')) {
+                this.advanceMission('pickups_heal_shield', 1);
+              }
             }
           }
         }
@@ -3622,6 +3782,7 @@ export class Game {
           this.camera.shake(0.24);
           if (this.isActiveLocalPlayer && e.playerId === this.localId) {
             this.advanceMission('ctf_captures', 1);
+            this.advanceAchievement('ctf_captures', 1);
           }
           if (this.netRole !== 'client') {
             this.botChat.onFlagCapture(this.world, e.playerId, (id) => this.getBotLevel(id));

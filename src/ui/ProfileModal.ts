@@ -1,4 +1,9 @@
 import type { BotPersonality } from '../ai/BotController';
+import {
+  ACHIEVEMENT_CATEGORIES,
+  ACHIEVEMENT_TIER_META,
+  type AchievementCategory,
+} from '../data/achievements';
 import { getKit } from '../data/kits';
 import { DEFAULT_SKIN, highestEquippedRarity, type SkinLoadout } from '../data/skins';
 import { normalizeXpCarryover, xpForLevel, type Profile } from '../data/storage';
@@ -6,13 +11,20 @@ import { computePose, drawStickman } from '../entities/Stickman';
 import { WEAPONS } from '../entities/Weapon';
 import type { NetworkClient } from '../network/NetworkClient';
 import {
+  buildAchievementViewForPublic,
+  buildAchievementViewForSelf,
+  type AchievementSummaryView,
+} from '../services/achievements';
+import {
   ADMIN_USERNAME,
   fetchAdminPlayerNetInfo,
   renderStyledNameHtml,
   type AdminNetInfo,
 } from '../services/admin';
+import { sendInboxGift } from '../services/inbox';
 import {
   fetchPublicPlayerProfile,
+  flushCloudProfileSync,
   removeFriendship,
   respondToFriendRequest,
   sendFriendRequest,
@@ -20,6 +32,7 @@ import {
   type PublicPlayerProfile,
 } from '../services/supabase';
 import { formatJoinDate, formatTimePlayed } from './SocialPanel';
+import { strekasIconSvg } from './StrekasIcon';
 
 export interface ProfileTarget {
   name: string;
@@ -50,9 +63,19 @@ export interface ProfileModalDeps {
   isUserOnline: (userId: string) => boolean;
   refreshFriends: () => Promise<void>;
   onUiSound: () => void;
+  onCoinSound?: () => void;
   onOpenChange?: (open: boolean) => void;
   isViewerAdmin?: () => boolean;
   getAdminAccessToken?: () => Promise<string>;
+  getAccessToken?: () => Promise<string>;
+  onGiftSent?: (info: { amount: number; senderBalance: number; recipientName: string }) => void;
+  onVisitBunker?: (target: {
+    userId: string;
+    ownerName: string;
+    ownerLevel: number;
+    isOwner: boolean;
+    unlockedAchievements?: string[];
+  }) => void;
 }
 
 const PERSONALITY_META: Record<BotPersonality, { label: string; desc: string; color: string }> = {
@@ -107,6 +130,14 @@ export class ProfileModal {
   private loading = false;
   private actionBusy = false;
   private actionNotice = '';
+  private activeTab: 'overview' | 'achievements' = 'overview';
+  private achCategory: AchievementCategory | 'all' = 'all';
+  private giftFormOpen = false;
+  private giftAmountDraft = '100';
+  private giftMsgDraft = '';
+  private giftBusy = false;
+  private giftFeedback = '';
+  private giftFeedbackErr = false;
   private devInfoOpen = false;
   private devInfoLoading = false;
   private devInfoLoaded = false;
@@ -133,6 +164,14 @@ export class ProfileModal {
     this.cloudData = null;
     this.actionBusy = false;
     this.actionNotice = '';
+    this.activeTab = 'overview';
+    this.achCategory = 'all';
+    this.giftFormOpen = false;
+    this.giftAmountDraft = '100';
+    this.giftMsgDraft = '';
+    this.giftBusy = false;
+    this.giftFeedback = '';
+    this.giftFeedbackErr = false;
     this.devInfoOpen = false;
     this.devInfoLoading = false;
     this.devInfoLoaded = false;
@@ -377,6 +416,61 @@ export class ProfileModal {
 
     const statsLabel = selfStats || cloudStats ? 'CAREER STATS' : ms ? 'MATCH STATS (GUEST)' : 'CAREER STATS';
 
+    const canSendGift = viewerSignedIn && !isSelf && Boolean(targetUserId) && !this.loading;
+    const giftActionBtnHtml = canSendGift
+      ? `<button type="button" class="mkt-btn pm-gift-btn" data-pm-toggle-gift ${this.giftBusy ? 'disabled' : ''}>🎁 ${this.giftFormOpen ? 'Hide Gift' : 'Send Gift'}</button>`
+      : '';
+
+    const giftDrawerHtml =
+      canSendGift && this.giftFormOpen
+        ? (() => {
+            const parsedAmt = Math.floor(Number(this.giftAmountDraft) || 0);
+            const invalidAmt = !Number.isFinite(parsedAmt) || parsedAmt < 10 || parsedAmt > 5000;
+            const cantAfford = !invalidAmt && parsedAmt > p.coins;
+            return `<form class="pm-gift-drawer" id="pmGiftForm">
+              <div class="pm-gift-drawer-head">
+                <span>🎁 Send Strekas Gift to ${esc(displayName)}</span>
+                <span class="pm-gift-bal">${strekasIconSvg(12)} Balance: ${p.coins.toLocaleString()}</span>
+              </div>
+              <div class="pm-gift-presets">
+                <button type="button" class="pm-gift-preset" data-gift-preset="50">50</button>
+                <button type="button" class="pm-gift-preset" data-gift-preset="250">250</button>
+                <button type="button" class="pm-gift-preset" data-gift-preset="1000">1,000</button>
+                <button type="button" class="pm-gift-preset" data-gift-preset="2500">2,500</button>
+              </div>
+              <div class="pm-gift-row">
+                <input id="pmGiftAmount" class="text-input" type="number" min="10" max="5000" step="1" value="${esc(this.giftAmountDraft)}" placeholder="10 – 5000" style="width:120px;font-family:var(--font-mono);" />
+                <input id="pmGiftMsg" class="text-input" type="text" maxlength="140" value="${esc(this.giftMsgDraft)}" placeholder="Optional note (max 140 chars)..." style="flex:1;" />
+                <button type="submit" class="play-btn" style="padding:7px 14px;font-size:12.5px;" ${this.giftBusy || invalidAmt || cantAfford ? 'disabled' : ''}>${this.giftBusy ? 'Sending...' : 'Send'}</button>
+              </div>
+              ${cantAfford ? `<div class="pm-gift-feedback err">Insufficient Strekas balance (${p.coins.toLocaleString()} available).</div>` : ''}
+              ${this.giftFeedback ? `<div class="pm-gift-feedback ${this.giftFeedbackErr ? 'err' : 'ok'}">${esc(this.giftFeedback)}</div>` : ''}
+            </form>`;
+          })()
+        : '';
+
+    const achView: AchievementSummaryView | null = isSelf
+      ? buildAchievementViewForSelf(p, this.achCategory)
+      : cloud
+        ? buildAchievementViewForPublic(cloud, this.achCategory)
+        : null;
+
+    const overviewTabHtml = `
+      <div class="pm-section-title">${statsLabel}</div>
+      <div class="pm-stats-grid">
+        <div class="pm-stat"><span>Kills</span><b>${kills !== null ? kills.toLocaleString() : '—'}</b></div>
+        <div class="pm-stat"><span>Deaths</span><b>${deaths !== null ? deaths.toLocaleString() : '—'}</b></div>
+        <div class="pm-stat"><span>K/D</span><b class="gold">${kd}</b></div>
+        <div class="pm-stat"><span>Wins</span><b>${wins !== null ? wins.toLocaleString() : '—'}</b></div>
+        <div class="pm-stat"><span>Headshots</span><b>${headshots !== null ? headshots.toLocaleString() : '—'}</b></div>
+        <div class="pm-stat"><span>Best Streak</span><b>${esc(bestStreak)}</b></div>
+        <div class="pm-stat pm-stat-wide"><span>Favorite Weapon</span><b class="cyan">${esc(favWeapon)}</b></div>
+      </div>
+      ${giftDrawerHtml}
+    `;
+
+    const achievementsTabHtml = this.renderAchievementsSectionHtml(achView);
+
     // Admin-only collapsible "Dev Info" drawer (strictly hidden from non-admin viewers & bots; starts collapsed)
     const viewerIsAdmin = Boolean(this.deps.isViewerAdmin?.());
     let devInfoHtml = '';
@@ -440,7 +534,7 @@ export class ProfileModal {
     }
 
     this.backdrop.innerHTML = `
-      <div class="pm-card">
+      <div class="pm-card pm-card-wide">
         <div class="pm-head">
           <div class="pm-avatar-wrap">
             <canvas class="pm-avatar-canvas" width="76" height="96"></canvas>
@@ -463,22 +557,28 @@ export class ProfileModal {
           <button type="button" class="mkt-btn pm-close" data-pm-close title="Close (Esc)">✕</button>
         </div>
 
-        <div class="pm-section-title">${statsLabel}</div>
-        <div class="pm-stats-grid">
-          <div class="pm-stat"><span>Kills</span><b>${kills !== null ? kills.toLocaleString() : '—'}</b></div>
-          <div class="pm-stat"><span>Deaths</span><b>${deaths !== null ? deaths.toLocaleString() : '—'}</b></div>
-          <div class="pm-stat"><span>K/D</span><b class="gold">${kd}</b></div>
-          <div class="pm-stat"><span>Wins</span><b>${wins !== null ? wins.toLocaleString() : '—'}</b></div>
-          <div class="pm-stat"><span>Headshots</span><b>${headshots !== null ? headshots.toLocaleString() : '—'}</b></div>
-          <div class="pm-stat"><span>Best Streak</span><b>${esc(bestStreak)}</b></div>
-          <div class="pm-stat pm-stat-wide"><span>Favorite Weapon</span><b class="cyan">${esc(favWeapon)}</b></div>
+        <div class="pm-tabs">
+          <button type="button" class="pm-tab-btn ${this.activeTab === 'overview' ? 'active' : ''}" data-pm-tab="overview">Overview</button>
+          <button type="button" class="pm-tab-btn ${this.activeTab === 'achievements' ? 'active' : ''}" data-pm-tab="achievements">
+            🏆 Achievements${achView ? ` (${achView.unlockedCount}/${achView.total})` : ''}
+          </button>
         </div>
 
+        ${this.activeTab === 'overview' ? overviewTabHtml : achievementsTabHtml}
+
         ${
-          friendActionHtml || this.actionNotice
+          friendActionHtml || giftActionBtnHtml || this.actionNotice || Boolean(targetUserId)
             ? `<div class="pm-footer">
                 <div class="pm-notice">${esc(this.actionNotice)}</div>
-                <div class="pm-actions">${friendActionHtml}</div>
+                <div class="pm-actions">
+                  ${giftActionBtnHtml}
+                  ${
+                    targetUserId
+                      ? `<button type="button" class="mkt-btn pm-bunker-btn" data-pm-visit-bunker="${esc(targetUserId)}">🏰 ${isSelf ? 'My Bunker' : 'Visit Bunker'}</button>`
+                      : ''
+                  }
+                  ${friendActionHtml}
+                </div>
               </div>`
             : ''
         }
@@ -487,8 +587,188 @@ export class ProfileModal {
     `;
 
     this.bindCommonEvents(skin);
+    this.bindTabAndAchievementEvents();
+    this.bindGiftEvents(targetUserId, displayName);
+    if (targetUserId) {
+      const unlockedAchIds = isSelf
+        ? Object.keys(p.data.unlockedAchievements || {})
+        : cloud?.achievements?.unlocked
+          ? Object.keys(cloud.achievements.unlocked)
+          : undefined;
+      this.backdrop.querySelector('[data-pm-visit-bunker]')?.addEventListener('click', () => {
+        this.deps.onUiSound();
+        this.deps.onVisitBunker?.({
+          userId: targetUserId,
+          ownerName: displayName,
+          ownerLevel: level,
+          isOwner: isSelf && !p.isGuest,
+          unlockedAchievements: unlockedAchIds,
+        });
+      });
+    }
     this.bindFriendActions();
     if (viewerIsAdmin) this.bindDevInfoEvents(targetUserId, targetGuestId, displayName);
+  }
+
+  private renderAchievementsSectionHtml(view: AchievementSummaryView | null): string {
+    if (!view) {
+      return `<div class="inb-empty" style="margin:8px 0;">${this.loading ? 'Loading achievements...' : 'Achievements are tracked for registered Streka accounts and your local profile.'}</div>`;
+    }
+
+    const filterBtns = [
+      `<button type="button" class="pm-ach-pill ${this.achCategory === 'all' ? 'active' : ''}" data-ach-cat="all">All (${view.total})</button>`,
+      ...ACHIEVEMENT_CATEGORIES.map(
+        (c) =>
+          `<button type="button" class="pm-ach-pill ${this.achCategory === c.id ? 'active' : ''}" data-ach-cat="${c.id}">${c.icon} ${c.label}</button>`,
+      ),
+    ].join('');
+
+    const cardsHtml = view.entries
+      .map((entry) => {
+        const { def, current, target, pct, unlocked, unlockedAt } = entry;
+        const tm = ACHIEVEMENT_TIER_META[def.tier];
+        const dateStr = unlockedAt
+          ? new Date(unlockedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+          : '';
+        const trophyBadge = def.bunkerTrophyId
+          ? `<span class="pm-ach-trophy-badge" title="Unlocks Bunker Trophy: ${esc(def.bunkerTrophyName || def.bunkerTrophyId)}">🏆 Bunker Trophy</span>`
+          : '';
+        return `
+          <div class="pm-ach-card ${unlocked ? 'unlocked' : 'locked'}" style="--tier-col:${tm.color};--tier-bg:${tm.bg}">
+            <div class="pm-ach-icon">${esc(def.icon)}</div>
+            <div class="pm-ach-body">
+              <div class="pm-ach-top">
+                <span class="pm-ach-title">${esc(def.title)}</span>
+                <span class="pm-ach-tier">${tm.label}</span>
+                ${trophyBadge}
+              </div>
+              <div class="pm-ach-desc">${esc(def.description)}</div>
+              <div class="pm-ach-prog-row">
+                <div class="pm-ach-bar"><i style="width:${pct}%"></i></div>
+                <span class="pm-ach-frac">${current.toLocaleString()} / ${target.toLocaleString()}</span>
+                ${unlocked ? `<span class="pm-ach-date">✓ ${esc(dateStr || 'Unlocked')}</span>` : ''}
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="pm-ach-summary">
+        <span>Unlocked <b>${view.unlockedCount} / ${view.total}</b> Achievements</span>
+        <span class="pm-ach-trophy-count">🏆 ${view.trophiesUnlocked} / ${view.trophiesTotal} Bunker Trophies</span>
+      </div>
+      <div class="pm-ach-filters">${filterBtns}</div>
+      <div class="pm-ach-list">${cardsHtml}</div>
+    `;
+  }
+
+  private bindTabAndAchievementEvents(): void {
+    if (!this.backdrop) return;
+    this.backdrop.querySelectorAll<HTMLElement>('[data-pm-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.pmTab as 'overview' | 'achievements';
+        if (!next || next === this.activeTab) return;
+        this.deps.onUiSound();
+        this.activeTab = next;
+        this.render();
+      });
+    });
+
+    this.backdrop.querySelectorAll<HTMLElement>('[data-ach-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.achCat as AchievementCategory | 'all';
+        if (!next || next === this.achCategory) return;
+        this.deps.onUiSound();
+        this.achCategory = next;
+        this.render();
+      });
+    });
+  }
+
+  private bindGiftEvents(targetUserId: string | null, recipientName: string): void {
+    if (!this.backdrop || !targetUserId) return;
+    this.backdrop.querySelector('[data-pm-toggle-gift]')?.addEventListener('click', () => {
+      this.deps.onUiSound();
+      this.activeTab = 'overview';
+      this.giftFormOpen = !this.giftFormOpen;
+      this.giftFeedback = '';
+      this.giftFeedbackErr = false;
+      this.render();
+    });
+
+    this.backdrop.querySelectorAll<HTMLElement>('[data-gift-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.deps.onUiSound();
+        this.giftAmountDraft = btn.dataset.giftPreset || '100';
+        this.giftFeedback = '';
+        this.render();
+      });
+    });
+
+    const amtInp = this.backdrop.querySelector<HTMLInputElement>('#pmGiftAmount');
+    amtInp?.addEventListener('input', () => {
+      this.giftAmountDraft = amtInp.value;
+    });
+    const msgInp = this.backdrop.querySelector<HTMLInputElement>('#pmGiftMsg');
+    msgInp?.addEventListener('input', () => {
+      this.giftMsgDraft = msgInp.value;
+    });
+
+    this.backdrop.querySelector<HTMLFormElement>('#pmGiftForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (this.giftBusy) return;
+      const amount = Math.floor(Number(this.giftAmountDraft));
+      if (!Number.isFinite(amount) || amount < 10 || amount > 5000) {
+        this.giftFeedback = 'Enter a whole amount between 10 and 5,000 Strekas.';
+        this.giftFeedbackErr = true;
+        this.render();
+        return;
+      }
+      if (amount > this.deps.profile.coins) {
+        this.giftFeedback = 'Insufficient Strekas balance.';
+        this.giftFeedbackErr = true;
+        this.render();
+        return;
+      }
+      this.deps.onUiSound();
+      this.giftBusy = true;
+      this.giftFeedback = '';
+      this.giftFeedbackErr = false;
+      this.render();
+      try {
+        const token = (await (this.deps.getAccessToken ?? this.deps.getAdminAccessToken)?.()) || '';
+        const res = await sendInboxGift(token, {
+          recipientUserId: targetUserId,
+          recipientName,
+          amount,
+          message: this.giftMsgDraft.trim().slice(0, 140),
+        });
+        if (typeof res.senderBalance === 'number' && Number.isFinite(res.senderBalance)) {
+          this.deps.profile.data.coins = Math.max(0, Math.round(res.senderBalance));
+        } else {
+          this.deps.profile.data.coins = Math.max(0, this.deps.profile.data.coins - amount);
+        }
+        this.deps.profile.save();
+        void flushCloudProfileSync(this.deps.profile);
+        this.deps.onCoinSound?.();
+        this.deps.onGiftSent?.({
+          amount,
+          senderBalance: this.deps.profile.data.coins,
+          recipientName,
+        });
+        this.giftMsgDraft = '';
+        this.giftFeedback = `Sent ${amount.toLocaleString()} Strekas to ${recipientName}! (${res.dailyGiftRemaining.toLocaleString()} daily limit remaining)`;
+        this.giftFeedbackErr = false;
+      } catch (err) {
+        this.giftFeedback = err instanceof Error ? err.message : 'Gift transfer failed.';
+        this.giftFeedbackErr = true;
+      } finally {
+        this.giftBusy = false;
+        if (this.isOpen) this.render();
+      }
+    });
   }
 
   private bindDevInfoEvents(targetUserId: string | null, targetGuestId: string | null, callsign: string): void {

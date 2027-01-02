@@ -7,6 +7,8 @@ import {
   STARTING_STREKAS,
   computeFavoriteKit,
   migrateKitUsage,
+  sanitizeAchievementProgress,
+  sanitizeUnlockedAchievements,
   type MarketHistoryEntry,
   type MarketListing,
   type Profile,
@@ -25,6 +27,15 @@ export function isSupabaseConfigured(): boolean {
 }
 
 let client: SupabaseClient | null = null;
+/** Flip to true if `player_achievements` table has not been migrated yet so we never break login or spam requests. */
+let achievementsTableUnavailable = false;
+
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  return code === '42P01' || code === 'PGRST205' || /does not exist|schema cache|404/i.test(msg);
+}
 
 export function getSupabase(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
@@ -129,13 +140,20 @@ async function loadAndHydrateAccount(
   profile: Profile,
   forceCloudOverride = false,
 ): Promise<AccountSummary> {
-  // Fetch profile, stats, inventory, and optional ban status in parallel
-  const [profRes, statsRes, invRes, banRes] = await Promise.all([
+  // Fetch profile, stats, inventory, ban status, and optional achievements in parallel
+  const [profRes, statsRes, invRes, banRes, achRes] = await Promise.all([
     sb.from('profiles').select('*').eq('id', userId).maybeSingle(),
     sb.from('player_stats').select('*').eq('user_id', userId).maybeSingle(),
     sb.from('player_inventory').select('*').eq('user_id', userId).maybeSingle(),
     sb.from('player_bans').select('reason').eq('user_id', userId).maybeSingle(),
+    achievementsTableUnavailable
+      ? Promise.resolve({ data: null, error: null })
+      : sb.from('player_achievements').select('progress, unlocked').eq('user_id', userId).maybeSingle(),
   ]);
+
+  if (achRes.error && isMissingTableError(achRes.error)) {
+    achievementsTableUnavailable = true;
+  }
 
   if (!banRes.error && banRes.data) {
     const reason = String((banRes.data as { reason?: string }).reason || '').trim();
@@ -255,6 +273,8 @@ async function loadAndHydrateAccount(
   const rawInvCounts = (invRow.skin_counts as Record<string, unknown> | null) ?? null;
   let cloudFreeCrates: number | undefined;
   let cloudDailyMissions: DailyMissionsState | undefined;
+  let invAchProg: Record<string, number> = {};
+  let invAchUnlocked: Record<string, string> = {};
   let cleanSkinCounts: Record<string, number> | undefined;
   if (rawInvCounts && typeof rawInvCounts === 'object') {
     cleanSkinCounts = {};
@@ -264,11 +284,26 @@ async function loadAndHydrateAccount(
         if (Number.isFinite(n) && n >= 0) cloudFreeCrates = Math.floor(n);
       } else if (k === '__daily_missions' && v && typeof v === 'object') {
         cloudDailyMissions = v as DailyMissionsState;
+      } else if (k === '__achv_progress' && v && typeof v === 'object') {
+        invAchProg = sanitizeAchievementProgress(v);
+      } else if (k === '__achv_unlocked' && v && typeof v === 'object') {
+        invAchUnlocked = sanitizeUnlockedAchievements(v);
       } else if (typeof v === 'number' && Number.isFinite(v)) {
         cleanSkinCounts[k] = v;
       }
     }
   }
+
+  // Merge achievements from `player_achievements` table (when present) and fallback inventory metadata
+  const achRow = (!achRes.error && achRes.data ? (achRes.data as Record<string, unknown>) : null);
+  const mergedAchProg: Record<string, number> = { ...invAchProg };
+  for (const [k, v] of Object.entries(sanitizeAchievementProgress(achRow?.progress))) {
+    mergedAchProg[k] = Math.max(mergedAchProg[k] ?? 0, v);
+  }
+  const mergedAchUnlocked: Record<string, string> = {
+    ...invAchUnlocked,
+    ...sanitizeUnlockedAchievements(achRow?.unlocked),
+  };
 
   profile.hydrateFromAccount({
     userId,
@@ -299,6 +334,8 @@ async function loadAndHydrateAccount(
       kitUsage,
       favoriteKit,
     },
+    achievementProgress: mergedAchProg,
+    unlockedAchievements: mergedAchUnlocked,
   });
 
   if (profile.needsCloudStatsReconcile) {
@@ -464,34 +501,34 @@ async function performCloudProfileSync(profile: Profile): Promise<boolean> {
     ...d.skinCounts,
     __free_crates: d.freeCrates,
     __daily_missions: d.dailyMissions,
+    __achv_progress: d.achievementProgress,
+    __achv_unlocked: d.unlockedAchievements,
   };
-  const invOp = profile.cloudInventoryHydrated
-    ? sb.from('player_inventory').upsert(
+  const invOp = sb.from('player_inventory').upsert(
+    {
+      user_id: uid,
+      strekas: d.coins,
+      unlocked_kits: d.unlockedKits,
+      unlocked_skins: d.unlockedSkins,
+      skin_counts: serializedCounts,
+      player_listings: d.playerListings,
+      market_history: d.marketHistory.slice(0, 40),
+    },
+    { onConflict: 'user_id' },
+  );
+
+  const achOp = achievementsTableUnavailable
+    ? Promise.resolve({ error: null })
+    : sb.from('player_achievements').upsert(
         {
           user_id: uid,
-          strekas: d.coins,
-          unlocked_kits: d.unlockedKits,
-          unlocked_skins: d.unlockedSkins,
-          skin_counts: serializedCounts,
-          player_listings: d.playerListings,
-          market_history: d.marketHistory.slice(0, 40),
-        },
-        { onConflict: 'user_id' },
-      )
-    : sb.from('player_inventory').upsert(
-        {
-          user_id: uid,
-          strekas: d.coins,
-          unlocked_kits: d.unlockedKits,
-          unlocked_skins: d.unlockedSkins,
-          skin_counts: serializedCounts,
-          player_listings: d.playerListings,
-          market_history: d.marketHistory.slice(0, 40),
+          progress: d.achievementProgress,
+          unlocked: d.unlockedAchievements,
         },
         { onConflict: 'user_id' },
       );
 
-  const [profRes, invRes] = await Promise.all([
+  const [profRes, invRes, achUpsertRes] = await Promise.all([
     sb
       .from('profiles')
       .update({
@@ -503,7 +540,12 @@ async function performCloudProfileSync(profile: Profile): Promise<boolean> {
       })
       .eq('id', uid),
     invOp,
+    achOp,
   ]);
+
+  if (achUpsertRes.error && isMissingTableError(achUpsertRes.error)) {
+    achievementsTableUnavailable = true;
+  }
 
   let ok = true;
   if (profRes.error) {
@@ -818,6 +860,10 @@ export interface PublicPlayerProfile {
     timePlayedSec: number;
     favoriteKit: KitId;
   } | null;
+  achievements?: {
+    progress: Record<string, number>;
+    unlocked: Record<string, string>;
+  } | null;
 }
 
 const PUBLIC_PROFILE_TTL_MS = 45_000;
@@ -853,11 +899,20 @@ export async function fetchPublicPlayerProfile(opts: {
   }
 
   const resolvedId = String(profRow.id);
-  const { data: statsRow } = await sb
-    .from('player_stats')
-    .select('matches_played, wins, kills, deaths, headshots, nukes_called, time_played_seconds, favorite_kit')
-    .eq('user_id', resolvedId)
-    .maybeSingle();
+  const [{ data: statsRow }, achPubRes] = await Promise.all([
+    sb
+      .from('player_stats')
+      .select('matches_played, wins, kills, deaths, headshots, nukes_called, time_played_seconds, favorite_kit')
+      .eq('user_id', resolvedId)
+      .maybeSingle(),
+    achievementsTableUnavailable
+      ? Promise.resolve({ data: null, error: null })
+      : sb.from('player_achievements').select('progress, unlocked').eq('user_id', resolvedId).maybeSingle(),
+  ]);
+  if (achPubRes.error && isMissingTableError(achPubRes.error)) {
+    achievementsTableUnavailable = true;
+  }
+  const achPubRow = !achPubRes.error && achPubRes.data ? (achPubRes.data as Record<string, unknown>) : null;
 
   const eqRaw = (profRow.equipped ?? {}) as Partial<SkinLoadout>;
   const equipped: SkinLoadout = {
@@ -887,6 +942,12 @@ export async function fetchPublicPlayerProfile(opts: {
           nukes: Math.max(0, Number(statsRow.nukes_called ?? 0) || 0),
           timePlayedSec: Math.max(0, Number(statsRow.time_played_seconds ?? 0) || 0),
           favoriteKit: normalizeKitId(statsRow.favorite_kit || selectedKit),
+        }
+      : null,
+    achievements: achPubRow
+      ? {
+          progress: sanitizeAchievementProgress(achPubRow.progress),
+          unlocked: sanitizeUnlockedAchievements(achPubRow.unlocked),
         }
       : null,
   };

@@ -19,11 +19,17 @@ import {
   type AnalyticsSummary,
   type LiveServerStats,
 } from '../services/admin';
+import {
+  fetchUpdates,
+  publishAdminUpdate,
+  type DevUpdate,
+  type DevUpdateTag,
+} from '../services/inbox';
 import type { AccountSummary } from '../services/supabase';
 import type { ProfileTarget } from './ProfileModal';
 import { strekasIconSvg } from './StrekasIcon';
 
-type DevTab = 'analytics' | 'rooms' | 'players';
+type DevTab = 'analytics' | 'rooms' | 'players' | 'updates';
 
 export interface AdminPanelCallbacks {
   getAccount: () => AccountSummary | null;
@@ -155,6 +161,10 @@ export class AdminPanel {
   private roomChatDraft: Record<string, string> = {};
   private moveDestDraft: Record<string, string> = {};
   private banReasonDraft: Record<string, string> = {};
+  private publishedUpdates: DevUpdate[] = [];
+  private updTitleDraft = '';
+  private updTagDraft: DevUpdateTag = 'patch';
+  private updBodyDraft = '';
   private manageModal: {
     mode: 'skins' | 'kits';
     userId: string;
@@ -241,6 +251,8 @@ export class AdminPanel {
       } else if (this.tab === 'rooms') {
         if (!token) throw new Error('Missing Supabase access token.');
         this.liveStats = await fetchLiveServerStats(token);
+      } else if (this.tab === 'updates') {
+        this.publishedUpdates = await fetchUpdates();
       } else {
         const [playersRes, liveRes, telemetryRes] = await Promise.allSettled([
           adminListPlayers(this.playerSearch),
@@ -282,7 +294,9 @@ export class AdminPanel {
         ? this.renderAnalyticsHtml()
         : this.tab === 'rooms'
           ? this.renderRoomsHtml()
-          : this.renderPlayersHtml();
+          : this.tab === 'updates'
+            ? this.renderUpdatesHtml()
+            : this.renderPlayersHtml();
 
     const transportTag = this.net.inRoom ? ` • ${this.net.transportMode.toUpperCase()}` : '';
     const myRoomTag = this.net.room ? `IN ROOM ${esc(this.net.room.code)}${transportTag}` : 'OFFLINE / SOLO';
@@ -307,6 +321,7 @@ export class AdminPanel {
           <button type="button" class="dev-tab ${this.tab === 'analytics' ? 'active' : ''}" data-dev-tab="analytics">Analytics</button>
           <button type="button" class="dev-tab ${this.tab === 'rooms' ? 'active' : ''}" data-dev-tab="rooms">Live Rooms${this.liveStats ? ` <span class="dev-count">${this.liveStats.onlineNonAdmin ?? this.liveStats.onlinePlayers} online • ${this.liveStats.activeRooms} rm</span>` : ''}</button>
           <button type="button" class="dev-tab ${this.tab === 'players' ? 'active' : ''}" data-dev-tab="players">Players${this.players.length ? ` <span class="dev-count">${this.players.length}</span>` : ''}</button>
+          <button type="button" class="dev-tab ${this.tab === 'updates' ? 'active' : ''}" data-dev-tab="updates">Updates${this.publishedUpdates.length ? ` <span class="dev-count">${this.publishedUpdates.length}</span>` : ''}</button>
         </div>
 
         ${
@@ -842,6 +857,55 @@ export class AdminPanel {
     `;
   }
 
+  private renderUpdatesHtml(): string {
+    const tags: { value: DevUpdateTag; label: string }[] = [
+      { value: 'patch', label: 'Patch Notes' },
+      { value: 'feature', label: 'New Feature' },
+      { value: 'balance', label: 'Balance' },
+      { value: 'event', label: 'Event' },
+      { value: 'notice', label: 'Notice' },
+    ];
+    const tagOpts = tags
+      .map((t) => `<option value="${t.value}" ${this.updTagDraft === t.value ? 'selected' : ''}>${t.label}</option>`)
+      .join('');
+
+    const recentHtml =
+      this.publishedUpdates.length === 0
+        ? `<div class="dev-empty">No published updates loaded yet.</div>`
+        : this.publishedUpdates
+            .map((u) => {
+              const bodySafe = esc(u.body).replace(/\n/g, '<br/>');
+              return `<div class="inb-update-card">
+                <div class="inb-update-head">
+                  <span class="inb-update-tag ${esc(u.tag)}">${esc(u.tag.toUpperCase())}</span>
+                  <span class="inb-update-title">${esc(u.title)}</span>
+                  <span class="inb-time">${esc(fmtAgo(u.createdAt))}</span>
+                </div>
+                <div class="inb-update-meta">By <b>${esc(u.author)}</b> • ${esc(fmtExactTime(u.createdAt))}</div>
+                <div class="inb-update-body">${bodySafe}</div>
+              </div>`;
+            })
+            .join('');
+
+    return `
+      <div class="dev-section-head">Publish Dev Update / Patch Notes (Broadcasts to All Players &amp; Guests)</div>
+      <form class="dev-upd-form" id="devPublishUpdateForm">
+        <div class="dev-upd-row">
+          <input id="devUpdTitle" class="text-input" maxlength="80" value="${esc(this.updTitleDraft)}" placeholder="Update title (2–80 characters)..." style="flex:1;" />
+          <select id="devUpdTag" class="dev-select">${tagOpts}</select>
+        </div>
+        <textarea id="devUpdBody" class="dev-upd-textarea" maxlength="1500" placeholder="Write patch notes, balance changes, or community announcements (4–1,500 chars)...">${esc(this.updBodyDraft)}</textarea>
+        <div class="dev-row-between">
+          <span class="dev-muted" style="font-size:11.5px;">Visible in Unified Inbox → Updates for everyone including Guests. Protected by fail-closed Admin JWT.</span>
+          <button type="submit" class="dev-act-btn gold" ${this.busy ? 'disabled' : ''}>📰 Publish Update</button>
+        </div>
+      </form>
+
+      <div class="dev-section-head">Recent Published Updates (${this.publishedUpdates.length})</div>
+      <div class="inb-updates-list">${recentHtml}</div>
+    `;
+  }
+
   private bindEvents(): void {
     const r = this.root;
     if (!r) return;
@@ -1052,6 +1116,45 @@ export class AdminPanel {
           this.liveStats = await fetchLiveServerStats(token);
           return `Kicked ${name}.`;
         });
+      });
+    });
+
+    // --- Dev Updates Publisher handlers ---
+    const updTitleInp = r.querySelector<HTMLInputElement>('#devUpdTitle');
+    updTitleInp?.addEventListener('input', () => {
+      this.updTitleDraft = updTitleInp.value;
+    });
+    const updTagSel = r.querySelector<HTMLSelectElement>('#devUpdTag');
+    updTagSel?.addEventListener('change', () => {
+      this.updTagDraft = updTagSel.value as DevUpdateTag;
+    });
+    const updBodyTa = r.querySelector<HTMLTextAreaElement>('#devUpdBody');
+    updBodyTa?.addEventListener('input', () => {
+      this.updBodyDraft = updBodyTa.value;
+    });
+    r.querySelector<HTMLFormElement>('#devPublishUpdateForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = this.updTitleDraft.trim();
+      const body = this.updBodyDraft.trim();
+      if (title.length < 2) {
+        this.setNotice('Update title must be at least 2 characters.', true);
+        return;
+      }
+      if (body.length < 4) {
+        this.setNotice('Update body must be at least 4 characters.', true);
+        return;
+      }
+      this.cb.onUiSound();
+      await this.runAction(async (token) => {
+        const created = await publishAdminUpdate(token, {
+          title,
+          body,
+          tag: this.updTagDraft,
+        });
+        this.updTitleDraft = '';
+        this.updBodyDraft = '';
+        this.publishedUpdates = [created, ...this.publishedUpdates.filter((u) => u.id !== created.id)];
+        return `Published "${created.title}" to Unified Inbox → Updates.`;
       });
     });
 

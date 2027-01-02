@@ -1,4 +1,6 @@
 import './style.css';
+import './styles/social-inbox.css';
+import './styles/bunker.css';
 import { Game } from './core/Game';
 
 const canvas = document.getElementById('game') as HTMLCanvasElement | null;

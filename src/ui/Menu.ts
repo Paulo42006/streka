@@ -73,6 +73,7 @@ export interface MenuCallbacks {
   onRouletteTick: (progress: number) => void;
   onCrateReveal: (rarity: Rarity) => void;
   onOpenAdmin?: () => void;
+  onOpenInbox?: () => void;
   onIdentityChanged?: () => void;
   onOpenPlayerProfile?: (target: { userId?: string; name: string; level?: number; statusLabel?: string }) => void;
 }
@@ -135,6 +136,9 @@ export class Menu {
   private marketSubTab: MarketSubTab = 'market';
   private marketMsg = '';
   private marketSaleToast = '';
+  private inboxUnreadCount = 0;
+  private inboxToast = '';
+  private inboxToastTimer = 0;
   private levelUpToast = '';
   private levelUpToastTimer = 0;
   private marketTimer = 0;
@@ -255,6 +259,25 @@ export class Menu {
     if (this.visible) this.render();
   }
 
+  setInboxUnreadCount(count: number): void {
+    const next = Math.max(0, Math.floor(count));
+    if (next === this.inboxUnreadCount) return;
+    this.inboxUnreadCount = next;
+    if (this.visible && !this.openingCrate) this.render();
+  }
+
+  showInboxToast(message: string): void {
+    if (!message) return;
+    this.inboxToast = message;
+    if (this.inboxToastTimer) window.clearTimeout(this.inboxToastTimer);
+    this.inboxToastTimer = window.setTimeout(() => {
+      this.inboxToast = '';
+      this.inboxToastTimer = 0;
+      if (this.visible && !this.openingCrate) this.render();
+    }, 8500);
+    if (this.visible && !this.openingCrate) this.render();
+  }
+
   /** Displays a crisp celebratory Level-Up notification banner in the Lobby (Strekas-only). */
   showLevelUpToast(res: LevelUpResult): void {
     if (!res || res.levelsGained <= 0) return;
@@ -289,6 +312,10 @@ export class Menu {
     if (this.levelUpToastTimer) {
       window.clearTimeout(this.levelUpToastTimer);
       this.levelUpToastTimer = 0;
+    }
+    if (this.inboxToastTimer) {
+      window.clearTimeout(this.inboxToastTimer);
+      this.inboxToastTimer = 0;
     }
     if (this.rouletteRaf) {
       cancelAnimationFrame(this.rouletteRaf);
@@ -464,6 +491,10 @@ export class Menu {
         </div>
         <div class="top-right-bar">
           ${this.isAdmin() ? `<button type="button" class="dev-pill-btn" data-act="open-dev" title="Developer &amp; God Mode Console (F9)">⚙ DEV</button>` : ''}
+          <button type="button" class="icon-btn inbox-topbar-btn" data-act="open-inbox" title="Unified Inbox (Gifts, Requests &amp; Updates)">
+            <span>✉ Inbox</span>
+            ${this.inboxUnreadCount > 0 ? `<span class="inbox-unread-badge">${this.inboxUnreadCount > 99 ? '99+' : this.inboxUnreadCount}</span>` : ''}
+          </button>
           ${this.social.renderTopBarAccountHtml()}
           <div class="xp-pill">
             <div class="xp-pill-head"><span>LV. ${p.level}</span><span>${p.xp}/${p.xpNeeded} XP</span></div>
@@ -477,6 +508,17 @@ export class Menu {
       </div>
 
       ${this.renderFloatingRoomBarHtml()}
+      ${
+        this.inboxToast
+          ? `<div class="inbox-live-toast">
+              <span>${escapeAttr(this.inboxToast)}</span>
+              <div class="inbox-live-toast-acts">
+                <button type="button" class="mkt-btn buy" data-act="open-inbox" style="padding:3px 10px;">Open Inbox</button>
+                <button type="button" class="mkt-btn" data-act="dismiss-inbox-toast" style="padding:2px 8px;">✕</button>
+              </div>
+            </div>`
+          : ''
+      }
       ${
         this.levelUpToast
           ? `<div class="levelup-toast">
@@ -1772,6 +1814,26 @@ export class Menu {
       if (!this.isAdmin()) return;
       this.cb.onUiSound();
       this.cb.onOpenAdmin?.();
+    });
+
+    r.querySelectorAll<HTMLElement>('[data-act="open-inbox"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.inboxToast = '';
+        if (this.inboxToastTimer) {
+          window.clearTimeout(this.inboxToastTimer);
+          this.inboxToastTimer = 0;
+        }
+        this.cb.onOpenInbox?.();
+      });
+    });
+
+    r.querySelector('[data-act="dismiss-inbox-toast"]')?.addEventListener('click', () => {
+      this.inboxToast = '';
+      if (this.inboxToastTimer) {
+        window.clearTimeout(this.inboxToastTimer);
+        this.inboxToastTimer = 0;
+      }
+      this.render();
     });
 
     r.querySelector('[data-act="play"]')?.addEventListener('click', () => {
