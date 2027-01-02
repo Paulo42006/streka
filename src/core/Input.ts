@@ -223,6 +223,28 @@ export class Input {
     return c;
   }
 
+  /** Returns raw keyboard/mouse state and consumes one-shot edges (used by Phase 2 BunkerScene). */
+  consumeRawState(): {
+    keys: ReadonlySet<string>;
+    pressed: Set<string>;
+    mouse: { x: number; y: number; down: boolean; pressed: boolean; wheel: number };
+  } {
+    const pressedCopy = new Set<string>(this.enabled ? this.pressed : []);
+    const mouse = {
+      x: this.mouseX,
+      y: this.mouseY,
+      down: this.enabled && this.mouseDown,
+      pressed: this.enabled && this.mousePressed,
+      wheel: this.enabled ? this.wheel : 0,
+    };
+    this.clearEdges();
+    return {
+      keys: this.enabled ? this.keys : new Set<string>(),
+      pressed: pressedCopy,
+      mouse,
+    };
+  }
+
   clearEdges(): void {
     this.pressed.clear();
     this.mousePressed = false;

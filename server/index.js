@@ -3,6 +3,7 @@ import express from 'express';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import { registerBunkerRoutes } from './bunkerRoutes.js';
+import { registerBunkerSocket } from './bunkerSocket.js';
 import { createEconomyService } from './economy.js';
 import { registerInboxRoutes } from './inboxRoutes.js';
 
@@ -2451,6 +2452,12 @@ const sharedEconomy = createEconomyService({
   },
 });
 
+const bunkerSocket = registerBunkerSocket(io, {
+  socketIdentity,
+  clientMeta,
+  isSocketAdmin,
+});
+
 const sharedRouteDeps = {
   io,
   userSockets,
@@ -2466,6 +2473,9 @@ const sharedRouteDeps = {
     hasServiceRole: Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY),
   },
   economy: sharedEconomy,
+  onBunkerUpdated: (userId, bunker) => {
+    bunkerSocket.broadcastBunkerLayoutUpdate(userId, bunker);
+  },
 };
 
 registerInboxRoutes(app, sharedRouteDeps);

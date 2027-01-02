@@ -226,6 +226,7 @@ export function registerBunkerRoutes(app, deps) {
   });
   const sb = deps?.supabase || { url: '', serviceKey: '', key: '', configured: false, hasServiceRole: false };
   const economy = deps?.economy || {};
+  const onBunkerUpdated = typeof deps?.onBunkerUpdated === 'function' ? deps.onBunkerUpdated : null;
 
   /** @type {Map<string, ReturnType<typeof defaultBunker>>} */
   const bunkerStore = new Map();
@@ -707,7 +708,9 @@ export function registerBunkerRoutes(app, deps) {
         bunker.objects = sanitizedObjects;
 
         await persistBunker(bunker);
-        return { status: 200, payload: { ok: true, bunker: cloneBunker(bunker) } };
+        const savedClone = cloneBunker(bunker);
+        onBunkerUpdated?.(userId, savedClone);
+        return { status: 200, payload: { ok: true, bunker: savedClone } };
       });
 
       res.status(result.status).json(result.payload);
@@ -760,13 +763,15 @@ export function registerBunkerRoutes(app, deps) {
 
         bunker.unlockedFloors = normalizeFloors([...bunker.unlockedFloors, floor]);
         await persistBunker(bunker);
+        const savedClone = cloneBunker(bunker);
+        onBunkerUpdated?.(userId, savedClone);
 
         return {
           status: 200,
           payload: {
             ok: true,
             floor,
-            bunker: cloneBunker(bunker),
+            bunker: savedClone,
             newBalance: charge.balance,
           },
         };

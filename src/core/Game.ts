@@ -1,6 +1,10 @@
 import { BotChatManager } from '../ai/BotChat';
 import { BotController, createShuffledPersonalities } from '../ai/BotController';
 import { Announcer } from '../audio/Announcer';
+import { BunkerEditorController } from '../bunker/BunkerEditorController';
+import { BunkerHUD } from '../bunker/BunkerHUD';
+import { BunkerScene } from '../bunker/BunkerScene';
+import type { BunkerEnterRequest } from '../bunker/bunkerTypes';
 import { KITS, getKit } from '../data/kits';
 import type { AchievementDef, AchievementMetric } from '../data/achievements';
 import { type MissionMetric } from '../data/missions';
@@ -27,6 +31,7 @@ import {
 import { createMap } from '../maps/ExtraMaps';
 import { CROUCH_COVER_HEIGHT, CROUCH_COVER_WIDTH, CTF_MAPS, MAP_LIST, PLAYABLE_MAPS, type GameMap } from '../maps/MapBase';
 import { EntityInterpBuffer } from '../network/EntityInterp';
+import { BunkerNetClient } from '../network/BunkerNetClient';
 import {
   NetworkClient,
   type MatchRosterEntry,
@@ -55,7 +60,7 @@ import { pointInSolid, raycast } from './Physics';
 import { clamp, emptyCommand, pick, type BotDifficulty, type GameEvent, type KitId, type MapId, type PlayableMapId, type PlayerCommand, type TeamId, type WeaponId } from './types';
 import { World } from './World';
 
-type AppState = 'menu' | 'playing' | 'paused';
+type AppState = 'menu' | 'playing' | 'paused' | 'bunker';
 type NetRole = 'offline' | 'host' | 'client';
 
 const FIXED_DT = 1 / 60;
@@ -198,6 +203,11 @@ export class Game {
   private menu: Menu;
   private profileModal: ProfileModal;
   private bunkerPreviewModal: BunkerPreviewModal;
+  private bunkerScene: BunkerScene;
+  private bunkerEditor: BunkerEditorController;
+  private bunkerHud: BunkerHUD;
+  private bunkerNet: BunkerNetClient;
+  private bunkerUnlockedAchIds: string[] = [];
   private inboxModal: InboxModal;
   private achToast: AchievementToast;
   private adminPanel: AdminPanel;
@@ -336,6 +346,23 @@ export class Game {
       }
       if (this.potg?.active) {
         this.potg.trySkip();
+        return;
+      }
+      if (this.state === 'bunker') {
+        const snap = this.bunkerScene.getHudSnapshot();
+        if (snap.inspecting) {
+          this.bunkerScene.closeInspect();
+          return;
+        }
+        if (this.bunkerEditor.editing) {
+          if (this.bunkerEditor.handleKeyDown('Escape')) {
+            this.syncBunkerEditorToScene();
+            return;
+          }
+          this.bunkerEditor.setEditing(false);
+          this.syncBunkerEditorToScene();
+          return;
+        }
         return;
       }
       if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
@@ -500,6 +527,121 @@ export class Game {
       },
     });
 
+    this.bunkerEditor = new BunkerEditorController();
+
+    this.bunkerNet = new BunkerNetClient(() => this.net.getRawSocket());
+
+    this.bunkerScene = new BunkerScene({
+      profile: this.profile,
+      audio: this.audio,
+      getViewport: () => ({ cssW: this.cssW, cssH: this.cssH }),
+      onLocalStateSync: (pkt) => {
+        this.bunkerNet.sendState({
+          x: pkt.x,
+          y: pkt.y,
+          vx: pkt.vx,
+          vy: pkt.vy,
+          aim: pkt.aim,
+          facing: pkt.facing,
+          floor: pkt.floor,
+          crouching: pkt.crouching,
+          grounded: pkt.grounded,
+          rollT: pkt.rollT,
+          weaponId: pkt.weaponId,
+          hp: pkt.hp,
+          alive: pkt.alive,
+          sparring: pkt.sparring,
+        });
+      },
+      onLocalShot: (pkt) => {
+        this.bunkerNet.sendShot({
+          floor: pkt.floor,
+          x: pkt.x,
+          y: pkt.y,
+          angle: pkt.angle,
+          weaponId: pkt.weaponId,
+        });
+      },
+      onSparHit: (pkt) => {
+        this.bunkerNet.sendSparHit(pkt);
+      },
+      onExitRequested: () => {
+        this.exitBunker();
+      },
+    });
+
+    this.bunkerNet.setHandlers({
+      onVisitorJoined: (visitor) => {
+        this.bunkerScene.onVisitorJoined(visitor);
+      },
+      onVisitorLeft: (socketId) => {
+        this.bunkerScene.onVisitorLeft(socketId);
+      },
+      onRemoteState: (state) => {
+        this.bunkerScene.onRemoteState(state);
+      },
+      onRemoteShot: (shot) => {
+        this.bunkerScene.onRemoteShot(shot);
+      },
+      onSparStateChanged: (socketId, sparring) => {
+        this.bunkerScene.onRemoteSparState(socketId, sparring);
+      },
+      onSparDamaged: (evt) => {
+        this.bunkerScene.onRemoteSparDamaged(evt);
+      },
+      onLayoutUpdated: (_ownerUserId, bunker) => {
+        this.bunkerScene.applyLayoutUpdate(bunker);
+        if (!this.bunkerEditor.dirty) {
+          this.bunkerEditor.loadFromBunker(
+            bunker,
+            this.bunkerScene.getHudSnapshot().isOwner,
+            this.bunkerUnlockedAchIds,
+            this.bunkerScene.getHudSnapshot().ownerLevel,
+          );
+          this.syncBunkerEditorToScene();
+        }
+      },
+    });
+
+    this.bunkerHud = new BunkerHUD(overlay, {
+      editor: this.bunkerEditor,
+      onSwitchFloor: (floor) => {
+        this.bunkerScene.switchFloor(floor);
+      },
+      onToggleSparring: (enabled) => {
+        this.bunkerScene.setLocalSparring(enabled);
+        void this.bunkerNet.setSparring(enabled);
+      },
+      onExitBunker: () => {
+        this.exitBunker();
+      },
+      onTriggerInteract: () => {
+        this.bunkerScene.triggerInteract();
+      },
+      onCloseInspect: () => {
+        this.bunkerScene.closeInspect();
+      },
+      onResetRangeStats: () => {
+        this.bunkerScene.resetRangeStats();
+      },
+      onLayoutSaved: (bunker) => {
+        this.bunkerScene.applyLayoutUpdate(bunker);
+        this.bunkerNet.broadcastLayout(bunker.userId, bunker);
+        this.syncBunkerEditorToScene();
+        this.bunkerScene.showToast('Bunker layout saved!', 'ok');
+      },
+      onBalanceChanged: () => {
+        this.menu.refresh();
+      },
+      onUiSound: () => {
+        this.audio.unlock();
+        this.audio.ui();
+      },
+      onEditorChanged: () => {
+        this.syncBunkerEditorToScene();
+      },
+    });
+
     this.bunkerPreviewModal = new BunkerPreviewModal(overlay, {
       profile: this.profile,
       onUiSound: () => {
@@ -513,6 +655,48 @@ export class Game {
         this.menu.refresh();
       },
       getUnlockedAchievements: () => Object.keys(this.profile.data.unlockedAchievements || {}),
+      onEnterBunker: (req) => {
+        this.enterBunker(req);
+      },
+    });
+
+    // Canvas & keyboard listeners for Phase 2 Bunker Build/Edit Mode
+    this.canvas.addEventListener('mousedown', (e) => {
+      if (this.state !== 'bunker' || !this.bunkerEditor.editing) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const world = this.bunkerScene.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      if (this.bunkerEditor.handlePointerDown(world.x, world.y, this.bunkerScene.getCurrentFloor(), e.button)) {
+        this.audio.unlock();
+        this.audio.ui();
+        this.syncBunkerEditorToScene();
+      }
+    });
+    window.addEventListener(
+      'mousemove',
+      (e) => {
+        if (this.state !== 'bunker' || !this.bunkerEditor.editing) return;
+        const rect = this.canvas.getBoundingClientRect();
+        const world = this.bunkerScene.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        this.bunkerEditor.handlePointerMove(world.x, world.y, this.bunkerScene.getCurrentFloor());
+        this.syncBunkerEditorToScene();
+      },
+      { passive: true },
+    );
+    window.addEventListener('mouseup', () => {
+      if (this.state !== 'bunker' || !this.bunkerEditor.editing) return;
+      this.bunkerEditor.handlePointerUp();
+      this.syncBunkerEditorToScene();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (this.state !== 'bunker' || !this.bunkerEditor.editing) return;
+      if (isEditableTarget(e.target)) return;
+      if (e.code === 'Escape') return; // Handled in Input.onEscape
+      if (this.bunkerEditor.handleKeyDown(e.code)) {
+        e.preventDefault();
+        this.audio.unlock();
+        this.audio.ui();
+        this.syncBunkerEditorToScene();
+      }
     });
 
     this.profileModal = new ProfileModal(overlay, {
@@ -1838,6 +2022,92 @@ export class Game {
     this.spectateId = next.id;
   }
 
+  private syncBunkerEditorToScene(): void {
+    this.bunkerScene.setEditorBridge(this.bunkerEditor.getSnapshot(), this.bunkerEditor.getDraftOverrides());
+  }
+
+  private enterBunker(req: BunkerEnterRequest): void {
+    if (this.profileModal.isOpen) this.profileModal.close();
+    if (this.bunkerPreviewModal.isOpen) this.bunkerPreviewModal.close();
+    if (this.inboxModal.isOpen) this.inboxModal.close();
+    this.audio.unlock();
+    this.menu.hide();
+    this.hud.hideModal();
+    this.hud.setTabBoard(false);
+    this.hud.setNetBadgeVisible(false);
+    this.chat.setVisible(false);
+
+    this.bunkerUnlockedAchIds = req.unlockedAchievements
+      ? [...req.unlockedAchievements]
+      : req.isOwner
+        ? Object.keys(this.profile.data.unlockedAchievements || {})
+        : [];
+
+    this.bunkerEditor.loadFromBunker(req.bunker, req.isOwner, this.bunkerUnlockedAchIds, req.ownerLevel);
+    this.bunkerScene.enter(req);
+    this.syncBunkerEditorToScene();
+    this.bunkerHud.mount();
+
+    this.state = 'bunker';
+    this.input.enabled = true;
+    this.input.matchActive = true;
+    this.input.clearEdges();
+    this.canvas.classList.add('playing');
+
+    this.bunkerHud.update(
+      this.bunkerScene.getHudSnapshot(),
+      this.bunkerScene.getBunker(),
+      this.profile,
+      this.bunkerUnlockedAchIds,
+    );
+
+    // Connect real-time Bunker visit room over shared Socket.io connection
+    const ownerUserId = req.bunker.userId;
+    void (async () => {
+      const sock = await this.net.ensureConnectedSocket();
+      if (this.state !== 'bunker') return;
+      if (!sock) return;
+      this.bunkerNet.attach();
+      const snap = this.bunkerScene.getHudSnapshot();
+      const res = await this.bunkerNet.joinBunker({
+        ownerUserId,
+        callsign: this.profile.data.name || 'Operator',
+        level: this.profile.level,
+        skin: { ...this.profile.data.equipped },
+        floor: snap.currentFloor,
+        weaponId: snap.equippedWeaponId,
+        isGuest: this.profile.isGuest,
+        guestId: this.profile.isGuest ? this.profile.guestId : undefined,
+      });
+      if (this.state !== 'bunker') return;
+      if (this.bunkerNet.localSocketId) {
+        this.bunkerScene.setLocalSocketId(this.bunkerNet.localSocketId);
+      }
+      if (res.ok) {
+        this.bunkerScene.setVisitors(res.visitors);
+      }
+    })();
+  }
+
+  private exitBunker(): void {
+    if (this.state !== 'bunker') return;
+    this.bunkerNet.leaveBunker();
+    this.bunkerNet.detach();
+    this.bunkerHud.unmount();
+    this.bunkerEditor.setEditing(false);
+    this.bunkerScene.exit();
+
+    this.state = 'menu';
+    this.input.enabled = false;
+    this.input.matchActive = false;
+    this.input.clearEdges();
+    this.canvas.classList.remove('playing');
+    this.chActive = false;
+    this.chEl.classList.remove('active');
+    this.menu.show();
+    this.renderDirty = true;
+  }
+
   private toLobby(): void {
     if ((this.state === 'playing' || this.state === 'paused') && !this.endedHandled) {
       this.flushMatchStats({ finalize: false });
@@ -1902,8 +2172,20 @@ export class Game {
     } else {
       if (gpMeta.pausePressed && !this.adminPanel?.isOpen && !this.chat.typing) {
         this.audio.unlock();
-        if (this.state === 'playing' && this.world.match.phase !== 'ended') this.pause();
-        else if (this.state === 'paused') this.resume();
+        if (this.state === 'bunker') {
+          const snap = this.bunkerScene.getHudSnapshot();
+          if (snap.inspecting) this.bunkerScene.closeInspect();
+          else if (this.bunkerEditor.editing) {
+            if (!this.bunkerEditor.handleKeyDown('Escape')) {
+              this.bunkerEditor.setEditing(false);
+            }
+            this.syncBunkerEditorToScene();
+          }
+        } else if (this.state === 'playing' && this.world.match.phase !== 'ended') {
+          this.pause();
+        } else if (this.state === 'paused') {
+          this.resume();
+        }
       }
       if (this.state === 'playing' && !this.adminPanel?.isOpen && !this.chat.typing) {
         if (gpMeta.scoreboardHeld !== this.gpTabHeld) {
@@ -1960,6 +2242,36 @@ export class Game {
       }
       this.fpsAccum = 0;
       this.fpsFrames = 0;
+    }
+
+    if (this.state === 'bunker') {
+      const raw = this.input.consumeRawState();
+      this.bunkerScene.update(Math.min(rawDt, 0.05), raw.keys, raw.pressed, raw.mouse);
+      const snap = this.bunkerScene.getHudSnapshot();
+      this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      this.bunkerScene.render(this.ctx, this.cssW, this.cssH);
+      this.bunkerHud.update(snap, this.bunkerScene.getBunker(), this.profile, this.bunkerUnlockedAchIds);
+
+      const showBunkerCrosshair = !snap.editor.editing && !snap.inspecting && snap.localAlive;
+      this.canvas.classList.toggle('playing', showBunkerCrosshair);
+      if (showBunkerCrosshair !== this.chActive) {
+        this.chActive = showBunkerCrosshair;
+        this.chEl.classList.toggle('active', showBunkerCrosshair);
+      }
+      if (showBunkerCrosshair) {
+        const rx = Math.round(raw.mouse.x * 2) / 2;
+        const ry = Math.round(raw.mouse.y * 2) / 2;
+        if (rx !== this.lastChX || ry !== this.lastChY) {
+          this.lastChX = rx;
+          this.lastChY = ry;
+          this.chEl.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+        }
+      }
+
+      const workMs = performance.now() - workStart;
+      this.perf.endFrame(frameIntervalMs, workMs);
+      this.raf = requestAnimationFrame(this.loop);
+      return;
     }
 
     if (this.state === 'paused' && this.netRole === 'offline') {

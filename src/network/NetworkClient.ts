@@ -358,6 +358,20 @@ export class NetworkClient {
     return this.socket?.id ?? '';
   }
 
+  /** Exposes the shared Socket.io connection for modular subsystems (e.g. Phase 2 Bunker rooms). */
+  getRawSocket(): Socket | null {
+    return this.socket;
+  }
+
+  /** Connects the shared Socket.io client if needed and returns it (null if server is unreachable). */
+  async ensureConnectedSocket(): Promise<Socket | null> {
+    try {
+      return await this.ensureSocket();
+    } catch {
+      return this.socket;
+    }
+  }
+
   get inRoom(): boolean {
     return this.room !== null && this.connected;
   }

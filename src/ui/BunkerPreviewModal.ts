@@ -1,3 +1,4 @@
+import type { BunkerEnterRequest } from '../bunker/bunkerTypes';
 import {
   BUNKER_BACKDROP_MAP,
   BUNKER_CATALOG,
@@ -41,6 +42,7 @@ export interface BunkerPreviewModalDeps {
   onOpenChange?: (open: boolean) => void;
   onBalanceChanged?: (newBalance: number) => void;
   getUnlockedAchievements?: () => string[];
+  onEnterBunker?: (req: BunkerEnterRequest) => void;
 }
 
 const PREVIEW_CATEGORIES: readonly BunkerItemCategory[] = [
@@ -361,7 +363,7 @@ export class BunkerPreviewModal {
       if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance) && res.newBalance >= 0) {
         if (this.deps.profile && !this.deps.profile.isGuest) {
           const prevCoins = Math.max(0, Math.round(Number(this.deps.profile.data.coins) || 0));
-          const floorPrice = BUNKER_FLOORS[floor]?.unlockPrice ?? 0;
+          const floorPrice = BUNKER_FLOORS.find((f) => f.id === floor)?.unlockPrice ?? 0;
           const safeBal =
             prevCoins > floorPrice && res.newBalance === 0
               ? Math.max(0, prevCoins - floorPrice)
@@ -577,6 +579,15 @@ export class BunkerPreviewModal {
             <div class="bkr-dwell-track"><i data-bkr-dwell-fill style="width:${dwellPct}%"></i></div>
             <span class="bkr-dwell-label" data-bkr-dwell-label>${esc(dwellText)}</span>
           </div>
+
+          <div class="bkr-hero-cta-row">
+            <span class="bkr-enter-hint">
+              ${isOwner ? 'Walk your 2D Bunker, test weapons at the range, or open Build Mode.' : 'Explore this live 2D Bunker, inspect trophies, or test weapons.'}
+            </span>
+            <button type="button" class="bkr-enter-btn" data-bkr-enter>
+              🚪 Enter Bunker
+            </button>
+          </div>
         </div>
 
         ${
@@ -615,8 +626,8 @@ export class BunkerPreviewModal {
         </div>
 
           <div class="bkr-phase2-teaser">
-            <span class="bkr-p2-badge">PHASE 2</span>
-            <span><b>Interactive 2D Bunker Room & Real-Time Builder arriving in Phase 2</b> — walk, bounce, test every weapon at your shooting range, and customize up to ${BUNKER_MAX_OBJECTS} objects across 3 floors.</span>
+            <span class="bkr-p2-badge">LIVE 2D</span>
+            <span><b>Interactive 2D Bunker Room &amp; Real-Time Builder is live</b> — click <b>Enter Bunker</b> above to walk across unlocked floors, test weapons at the shooting range, inspect trophies, or customize up to ${BUNKER_MAX_OBJECTS} objects.</span>
           </div>
         </div>
       </div>
@@ -640,6 +651,10 @@ export class BunkerPreviewModal {
       void this.handleLikeClick();
     });
 
+    this.backdrop.querySelector('[data-bkr-enter]')?.addEventListener('click', () => {
+      this.handleEnterBunker();
+    });
+
     this.backdrop.querySelectorAll<HTMLButtonElement>('[data-bkr-unlock]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const floor = Number(btn.dataset.bkrUnlock);
@@ -658,5 +673,24 @@ export class BunkerPreviewModal {
         this.render();
       });
     });
+  }
+
+  private handleEnterBunker(): void {
+    if (!this.target || !this.bunker) return;
+    this.deps.onUiSound?.();
+    const isOwner = this.viewerState.isOwner || Boolean(this.target.isOwner);
+    const ownerName = this.target.ownerName || this.bunker.ownerSummary?.username || 'Operator';
+    const ownerLevel = this.target.ownerLevel ?? this.bunker.ownerSummary?.level ?? 1;
+    const unlockedAchievements =
+      this.target.unlockedAchievements ?? (isOwner ? this.deps.getUnlockedAchievements?.() ?? [] : []);
+    const req: BunkerEnterRequest = {
+      bunker: this.bunker,
+      ownerName,
+      ownerLevel,
+      isOwner,
+      unlockedAchievements,
+    };
+    this.close();
+    this.deps.onEnterBunker?.(req);
   }
 }
