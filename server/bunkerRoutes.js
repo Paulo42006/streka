@@ -4,7 +4,7 @@
 // ============================================================================
 import { buildSupabaseHeaders } from './economy.js';
 
-const BUNKER_MAX_OBJECTS = 80;
+const BUNKER_MAX_OBJECTS = 160;
 const BUNKER_VIEW_DWELL_MS = 5000;
 const BUNKER_MIN_DWELL_MS = 4500;
 const BUNKER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +41,20 @@ const CATALOG_ITEMS = [
   { id: 'theme_sunset_villa', category: 'theme', price: 850, width: 1600, height: 640, allowedFloors: ALL_FLOORS },
   { id: 'theme_red_alert', category: 'theme', price: 900, width: 1600, height: 640, allowedFloors: ALL_FLOORS },
   { id: 'theme_midnight_arcade', category: 'theme', price: 750, width: 1600, height: 640, allowedFloors: ALL_FLOORS },
+
+  // Structure & Multi-Level Pieces (12)
+  { id: 'struct_catwalk_short', category: 'structure', price: 0, width: 140, height: 20, allowedFloors: ALL_FLOORS },
+  { id: 'struct_catwalk_med', category: 'structure', price: 80, width: 260, height: 20, allowedFloors: ALL_FLOORS },
+  { id: 'struct_catwalk_long', category: 'structure', price: 140, width: 400, height: 20, allowedFloors: ALL_FLOORS },
+  { id: 'struct_wood_platform', category: 'structure', price: 60, width: 220, height: 22, allowedFloors: ALL_FLOORS },
+  { id: 'struct_glass_bridge', category: 'structure', price: 160, width: 240, height: 18, allowedFloors: ALL_FLOORS },
+  { id: 'struct_riser_block', category: 'structure', price: 0, width: 120, height: 80, allowedFloors: ALL_FLOORS },
+  { id: 'struct_tactical_wall', category: 'structure', price: 90, width: 36, height: 180, allowedFloors: ALL_FLOORS },
+  { id: 'struct_cover_crate', category: 'structure', price: 50, width: 64, height: 36, allowedFloors: ALL_FLOORS },
+  { id: 'struct_stairs_lr', category: 'structure', price: 0, width: 160, height: 120, allowedFloors: ALL_FLOORS },
+  { id: 'struct_stairs_rl', category: 'structure', price: 60, width: 160, height: 120, allowedFloors: ALL_FLOORS },
+  { id: 'struct_ramp_lr', category: 'structure', price: 100, width: 180, height: 96, allowedFloors: ALL_FLOORS },
+  { id: 'struct_ladder_tall', category: 'structure', price: 0, width: 48, height: 220, allowedFloors: ALL_FLOORS },
 
   // Sculptures (10)
   { id: 'sculp_maduro_bust', category: 'sculpture', price: 550, width: 112, height: 168, allowedFloors: ALL_FLOORS },

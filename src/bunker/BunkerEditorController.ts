@@ -6,8 +6,12 @@ import {
   BUNKER_FLOOR_MAP,
   BUNKER_LIGHTING_MAP,
   BUNKER_MAX_OBJECTS,
+  BUNKER_SHAFT_W,
+  BUNKER_SHAFT_X,
   BUNKER_THEME_MAP,
   getBunkerCatalogItem,
+  getFloorAtWorldY,
+  getFloorWorldY,
   type BunkerBackdropId,
   type BunkerCatalogItem,
   type BunkerLightingPresetId,
@@ -33,6 +37,8 @@ export interface BunkerEditorDraftOverrides {
   backdropId: BunkerBackdropId;
   ghostWorldPos: BunkerPlacementGhost | null;
 }
+
+const MIN_PLACE_X = BUNKER_SHAFT_X + BUNKER_SHAFT_W + 4; // 152px — keeps left elevator shaft clear
 
 function clonePlacedObject(obj: BunkerPlacedObject): BunkerPlacedObject {
   return {
@@ -76,6 +82,8 @@ function objectsEqual(a: readonly BunkerPlacedObject[], b: readonly BunkerPlaced
 
 /**
  * Owner-only persistent Bunker editor state & canvas pointer/keyboard controller.
+ * Operates on continuous 3-floor vertical world coordinates (0..1856) while storing
+ * floor-local object coordinates for 100% backward compatibility.
  * Strictly disabled whenever `isOwner === false`.
  */
 export class BunkerEditorController {
@@ -83,6 +91,7 @@ export class BunkerEditorController {
   dirty = false;
   saving = false;
   snapToGrid = true;
+  showHitboxes = false;
   readonly gridSize = 16;
 
   draftObjects: BunkerPlacedObject[] = [];
@@ -175,6 +184,7 @@ export class BunkerEditorController {
     this.editing = false;
     this.dirty = false;
     this.saving = false;
+    this.showHitboxes = false;
     this.selectedUid = null;
     this.placingItemId = null;
     this.draggingUid = null;
@@ -235,6 +245,17 @@ export class BunkerEditorController {
     if (this.snapToGrid === next) return;
     this.snapToGrid = next;
     this.notify();
+  }
+
+  setShowHitboxes(on: boolean): void {
+    const next = Boolean(on);
+    if (this.showHitboxes === next) return;
+    this.showHitboxes = next;
+    this.notify();
+  }
+
+  toggleShowHitboxes(): void {
+    this.setShowHitboxes(!this.showHitboxes);
   }
 
   selectPlacingItem(itemId: string | null): void {
@@ -354,7 +375,7 @@ export class BunkerEditorController {
     this.setStatus(`${item?.name ?? 'Item'} returned to inventory.`, false);
   }
 
-  handlePointerDown(worldX: number, worldY: number, currentFloor: FloorId, button: number): boolean {
+  handlePointerDown(worldX: number, worldY: number, _activeFloor: FloorId, button: number): boolean {
     if (!this.isOwner || !this.editing || !this.savedBunker) return false;
 
     // Right-click cancels placement or deselects
@@ -378,6 +399,9 @@ export class BunkerEditorController {
 
     if (button !== 0) return false;
 
+    const targetFloor = getFloorAtWorldY(worldY);
+    const localY = worldY - getFloorWorldY(targetFloor);
+
     // Left-click while placing a catalog item
     if (this.placingItemId) {
       const item = getBunkerCatalogItem(this.placingItemId);
@@ -387,7 +411,7 @@ export class BunkerEditorController {
         this.notify();
         return true;
       }
-      const check = this.validatePlacement(item, currentFloor);
+      const check = this.validatePlacement(item, targetFloor);
       if (!check.valid) {
         this.setStatus(check.reason, true);
         return true;
@@ -395,16 +419,16 @@ export class BunkerEditorController {
 
       const pos = this.clampObjectPos(
         worldX - item.width / 2,
-        worldY - item.height / 2,
+        localY - item.height / 2,
         item.width,
         item.height,
-        currentFloor,
+        targetFloor,
       );
 
       const newObj: BunkerPlacedObject = {
         uid: this.generateUid(),
         itemId: item.id,
-        floor: currentFloor,
+        floor: targetFloor,
         x: pos.x,
         y: pos.y,
         width: item.width,
@@ -422,20 +446,21 @@ export class BunkerEditorController {
       return true;
     }
 
-    // Left-click without active placement: hit-test existing objects on current floor (topmost first)
+    // Left-click without active placement: hit-test existing objects on the pointed floor (topmost first)
     for (let i = this.draftObjects.length - 1; i >= 0; i--) {
       const obj = this.draftObjects[i];
-      if (obj.floor !== currentFloor) continue;
+      if (obj.floor !== targetFloor) continue;
+      const objLocalY = worldY - getFloorWorldY(obj.floor);
       if (
         worldX >= obj.x &&
         worldX <= obj.x + obj.width &&
-        worldY >= obj.y &&
-        worldY <= obj.y + obj.height
+        objLocalY >= obj.y &&
+        objLocalY <= obj.y + obj.height
       ) {
         this.selectedUid = obj.uid;
         this.draggingUid = obj.uid;
         this.dragOffsetX = worldX - obj.x;
-        this.dragOffsetY = worldY - obj.y;
+        this.dragOffsetY = objLocalY - obj.y;
         this.dragMoved = false;
         this.clearStatus();
         this.notify();
@@ -453,23 +478,36 @@ export class BunkerEditorController {
     return false;
   }
 
-  handlePointerMove(worldX: number, worldY: number, currentFloor: FloorId): void {
+  handlePointerMove(worldX: number, worldY: number, _activeFloor: FloorId): void {
     if (!this.isOwner || !this.editing || !this.savedBunker) return;
 
+    const targetFloor = getFloorAtWorldY(worldY);
+
     if (this.draggingUid) {
-      const obj = this.draftObjects.find((o) => o.uid === this.draggingUid && o.floor === currentFloor);
+      const obj = this.draftObjects.find((o) => o.uid === this.draggingUid);
       if (!obj) {
         this.draggingUid = null;
         return;
       }
+      const item = getBunkerCatalogItem(obj.itemId);
+      let destFloor: FloorId = obj.floor;
+      if (targetFloor !== obj.floor) {
+        const floorAllowed = !item || item.allowedFloors.includes(targetFloor);
+        if (this.isFloorUnlocked(targetFloor) && floorAllowed) {
+          destFloor = targetFloor;
+        }
+      }
+
+      const localY = worldY - getFloorWorldY(destFloor);
       const pos = this.clampObjectPos(
         worldX - this.dragOffsetX,
-        worldY - this.dragOffsetY,
+        localY - this.dragOffsetY,
         obj.width,
         obj.height,
-        currentFloor,
+        destFloor,
       );
-      if (pos.x !== obj.x || pos.y !== obj.y) {
+      if (destFloor !== obj.floor || pos.x !== obj.x || pos.y !== obj.y) {
+        obj.floor = destFloor;
         obj.x = pos.x;
         obj.y = pos.y;
         this.dragMoved = true;
@@ -485,19 +523,23 @@ export class BunkerEditorController {
         this.ghostWorldPos = null;
         return;
       }
+      const floorTopY = getFloorWorldY(targetFloor);
+      const localY = worldY - floorTopY;
       const pos = this.clampObjectPos(
         worldX - item.width / 2,
-        worldY - item.height / 2,
+        localY - item.height / 2,
         item.width,
         item.height,
-        currentFloor,
+        targetFloor,
       );
-      const check = this.validatePlacement(item, currentFloor);
+      const check = this.validatePlacement(item, targetFloor);
+      const ghostX = pos.x;
+      const ghostY = floorTopY + pos.y;
       const prev = this.ghostWorldPos;
-      if (!prev || prev.x !== pos.x || prev.y !== pos.y || prev.valid !== check.valid || prev.itemId !== item.id) {
+      if (!prev || prev.x !== ghostX || prev.y !== ghostY || prev.valid !== check.valid || prev.itemId !== item.id) {
         this.ghostWorldPos = {
-          x: pos.x,
-          y: pos.y,
+          x: ghostX,
+          y: ghostY,
           valid: check.valid,
           itemId: item.id,
         };
@@ -535,6 +577,11 @@ export class BunkerEditorController {
     if (code === 'KeyG') {
       this.setSnapToGrid(!this.snapToGrid);
       this.setStatus(`Snap to Grid: ${this.snapToGrid ? 'ON (16px)' : 'OFF'}`, false);
+      return true;
+    }
+    if (code === 'KeyH') {
+      this.toggleShowHitboxes();
+      this.setStatus(`Hitbox Debug Overlay: ${this.showHitboxes ? 'ON' : 'OFF'}`, false);
       return true;
     }
     if (code === 'Escape') {
@@ -641,7 +688,7 @@ export class BunkerEditorController {
       this.setStatus(`${item.name} is an earned trophy and cannot be bought with Strekas.`, true);
       return false;
     }
-    if (this.savedBunker.ownedItems.includes(item.id)) {
+    if (this.savedBunker.ownedItems.includes(item.id) || item.price <= 0) {
       if (item.category === 'theme') this.setDraftTheme(item.id);
       else if (this.editing) this.selectPlacingItem(item.id);
       return true;
@@ -695,6 +742,7 @@ export class BunkerEditorController {
       dirty: this.dirty,
       saving: this.saving,
       snapToGrid: this.snapToGrid,
+      showHitboxes: this.showHitboxes,
       gridSize: this.gridSize,
       selectedUid: this.selectedUid,
       placingItemId: this.placingItemId,
@@ -718,15 +766,16 @@ export class BunkerEditorController {
     };
   }
 
-  private validatePlacement(item: BunkerCatalogItem, currentFloor: FloorId): { valid: boolean; reason: string } {
+  private validatePlacement(item: BunkerCatalogItem, targetFloor: FloorId): { valid: boolean; reason: string } {
     if (!this.isOwner || !this.savedBunker) {
       return { valid: false, reason: 'Only the Bunker owner can edit.' };
     }
-    if (!this.savedBunker.unlockedFloors.includes(currentFloor)) {
-      return { valid: false, reason: 'Unlock this floor before placing items here.' };
+    if (!this.isFloorUnlocked(targetFloor)) {
+      const floorName = BUNKER_FLOOR_MAP[targetFloor]?.name ?? `Floor ${targetFloor}`;
+      return { valid: false, reason: `${floorName} is locked — unlock it before placing items here.` };
     }
-    if (!item.allowedFloors.includes(currentFloor)) {
-      const floorName = BUNKER_FLOOR_MAP[currentFloor]?.name ?? `Floor ${currentFloor}`;
+    if (!item.allowedFloors.includes(targetFloor)) {
+      const floorName = BUNKER_FLOOR_MAP[targetFloor]?.name ?? `Floor ${targetFloor}`;
       return { valid: false, reason: `${item.name} cannot be placed on ${floorName}.` };
     }
     if (this.draftObjects.length >= BUNKER_MAX_OBJECTS) {
@@ -746,9 +795,10 @@ export class BunkerEditorController {
     floor: FloorId,
   ): { x: number; y: number } {
     const floorDef = BUNKER_FLOOR_MAP[floor];
-    const maxX = Math.max(0, floorDef.width - width);
+    const minX = MIN_PLACE_X;
+    const maxX = Math.max(minX, floorDef.width - width);
     const maxY = Math.max(0, floorDef.height - height);
-    let x = Number.isFinite(rawX) ? rawX : 0;
+    let x = Number.isFinite(rawX) ? rawX : minX;
     let y = Number.isFinite(rawY) ? rawY : 0;
     if (this.snapToGrid && this.gridSize > 1) {
       x = Math.round(x / this.gridSize) * this.gridSize;
@@ -757,7 +807,7 @@ export class BunkerEditorController {
       x = Math.round(x);
       y = Math.round(y);
     }
-    x = Math.max(0, Math.min(maxX, x));
+    x = Math.max(minX, Math.min(maxX, x));
     y = Math.max(0, Math.min(maxY, y));
     return { x, y };
   }

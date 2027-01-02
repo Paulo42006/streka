@@ -46,6 +46,7 @@ export interface BunkerPreviewModalDeps {
 }
 
 const PREVIEW_CATEGORIES: readonly BunkerItemCategory[] = [
+  'structure',
   'trophy',
   'sculpture',
   'weapon_rack',

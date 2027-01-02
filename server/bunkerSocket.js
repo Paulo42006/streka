@@ -9,7 +9,7 @@
 const MAX_VISITORS_PER_BUNKER = 12;
 const MAX_ACTIVE_BUNKER_ROOMS = 2000;
 const STATE_MIN_INTERVAL_MS = 30; // ~33 Hz max per-socket relay cap
-const SHOT_MIN_INTERVAL_MS = 45; // ~22 Hz max per-socket shot relay cap
+const SHOT_MIN_INTERVAL_MS = 35; // ~28 Hz max per-socket shot relay cap (supports flamer/smg streams)
 const SPAR_HIT_WINDOW_MS = 1000;
 const SPAR_HIT_MAX_PER_WINDOW = 36; // allows shotgun multi-pellet bursts, blocks DoS flood
 
@@ -297,10 +297,14 @@ export function registerBunkerSocket(io, deps = {}) {
       visitor.floor = floor;
       visitor.weaponId = weaponId;
 
+      const rawOnWall = Number(payload.onWall);
+      const onWall = rawOnWall < 0 ? -1 : rawOnWall > 0 ? 1 : 0;
+      const rawElevatorY = payload.elevatorY !== undefined ? Number(payload.elevatorY) : NaN;
+
       const sanitized = {
         socketId: socket.id,
         x: clampFinite(x, -500, 3000, 0),
-        y: clampFinite(y, -500, 2000, 0),
+        y: clampFinite(y, -100, 2100, 1248),
         vx: clampFinite(vx, -3000, 3000, 0),
         vy: clampFinite(vy, -3000, 3000, 0),
         aim: clampFinite(aim, -Math.PI * 4, Math.PI * 4, 0),
@@ -309,6 +313,9 @@ export function registerBunkerSocket(io, deps = {}) {
         crouching: Boolean(payload.crouching),
         grounded: Boolean(payload.grounded),
         rollT: clampFinite(payload.rollT, 0, 2, 0),
+        onWall,
+        onLadder: Boolean(payload.onLadder),
+        ...(Number.isFinite(rawElevatorY) ? { elevatorY: clampFinite(rawElevatorY, 0, 2100, 1248) } : {}),
         weaponId,
         hp: clampFinite(payload.hp, 0, 500, 100),
         alive: Boolean(payload.alive),
@@ -344,7 +351,7 @@ export function registerBunkerSocket(io, deps = {}) {
         socketId: socket.id,
         floor,
         x: clampFinite(x, -500, 3000, 0),
-        y: clampFinite(y, -500, 2000, 0),
+        y: clampFinite(y, -100, 2100, 1200),
         angle: clampFinite(angle, -Math.PI * 4, Math.PI * 4, 0),
         weaponId,
       });

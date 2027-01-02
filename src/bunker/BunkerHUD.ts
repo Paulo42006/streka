@@ -11,6 +11,7 @@ import {
   type BunkerRecord,
   type FloorId,
 } from '../data/bunkerCatalog';
+import type { WeaponId } from '../core/types';
 import type { Profile } from '../data/storage';
 import { WEAPONS } from '../entities/Weapon';
 import { isCatalogItemUnlocked } from '../services/bunker';
@@ -21,6 +22,7 @@ import type { BunkerSceneHudSnapshot } from './bunkerTypes';
 export interface BunkerHudDeps {
   editor: BunkerEditorController;
   onSwitchFloor: (floor: FloorId) => void;
+  onCallElevator?: () => void;
   onToggleSparring: (enabled: boolean) => void;
   onExitBunker: () => void;
   onTriggerInteract: () => void;
@@ -32,19 +34,20 @@ export interface BunkerHudDeps {
   onEditorChanged?: () => void;
 }
 
-const DRAWER_TABS: readonly { id: BunkerItemCategory; icon: string; label: string }[] = [
+const DRAWER_TABS: readonly { id: BunkerItemCategory; icon: string; label: string; featured?: boolean }[] = [
+  { id: 'structure', icon: '🧱', label: 'Structure', featured: true },
   { id: 'trophy', icon: '🏆', label: 'Trophies' },
   { id: 'sculpture', icon: '🗿', label: 'Sculptures' },
-  { id: 'furniture', icon: '🛋', label: 'Furniture' },
   { id: 'weapon_rack', icon: '🔫', label: 'Weapons' },
+  { id: 'furniture', icon: '🛋', label: 'Furniture' },
   { id: 'shooting_range', icon: '🎯', label: 'Range' },
   { id: 'theme', icon: '🎨', label: 'Themes' },
 ];
 
-const FLOOR_PILLS: readonly { id: FloorId; code: string; label: string }[] = [
-  { id: 2, code: 'F+2', label: 'Upper' },
-  { id: 1, code: 'F+1', label: 'Main' },
-  { id: -1, code: 'F-1', label: 'Basement' },
+const ELEVATOR_FLOORS: readonly { id: FloorId; code: string; name: string; key: string }[] = [
+  { id: 2, code: 'F+2', name: 'Upper', key: '3' },
+  { id: 1, code: 'F+1', name: 'Main', key: '2' },
+  { id: -1, code: 'F-1', name: 'Basement', key: '1' },
 ];
 
 function esc(raw: string): string {
@@ -53,6 +56,23 @@ function esc(raw: string): string {
 
 function floorShortLabel(f: FloorId): string {
   return f === 2 ? 'F+2' : f === -1 ? 'F-1' : 'F+1';
+}
+
+function floorBadgeLabel(f: FloorId): string {
+  return f === 2 ? 'F+2 UPPER' : f === -1 ? 'F-1 BASEMENT' : 'F+1 MAIN';
+}
+
+function compactWeaponSvg(weaponId: WeaponId): string {
+  if (weaponId === 'knife') {
+    return `<svg viewBox="0 0 28 14" width="22" height="11" aria-hidden="true"><path d="M3 9L14 9L25 4L16 11L3 11Z" fill="currentColor"/><rect x="1" y="8" width="5" height="3.5" rx="1" fill="#f5b942"/></svg>`;
+  }
+  if (weaponId === 'rpg' || weaponId === 'gl') {
+    return `<svg viewBox="0 0 32 14" width="24" height="11" aria-hidden="true"><rect x="3" y="4.5" width="22" height="5" rx="1.5" fill="currentColor"/><path d="M25 3L31 7L25 11Z" fill="#f5b942"/><rect x="9" y="9" width="4" height="4" rx="1" fill="currentColor"/></svg>`;
+  }
+  if (weaponId === 'pistol') {
+    return `<svg viewBox="0 0 26 14" width="20" height="11" aria-hidden="true"><rect x="5" y="3" width="16" height="4.5" rx="1" fill="currentColor"/><path d="M7 7.5H12L10.5 13H6Z" fill="currentColor"/></svg>`;
+  }
+  return `<svg viewBox="0 0 32 14" width="24" height="11" aria-hidden="true"><rect x="2" y="4.5" width="23" height="3.8" rx="1" fill="currentColor"/><rect x="24" y="5.5" width="7" height="1.8" rx="0.6" fill="#f5b942"/><path d="M14 8.3H18L19 13H15.5Z" fill="currentColor"/><path d="M6 8.3H10L8.5 12.5H5.5Z" fill="currentColor"/></svg>`;
 }
 
 function stopCanvasProp(el: HTMLElement): void {
@@ -65,8 +85,9 @@ function stopCanvasProp(el: HTMLElement): void {
 }
 
 /**
- * Live 2D Bunker HUD Overlay (Phase 2).
- * Uses dirty-checked incremental DOM updates and zero CSS blur filters for 60 FPS over the canvas.
+ * Phase 2.1 Tactical Live 2D Bunker HUD Overlay.
+ * Ultra-slim perimeter chrome (90%+ unobstructed viewport), diegetic elevator panel,
+ * collapsible controls popover, strict touch-only hiding on desktop, and zero CSS blur filters.
  */
 export class BunkerHUD {
   private overlay: HTMLElement;
@@ -75,12 +96,13 @@ export class BunkerHUD {
   private root: HTMLDivElement | null = null;
   private isCoarsePointer = false;
 
-  // Persistent DOM references (updated incrementally)
+  // Slim top bar references
   private titleEl!: HTMLElement;
-  private ownerSubEl!: HTMLElement;
+  private floorBadgeEl!: HTMLElement;
   private visitorsEl!: HTMLElement;
   private otherFloorsEl!: HTMLElement;
-  private floorBtns = new Map<FloorId, HTMLButtonElement>();
+  private controlsToggleBtn!: HTMLButtonElement;
+  private controlsPopoverEl!: HTMLElement;
   private sparBtn!: HTMLButtonElement;
   private ownerClusterEl!: HTMLElement;
   private buildBtn!: HTMLButtonElement;
@@ -88,23 +110,32 @@ export class BunkerHUD {
   private saveBtn!: HTMLButtonElement;
   private discardBtn!: HTMLButtonElement;
 
-  // Top-right Shooting Range DPS widget
+  // Top-right Shooting Range slim pill
   private rangeCardEl!: HTMLElement;
   private rangeTotalEl!: HTMLElement;
   private rangeDpsEl!: HTMLElement;
-  private rangeBestEl!: HTMLElement;
   private rangeHitsEl!: HTMLElement;
   private rangeBullEl!: HTMLElement;
 
-  // Bottom-left Weapon, HP & Controls pill
+  // Left-center Diegetic Elevator Panel
+  private elevPanelEl!: HTMLElement;
+  private elevCabinBoxEl!: HTMLElement;
+  private elevStatusEl!: HTMLElement;
+  private elevFloorBtns = new Map<FloorId, HTMLButtonElement>();
+  private elevCallBoxEl!: HTMLElement;
+  private elevCallSubEl!: HTMLElement;
+
+  // Bottom-right razor-slim Weapon Pill (~46px)
+  private weaponIconEl!: HTMLElement;
   private weaponNameEl!: HTMLElement;
   private weaponAmmoEl!: HTMLElement;
-  private hpWrapEl!: HTMLElement;
+  private reloadFillEl!: HTMLElement;
+  private hpInlineEl!: HTMLElement;
   private hpFillEl!: HTMLElement;
   private hpTextEl!: HTMLElement;
-  private controlsHintEl!: HTMLElement;
 
-  // Bottom-right / Mobile interact & elevator controls
+  // Strictly touch-only interact & quick floor controls (.bkr-touch-only)
+  private touchWrapEl!: HTMLElement;
   private interactBtn!: HTMLButtonElement;
   private interactLabelEl!: HTMLElement;
   private interactSubEl!: HTMLElement;
@@ -112,7 +143,7 @@ export class BunkerHUD {
   private quickUpBtn!: HTMLButtonElement;
   private quickDownBtn!: HTMLButtonElement;
 
-  // Centered/bottom Trophy & Sculpture Inspect card
+  // Trophy / Sculpture Inspect card
   private inspectCardEl!: HTMLElement;
   private inspectCatEl!: HTMLElement;
   private inspectNameEl!: HTMLElement;
@@ -130,6 +161,7 @@ export class BunkerHUD {
   private drawerCapFillEl!: HTMLElement;
   private drawerCoinsEl!: HTMLElement;
   private drawerSnapBtn!: HTMLButtonElement;
+  private drawerHitboxBtn!: HTMLButtonElement;
   private drawerStatusEl!: HTMLElement;
   private drawerSelectionBarEl!: HTMLElement;
   private drawerTabsEl!: HTMLElement;
@@ -139,8 +171,9 @@ export class BunkerHUD {
   private confirmModalEl!: HTMLElement;
 
   // Local UI state
-  private activeCategory: BunkerItemCategory = 'trophy';
+  private activeCategory: BunkerItemCategory = 'structure';
   private drawerCollapsed = false;
+  private controlsOpen = false;
   private buyingItemId: string | null = null;
   private confirmExitOpen = false;
   private lastSnap: BunkerSceneHudSnapshot | null = null;
@@ -150,16 +183,16 @@ export class BunkerHUD {
 
   // Dirty-check keys so per-frame updates never thrash the DOM
   private kTitle = '';
+  private kFloorBadge = '';
   private kVisitors = '';
-  private kFloors = '';
   private kSpar = '';
   private kOwnerBar = '';
   private kRange = '';
+  private kElevator = '';
   private kWeapon = '';
+  private kReload = '';
   private kHp = '';
-  private kControls = '';
-  private kInteract = '';
-  private kQuickFloors = '';
+  private kTouch = '';
   private kInspect = '';
   private kToast = '';
   private kDrawerShell = '';
@@ -183,60 +216,100 @@ export class BunkerHUD {
     if (this.root) return;
     this.resetDirtyKeys();
     this.confirmExitOpen = false;
+    this.controlsOpen = false;
     this.buyingItemId = null;
 
     const root = document.createElement('div');
     root.className = 'bks-root';
     root.innerHTML = `
-      <div class="bks-topbar" data-bks-interactive>
+      <header class="bks-topbar" data-bks-interactive>
         <div class="bks-top-left">
-          <div class="bks-brand">
-            <span class="bks-title" data-bks-title>Bunker</span>
-            <span class="bks-owner-sub" data-bks-owner-sub></span>
-          </div>
-          <div class="bks-visitors-pill" data-bks-visitors>👥 1 inside</div>
-          <div class="bks-other-floors" data-bks-other-floors hidden></div>
-        </div>
-
-        <div class="bks-floor-switcher" role="group" aria-label="Bunker floors">
-          ${FLOOR_PILLS.map(
-            (f) => `<button type="button" class="bks-floor-btn" data-bks-floor="${f.id}">
-              <span class="bks-floor-code">${f.code}</span>
-              <span class="bks-floor-name">${f.label}</span>
-            </button>`,
-          ).join('')}
+          <span class="bks-title" data-bks-title>Bunker</span>
+          <span class="bks-floor-badge" data-bks-floor-badge>F+1 MAIN</span>
+          <span class="bks-visitors-pill" data-bks-visitors>👥 1</span>
+          <span class="bks-other-floors" data-bks-other-floors hidden></span>
         </div>
 
         <div class="bks-top-right">
+          <div class="bks-controls-anchor">
+            <button type="button" class="bks-btn bks-help-btn" data-bks-controls-toggle aria-expanded="false" title="Show keyboard controls">
+              <span class="bks-help-q">?</span><span class="bks-help-lbl">Controls</span>
+            </button>
+            <div class="bks-controls-popover" data-bks-controls-pop hidden>
+              <div class="bks-pop-head">
+                <span>CONTROLS</span>
+                <button type="button" class="bks-mini-btn" data-bks-controls-close title="Close">✕</button>
+              </div>
+              <div class="bks-pop-grid">
+                <div><kbd>A/D</kbd> Move</div>
+                <div><kbd>Space</kbd> Jump</div>
+                <div><kbd>Shift</kbd> Roll</div>
+                <div><kbd>W/S</kbd> Climb / Drop</div>
+                <div><kbd>LMB</kbd> Fire</div>
+                <div><kbd>R</kbd> Reload</div>
+                <div><kbd>E</kbd> Interact / Call Lift</div>
+                <div><kbd>1/2/3</kbd> Elevator Floors (in cabin)</div>
+              </div>
+              <div class="bks-pop-build">
+                <span>BUILD:</span>
+                <kbd>F</kbd> Flip · <kbd>G</kbd> Grid · <kbd>H</kbd> Hitboxes · <kbd>Del</kbd> Remove
+              </div>
+            </div>
+          </div>
+
           <button type="button" class="bks-btn bks-spar-btn" data-bks-spar
             title="Friendly Sparring: Opt-in duel with other sparring players. Zero impact on ranked K/D, XP, achievements, or Strekas.">
-            🕊 Safe Zone
+            🕊 Safe
           </button>
 
           <div class="bks-owner-cluster" data-bks-owner-cluster hidden>
-            <button type="button" class="bks-btn bks-build-btn" data-bks-build>🛠 Build Mode</button>
+            <button type="button" class="bks-btn bks-build-btn" data-bks-build>🛠 Build</button>
             <div class="bks-unsaved-wrap" data-bks-unsaved hidden>
               <span class="bks-unsaved-badge">● Unsaved</span>
-              <button type="button" class="bks-btn bks-save-btn" data-bks-save>💾 Save Layout</button>
+              <button type="button" class="bks-btn bks-save-btn" data-bks-save>💾 Save</button>
               <button type="button" class="bks-btn bks-discard-btn" data-bks-discard>↩ Discard</button>
             </div>
           </div>
 
-          <button type="button" class="bks-btn bks-exit-btn" data-bks-exit>← Exit Bunker</button>
+          <button type="button" class="bks-btn bks-exit-btn" data-bks-exit>✕ Exit</button>
         </div>
+      </header>
+
+      <div class="bks-range-pill" data-bks-range data-bks-interactive hidden>
+        <span class="bks-range-tag">🎯</span>
+        <span class="bks-rstat">DMG <b class="gold" data-r-total>0</b></span>
+        <span class="bks-rstat">DPS <b class="cyan" data-r-dps>0</b></span>
+        <span class="bks-rstat">HITS <b data-r-hits>0</b></span>
+        <span class="bks-rstat">BULL <b class="green" data-r-bull>0</b></span>
+        <button type="button" class="bks-mini-btn" data-bks-range-reset title="Reset shooting range stats">Reset</button>
       </div>
 
-      <div class="bks-range-card" data-bks-range data-bks-interactive hidden>
-        <div class="bks-range-head">
-          <span>🎯 SHOOTING RANGE</span>
-          <button type="button" class="bks-mini-btn" data-bks-range-reset title="Reset range stats">Reset</button>
+      <div class="bks-elevator-panel" data-bks-elevator data-bks-interactive hidden>
+        <div class="bks-elev-cabin" data-bks-elev-cabin hidden>
+          <div class="bks-elev-head">
+            <span class="bks-elev-title">ELEVATOR</span>
+            <span class="bks-elev-status" data-bks-elev-status>READY</span>
+          </div>
+          <div class="bks-elev-btns">
+            ${ELEVATOR_FLOORS.map(
+              (f) => `<button type="button" class="bks-elev-btn" data-bks-elev-floor="${f.id}">
+                <span class="bks-elev-led"></span>
+                <span class="bks-elev-code">${f.code}</span>
+                <span class="bks-elev-name">${f.name}</span>
+                <span class="bks-elev-badge" data-elev-badge>${f.key}</span>
+              </button>`,
+            ).join('')}
+          </div>
         </div>
-        <div class="bks-range-grid">
-          <div class="bks-stat"><span>Total DMG</span><b class="gold" data-r-total>0</b></div>
-          <div class="bks-stat"><span>Rolling DPS</span><b class="cyan" data-r-dps>0</b></div>
-          <div class="bks-stat"><span>Best Hit</span><b data-r-best>0</b></div>
-          <div class="bks-stat"><span>Hits</span><b data-r-hits>0</b></div>
-          <div class="bks-stat"><span>Bullseyes</span><b class="green" data-r-bull>0</b></div>
+
+        <div class="bks-elev-call" data-bks-elev-call hidden>
+          <button type="button" class="bks-elev-call-btn" data-bks-elev-call-btn>
+            <kbd class="bks-key-cap">E</kbd>
+            <span class="bks-elev-call-copy">
+              <b>Call Elevator</b>
+              <small data-bks-elev-call-sub>Lift at F+1</small>
+            </span>
+          </button>
         </div>
       </div>
 
@@ -249,10 +322,11 @@ export class BunkerHUD {
           </div>
           <div class="bks-drawer-meta-row">
             <div class="bks-cap-wrap">
-              <span class="bks-cap-label" data-d-cap-text>0 / ${BUNKER_MAX_OBJECTS} Placed</span>
+              <span class="bks-cap-label" data-d-cap-text>0 / ${BUNKER_MAX_OBJECTS}</span>
               <div class="bks-cap-track"><i data-d-cap-fill style="width:0%"></i></div>
             </div>
-            <button type="button" class="bks-mini-btn bks-snap-btn" data-d-snap title="Toggle 16px Snap-to-Grid (G)">Grid: ON</button>
+            <button type="button" class="bks-mini-btn bks-toggle-btn" data-d-snap title="Toggle 16px Snap-to-Grid (G)">Grid: ON</button>
+            <button type="button" class="bks-mini-btn bks-toggle-btn" data-d-hitboxes title="Toggle Hitbox Debug Overlay (H)">Hitboxes: OFF</button>
           </div>
         </div>
 
@@ -261,7 +335,7 @@ export class BunkerHUD {
           <div class="bks-drawer-selection" data-d-selection hidden></div>
           <div class="bks-drawer-tabs" data-d-tabs>
             ${DRAWER_TABS.map(
-              (t) => `<button type="button" class="bks-tab-btn" data-d-tab="${t.id}" title="${t.label}">
+              (t) => `<button type="button" class="bks-tab-btn ${t.featured ? 'featured' : ''}" data-d-tab="${t.id}" title="${t.label}">
                 <span>${t.icon}</span>
                 <span>${t.label}</span>
               </button>`,
@@ -286,21 +360,7 @@ export class BunkerHUD {
 
       <div class="bks-toast" data-bks-toast hidden></div>
 
-      <div class="bks-bottom-left" data-bks-interactive>
-        <div class="bks-hp-bar" data-bks-hp-wrap hidden>
-          <div class="bks-hp-track"><i data-bks-hp-fill style="width:100%"></i></div>
-          <span class="bks-hp-text" data-bks-hp-text>100 / 100 HP</span>
-        </div>
-        <div class="bks-weapon-pill">
-          <span class="bks-weapon-name" data-bks-weapon-name>Assault Rifle</span>
-          <span class="bks-weapon-ammo" data-bks-weapon-ammo>30 / 30</span>
-        </div>
-        <div class="bks-controls-hint" data-bks-controls>
-          A/D Move • W/Space Jump • LMB Shoot • E Interact • R Reload
-        </div>
-      </div>
-
-      <div class="bks-actions" data-bks-interactive>
+      <div class="bks-touch-controls bkr-touch-only" data-bks-touch data-bks-interactive>
         <div class="bks-quick-floors" data-bks-quick-floors hidden>
           <button type="button" class="bks-action-btn bks-quick-floor-btn" data-bks-quick-up>▲ Up</button>
           <button type="button" class="bks-action-btn bks-quick-floor-btn" data-bks-quick-down>▼ Down</button>
@@ -312,6 +372,19 @@ export class BunkerHUD {
             <small data-bks-interact-sub></small>
           </span>
         </button>
+      </div>
+
+      <div class="bks-weapon-dock" data-bks-interactive>
+        <div class="bks-hp-inline" data-bks-hp-inline hidden>
+          <span class="bks-hp-track"><i data-bks-hp-fill style="width:100%"></i></span>
+          <span class="bks-hp-text" data-bks-hp-text>100</span>
+        </div>
+        <div class="bks-weapon-pill">
+          <span class="bks-weapon-icon" data-bks-weapon-icon></span>
+          <span class="bks-weapon-name" data-bks-weapon-name>Assault Rifle</span>
+          <span class="bks-weapon-ammo" data-bks-weapon-ammo>30 / 30</span>
+          <span class="bks-reload-track"><i data-bks-reload-fill style="width:0%"></i></span>
+        </div>
       </div>
 
       <div class="bks-confirm-backdrop" data-bks-confirm data-bks-interactive hidden>
@@ -337,14 +410,11 @@ export class BunkerHUD {
 
     // Cache element references
     this.titleEl = root.querySelector('[data-bks-title]')!;
-    this.ownerSubEl = root.querySelector('[data-bks-owner-sub]')!;
+    this.floorBadgeEl = root.querySelector('[data-bks-floor-badge]')!;
     this.visitorsEl = root.querySelector('[data-bks-visitors]')!;
     this.otherFloorsEl = root.querySelector('[data-bks-other-floors]')!;
-    this.floorBtns.clear();
-    root.querySelectorAll<HTMLButtonElement>('[data-bks-floor]').forEach((btn) => {
-      const f = Number(btn.dataset.bksFloor) as FloorId;
-      this.floorBtns.set(f, btn);
-    });
+    this.controlsToggleBtn = root.querySelector('[data-bks-controls-toggle]')!;
+    this.controlsPopoverEl = root.querySelector('[data-bks-controls-pop]')!;
     this.sparBtn = root.querySelector('[data-bks-spar]')!;
     this.ownerClusterEl = root.querySelector('[data-bks-owner-cluster]')!;
     this.buildBtn = root.querySelector('[data-bks-build]')!;
@@ -355,17 +425,29 @@ export class BunkerHUD {
     this.rangeCardEl = root.querySelector('[data-bks-range]')!;
     this.rangeTotalEl = root.querySelector('[data-r-total]')!;
     this.rangeDpsEl = root.querySelector('[data-r-dps]')!;
-    this.rangeBestEl = root.querySelector('[data-r-best]')!;
     this.rangeHitsEl = root.querySelector('[data-r-hits]')!;
     this.rangeBullEl = root.querySelector('[data-r-bull]')!;
 
+    this.elevPanelEl = root.querySelector('[data-bks-elevator]')!;
+    this.elevCabinBoxEl = root.querySelector('[data-bks-elev-cabin]')!;
+    this.elevStatusEl = root.querySelector('[data-bks-elev-status]')!;
+    this.elevFloorBtns.clear();
+    root.querySelectorAll<HTMLButtonElement>('[data-bks-elev-floor]').forEach((btn) => {
+      const f = Number(btn.dataset.bksElevFloor) as FloorId;
+      this.elevFloorBtns.set(f, btn);
+    });
+    this.elevCallBoxEl = root.querySelector('[data-bks-elev-call]')!;
+    this.elevCallSubEl = root.querySelector('[data-bks-elev-call-sub]')!;
+
+    this.weaponIconEl = root.querySelector('[data-bks-weapon-icon]')!;
     this.weaponNameEl = root.querySelector('[data-bks-weapon-name]')!;
     this.weaponAmmoEl = root.querySelector('[data-bks-weapon-ammo]')!;
-    this.hpWrapEl = root.querySelector('[data-bks-hp-wrap]')!;
+    this.reloadFillEl = root.querySelector('[data-bks-reload-fill]')!;
+    this.hpInlineEl = root.querySelector('[data-bks-hp-inline]')!;
     this.hpFillEl = root.querySelector('[data-bks-hp-fill]')!;
     this.hpTextEl = root.querySelector('[data-bks-hp-text]')!;
-    this.controlsHintEl = root.querySelector('[data-bks-controls]')!;
 
+    this.touchWrapEl = root.querySelector('[data-bks-touch]')!;
     this.interactBtn = root.querySelector('[data-bks-interact]')!;
     this.interactLabelEl = root.querySelector('[data-bks-interact-label]')!;
     this.interactSubEl = root.querySelector('[data-bks-interact-sub]')!;
@@ -388,6 +470,7 @@ export class BunkerHUD {
     this.drawerCapFillEl = root.querySelector('[data-d-cap-fill]')!;
     this.drawerCoinsEl = root.querySelector('[data-d-coins]')!;
     this.drawerSnapBtn = root.querySelector('[data-d-snap]')!;
+    this.drawerHitboxBtn = root.querySelector('[data-d-hitboxes]')!;
     this.drawerStatusEl = root.querySelector('[data-d-status]')!;
     this.drawerSelectionBarEl = root.querySelector('[data-d-selection]')!;
     this.drawerTabsEl = root.querySelector('[data-d-tabs]')!;
@@ -403,11 +486,12 @@ export class BunkerHUD {
       this.root.remove();
       this.root = null;
     }
-    this.floorBtns.clear();
+    this.elevFloorBtns.clear();
     this.lastSnap = null;
     this.lastBunker = null;
     this.lastProfile = null;
     this.confirmExitOpen = false;
+    this.controlsOpen = false;
     this.buyingItemId = null;
     this.resetDirtyKeys();
   }
@@ -425,24 +509,32 @@ export class BunkerHUD {
     this.lastProfile = profile;
     this.lastUnlockedAchievements = unlockedAchievements;
 
-    // 1. Top bar: Title + owner callsign
+    // 1. Slim Top Bar: Title
     const displayTitle = snap.bunkerTitle || `${snap.ownerName}'s Bunker`;
-    const kTitle = `${displayTitle}|${snap.ownerName}|${snap.ownerLevel}|${snap.isOwner ? 1 : 0}`;
+    const kTitle = `${displayTitle}|${snap.ownerName}|${snap.ownerLevel}`;
     if (kTitle !== this.kTitle) {
       this.kTitle = kTitle;
       this.titleEl.textContent = displayTitle;
-      this.ownerSubEl.textContent = `${snap.ownerName} • LV.${snap.ownerLevel}${snap.isOwner ? ' • OWNER' : ''}`;
+      this.titleEl.title = `${snap.ownerName} • LV.${snap.ownerLevel}${snap.isOwner ? ' • OWNER' : ''}`;
     }
 
-    // 2. Top bar: Visitors count & other floors pill
+    // 2. Slim Top Bar: Compact floor indicator badge
+    const kFloorBadge = `${snap.currentFloor}`;
+    if (kFloorBadge !== this.kFloorBadge) {
+      this.kFloorBadge = kFloorBadge;
+      this.floorBadgeEl.textContent = floorBadgeLabel(snap.currentFloor);
+    }
+
+    // 3. Slim Top Bar: Visitors pill & other floors indicator
     const otherStr = snap.visitorsOnOtherFloors
       .filter((v) => v.count > 0)
-      .map((v) => `${floorShortLabel(v.floor)}: ${v.count}`)
-      .join(' • ');
+      .map((v) => `${floorShortLabel(v.floor)}:${v.count}`)
+      .join(' ');
     const kVisitors = `${snap.visitorCount}|${otherStr}`;
     if (kVisitors !== this.kVisitors) {
       this.kVisitors = kVisitors;
-      this.visitorsEl.textContent = `👥 ${snap.visitorCount} inside`;
+      this.visitorsEl.textContent = `👥 ${snap.visitorCount}`;
+      this.visitorsEl.title = `${snap.visitorCount} player${snap.visitorCount === 1 ? '' : 's'} in Bunker`;
       if (otherStr) {
         this.otherFloorsEl.hidden = false;
         this.otherFloorsEl.textContent = otherStr;
@@ -451,51 +543,33 @@ export class BunkerHUD {
       }
     }
 
-    // 3. Top bar: Floor switcher pills
-    const kFloors = `${snap.currentFloor}|${snap.unlockedFloors.join(',')}`;
-    if (kFloors !== this.kFloors) {
-      this.kFloors = kFloors;
-      for (const f of FLOOR_PILLS) {
-        const btn = this.floorBtns.get(f.id);
-        if (!btn) continue;
-        const unlocked = snap.unlockedFloors.includes(f.id);
-        const active = snap.currentFloor === f.id;
-        btn.disabled = !unlocked;
-        btn.classList.toggle('active', active);
-        btn.classList.toggle('locked', !unlocked);
-        btn.title = unlocked ? `Switch to ${f.label} (${f.code})` : `${f.label} is locked`;
-        const codeEl = btn.querySelector('.bks-floor-code');
-        if (codeEl) codeEl.textContent = unlocked ? f.code : `🔒 ${f.code}`;
-      }
-    }
-
-    // 4. Top bar: Sparring toggle
+    // 4. Slim Top Bar: Sparring toggle
     const kSpar = snap.sparringEnabled ? '1' : '0';
     if (kSpar !== this.kSpar) {
       this.kSpar = kSpar;
       this.sparBtn.classList.toggle('sparring-on', snap.sparringEnabled);
-      this.sparBtn.textContent = snap.sparringEnabled ? '⚔ Sparring ON' : '🕊 Safe Zone';
+      this.sparBtn.textContent = snap.sparringEnabled ? '⚔ Sparring ON' : '🕊 Safe';
     }
 
-    // 5. Top bar: Owner build / save / discard controls
+    // 5. Slim Top Bar: Owner Build / Unsaved / Save / Discard
     const ed = snap.editor;
     const kOwnerBar = `${snap.isOwner ? 1 : 0}|${ed.editing ? 1 : 0}|${ed.dirty ? 1 : 0}|${ed.saving ? 1 : 0}`;
     if (kOwnerBar !== this.kOwnerBar) {
       this.kOwnerBar = kOwnerBar;
       this.ownerClusterEl.hidden = !snap.isOwner;
       this.buildBtn.classList.toggle('active', ed.editing);
-      this.buildBtn.textContent = ed.editing ? '🛠 Editing ON' : '🛠 Build Mode';
+      this.buildBtn.textContent = ed.editing ? '🛠 Editing' : '🛠 Build';
       this.unsavedWrapEl.hidden = !ed.dirty;
       this.saveBtn.disabled = ed.saving;
       this.discardBtn.disabled = ed.saving;
-      this.saveBtn.textContent = ed.saving ? 'Saving...' : '💾 Save Layout';
+      this.saveBtn.textContent = ed.saving ? 'Saving…' : '💾 Save';
     }
 
-    // 6. Top-right Shooting Range DPS Card
+    // 6. Dynamic Shooting Range Pill (shown ONLY when actively hitting targets)
     const rs = snap.rangeStats;
     const showRange = rs.shotsHit > 0;
     const kRange = showRange
-      ? `1|${Math.round(rs.totalDamage)}|${Math.round(rs.rollingDps)}|${Math.round(rs.bestHit)}|${rs.shotsHit}|${rs.bullseyes}`
+      ? `1|${Math.round(rs.totalDamage)}|${Math.round(rs.rollingDps)}|${rs.shotsHit}|${rs.bullseyes}`
       : '0';
     if (kRange !== this.kRange) {
       this.kRange = kRange;
@@ -503,27 +577,81 @@ export class BunkerHUD {
       if (showRange) {
         this.rangeTotalEl.textContent = Math.round(rs.totalDamage).toLocaleString();
         this.rangeDpsEl.textContent = `${Math.round(rs.rollingDps).toLocaleString()}/s`;
-        this.rangeBestEl.textContent = Math.round(rs.bestHit).toLocaleString();
         this.rangeHitsEl.textContent = rs.shotsHit.toLocaleString();
         this.rangeBullEl.textContent = rs.bullseyes.toLocaleString();
       }
     }
 
-    // 7. Bottom-left Weapon & Controls Pill
+    // 7. Diegetic Elevator Panel (shown ONLY when playerInside or nearShaft+canCall, and NOT in Build Mode)
+    const elev = snap.elevator;
+    const showCabin = Boolean(elev && !ed.editing && elev.playerInside);
+    const showCall = Boolean(elev && !ed.editing && !elev.playerInside && elev.nearShaft && elev.canCall);
+    const showElevPanel = showCabin || showCall;
+    const kElev = showElevPanel && elev
+      ? `${showCabin ? 'C' : 'K'}|${elev.currentFloor}|${elev.targetFloor}|${elev.moving ? 1 : 0}|${snap.unlockedFloors.join(',')}`
+      : '0';
+    if (kElev !== this.kElevator) {
+      this.kElevator = kElev;
+      this.elevPanelEl.hidden = !showElevPanel;
+      this.elevCabinBoxEl.hidden = !showCabin;
+      this.elevCallBoxEl.hidden = !showCall;
+
+      if (showCabin && elev) {
+        this.elevStatusEl.textContent = elev.moving ? `→ ${floorShortLabel(elev.targetFloor)}` : 'READY';
+        this.elevStatusEl.classList.toggle('moving', elev.moving);
+
+        for (const f of ELEVATOR_FLOORS) {
+          const btn = this.elevFloorBtns.get(f.id);
+          if (!btn) continue;
+          const unlocked = snap.unlockedFloors.includes(f.id);
+          const isCurrent = elev.currentFloor === f.id && !elev.moving;
+          const isTarget = elev.moving && elev.targetFloor === f.id;
+          btn.disabled = !unlocked;
+          btn.classList.toggle('active', isCurrent);
+          btn.classList.toggle('moving-target', isTarget);
+          btn.classList.toggle('locked', !unlocked);
+          const badge = btn.querySelector<HTMLElement>('[data-elev-badge]');
+          if (badge) {
+            badge.textContent = unlocked ? f.key : '🔒';
+            badge.className = unlocked ? 'bks-elev-badge key' : 'bks-elev-badge lock';
+          }
+          btn.title = unlocked
+            ? `Go to ${f.name} (${f.code}) [Key ${f.key}]`
+            : `${f.name} is locked`;
+        }
+      } else if (showCall && elev) {
+        this.elevCallSubEl.textContent = elev.moving
+          ? `En route to ${floorShortLabel(elev.targetFloor)}`
+          : `Lift at ${floorShortLabel(elev.currentFloor)}`;
+      }
+    }
+
+    // 8. Razor-Slim Bottom-Right Weapon Pill (~46px height) + inline reload bar & HP bar
     const wDef = WEAPONS[snap.equippedWeaponId];
     const wName = wDef?.name ?? snap.equippedWeaponId.toUpperCase();
     const isMelee = snap.equippedWeaponId === 'knife';
     const ammoText = isMelee
       ? 'MELEE'
       : snap.reloading
-        ? 'RELOADING…'
+        ? 'RELOAD'
         : `${snap.ammo} / ${snap.magSize}`;
-    const kWeapon = `${wName}|${ammoText}|${snap.reloading ? 1 : 0}`;
+    const kWeapon = `${snap.equippedWeaponId}|${wName}|${ammoText}|${snap.reloading ? 1 : 0}`;
     if (kWeapon !== this.kWeapon) {
       this.kWeapon = kWeapon;
+      this.weaponIconEl.innerHTML = compactWeaponSvg(snap.equippedWeaponId);
       this.weaponNameEl.textContent = wName;
       this.weaponAmmoEl.textContent = ammoText;
       this.weaponAmmoEl.classList.toggle('reloading', snap.reloading);
+    }
+
+    const reloadPct = snap.reloading
+      ? Math.max(0, Math.min(100, Math.round((Number.isFinite(snap.reloadProgress) ? snap.reloadProgress : 0) * 100)))
+      : 0;
+    const kReload = `${snap.reloading ? 1 : 0}|${reloadPct}`;
+    if (kReload !== this.kReload) {
+      this.kReload = kReload;
+      this.reloadFillEl.style.width = `${reloadPct}%`;
+      this.reloadFillEl.classList.toggle('active', snap.reloading);
     }
 
     const showHp = snap.sparringEnabled || !snap.localAlive || snap.localHp < snap.localMaxHp;
@@ -532,45 +660,35 @@ export class BunkerHUD {
     const kHp = showHp ? `1|${hpPct}|${Math.ceil(snap.localHp)}|${snap.localMaxHp}|${snap.localAlive ? 1 : 0}|${respawnRounded}` : '0';
     if (kHp !== this.kHp) {
       this.kHp = kHp;
-      this.hpWrapEl.hidden = !showHp;
+      this.hpInlineEl.hidden = !showHp;
       if (showHp) {
         this.hpFillEl.style.width = `${snap.localAlive ? hpPct : 0}%`;
         this.hpTextEl.textContent = snap.localAlive
-          ? `${Math.max(0, Math.ceil(snap.localHp))} / ${snap.localMaxHp} HP`
-          : `RESPAWNING IN ${respawnRounded.toFixed(1)}s`;
+          ? `${Math.max(0, Math.ceil(snap.localHp))}/${snap.localMaxHp}`
+          : `${respawnRounded.toFixed(1)}s`;
       }
     }
 
-    const kControls = ed.editing ? 'edit' : 'play';
-    if (kControls !== this.kControls) {
-      this.kControls = kControls;
-      this.controlsHintEl.textContent = ed.editing
-        ? 'LMB Place / Drag • RMB Cancel • F Flip • Del Remove • G Grid Snap'
-        : 'A/D Move • W/Space Jump • LMB Shoot • E Interact • R Reload';
-    }
-
-    // 8. Mobile / Touch Interact & Quick Elevator buttons
-    const hint = snap.interactHint;
-    const kInteract = hint ? `1|${hint.label}|${hint.sublabel ?? ''}` : '0';
-    if (kInteract !== this.kInteract) {
-      this.kInteract = kInteract;
-      this.interactBtn.hidden = !hint;
-      if (hint) {
+    // 9. Touch-only Interact & Quick Floor Controls (strictly hidden on desktop via CSS + JS)
+    const hint = !ed.editing ? snap.interactHint : null;
+    const upFloor = this.getAdjacentFloor(snap.currentFloor, 1, snap.unlockedFloors);
+    const downFloor = this.getAdjacentFloor(snap.currentFloor, -1, snap.unlockedFloors);
+    const showTouchQuick = this.isCoarsePointer && !ed.editing && Boolean(elev && (elev.playerInside || elev.nearShaft));
+    const showTouchInteract = this.isCoarsePointer && Boolean(hint);
+    const kTouch = this.isCoarsePointer
+      ? `1|${showTouchInteract ? `${hint?.label ?? ''}|${hint?.sublabel ?? ''}` : '0'}|${showTouchQuick ? `${upFloor ?? 'x'}|${downFloor ?? 'x'}` : '0'}`
+      : 'desktop';
+    if (kTouch !== this.kTouch) {
+      this.kTouch = kTouch;
+      this.touchWrapEl.hidden = !this.isCoarsePointer || (!showTouchInteract && !showTouchQuick);
+      this.interactBtn.hidden = !showTouchInteract;
+      if (showTouchInteract && hint) {
         this.interactLabelEl.textContent = hint.label;
         this.interactSubEl.textContent = hint.sublabel ?? '';
         this.interactSubEl.hidden = !hint.sublabel;
       }
-    }
-
-    const nearElevator = hint?.kind === 'elevator_up' || hint?.kind === 'elevator_down';
-    const showQuickFloors = !ed.editing && (this.isCoarsePointer || nearElevator);
-    const upFloor = this.getAdjacentFloor(snap.currentFloor, 1, snap.unlockedFloors);
-    const downFloor = this.getAdjacentFloor(snap.currentFloor, -1, snap.unlockedFloors);
-    const kQuickFloors = `${showQuickFloors ? 1 : 0}|${upFloor ?? 'x'}|${downFloor ?? 'x'}`;
-    if (kQuickFloors !== this.kQuickFloors) {
-      this.kQuickFloors = kQuickFloors;
-      this.floorQuickWrapEl.hidden = !showQuickFloors;
-      if (showQuickFloors) {
+      this.floorQuickWrapEl.hidden = !showTouchQuick;
+      if (showTouchQuick) {
         this.quickUpBtn.disabled = upFloor === null;
         this.quickUpBtn.textContent = upFloor !== null ? `▲ ${floorShortLabel(upFloor)}` : '▲ Top';
         this.quickDownBtn.disabled = downFloor === null;
@@ -578,7 +696,7 @@ export class BunkerHUD {
       }
     }
 
-    // 9. Trophy / Sculpture Inspect Card
+    // 10. Trophy / Sculpture Inspect Card
     const insp = snap.inspecting;
     const kInspect = insp
       ? `1|${insp.obj.uid}|${insp.item.id}|${insp.earnedLabel}|${insp.earnedDetail}`
@@ -596,7 +714,7 @@ export class BunkerHUD {
       }
     }
 
-    // 10. Toast notification
+    // 11. Toast notification
     const kToast = snap.toast ? `${snap.toast.kind}|${snap.toast.text}` : '';
     if (kToast !== this.kToast) {
       this.kToast = kToast;
@@ -607,10 +725,10 @@ export class BunkerHUD {
       }
     }
 
-    // 11. Owner Build Mode Inventory Drawer
+    // 12. Owner Build Mode Inventory Drawer
     this.updateDrawer(snap, bunker, profile, unlockedAchievements);
 
-    // 12. Exit Confirm Modal
+    // 13. Exit Confirm Modal
     const kConfirm = this.confirmExitOpen ? '1' : '0';
     if (kConfirm !== this.kConfirm) {
       this.kConfirm = kConfirm;
@@ -629,7 +747,7 @@ export class BunkerHUD {
     const coins = Math.max(0, Math.round(Number(profile.data.coins) || 0));
 
     const kShell = showDrawer
-      ? `1|${this.drawerCollapsed ? 1 : 0}|${ed.objectCount}|${ed.maxObjects}|${ed.snapToGrid ? 1 : 0}|${coins}|${ed.statusErr ? 1 : 0}|${ed.statusMsg}|${this.activeCategory}`
+      ? `1|${this.drawerCollapsed ? 1 : 0}|${ed.objectCount}|${ed.maxObjects}|${ed.snapToGrid ? 1 : 0}|${ed.showHitboxes ? 1 : 0}|${coins}|${ed.statusErr ? 1 : 0}|${ed.statusMsg}|${this.activeCategory}`
       : '0';
 
     if (kShell !== this.kDrawerShell) {
@@ -639,13 +757,17 @@ export class BunkerHUD {
         this.drawerEl.classList.toggle('collapsed', this.drawerCollapsed);
         this.drawerCollapseBtn.textContent = this.drawerCollapsed ? '▶' : '◀';
         this.drawerCollapseBtn.title = this.drawerCollapsed ? 'Expand drawer' : 'Collapse drawer';
-        this.drawerCapTextEl.textContent = `${ed.objectCount} / ${ed.maxObjects} Placed`;
+        this.drawerCapTextEl.textContent = `${ed.objectCount} / ${ed.maxObjects}`;
         const capPct = Math.min(100, Math.round((ed.objectCount / Math.max(1, ed.maxObjects)) * 100));
         this.drawerCapFillEl.style.width = `${capPct}%`;
-        this.drawerCapFillEl.classList.toggle('near-cap', ed.objectCount >= ed.maxObjects - 5);
-        this.drawerCoinsEl.innerHTML = `${strekasIconSvg(13)} <span>${coins.toLocaleString()}</span>`;
+        this.drawerCapFillEl.classList.toggle('near-cap', ed.objectCount >= ed.maxObjects - 10);
+        this.drawerCoinsEl.innerHTML = `${strekasIconSvg(12)} <span>${coins.toLocaleString()}</span>`;
+
         this.drawerSnapBtn.classList.toggle('on', ed.snapToGrid);
         this.drawerSnapBtn.textContent = ed.snapToGrid ? 'Grid: ON' : 'Grid: OFF';
+
+        this.drawerHitboxBtn.classList.toggle('on-hitbox', ed.showHitboxes);
+        this.drawerHitboxBtn.textContent = ed.showHitboxes ? 'Hitboxes: ON' : 'Hitboxes: OFF';
 
         if (ed.statusMsg) {
           this.drawerStatusEl.hidden = false;
@@ -663,12 +785,12 @@ export class BunkerHUD {
 
     if (!showDrawer || this.drawerCollapsed) return;
 
-    // Selected-object / active-placement bar
+    // Selected-object / active-placement quick action bar
     const selObj = ed.selectedUid ? this.deps.editor.getSelectedObject() : null;
     const selItem = selObj ? getBunkerCatalogItem(selObj.itemId) : null;
     const placingItem = ed.placingItemId ? getBunkerCatalogItem(ed.placingItemId) : null;
     const kSel = selObj
-      ? `sel|${selObj.uid}|${selObj.flipX ? 1 : 0}|${selItem?.name ?? ''}`
+      ? `sel|${selObj.uid}|${selObj.floor}|${selObj.flipX ? 1 : 0}|${selItem?.name ?? ''}`
       : placingItem
         ? `place|${placingItem.id}`
         : 'none';
@@ -681,11 +803,12 @@ export class BunkerHUD {
           <div class="bks-sel-info">
             <span class="bks-sel-tag">SELECTED</span>
             <b class="bks-sel-name">${esc(selItem.name)}</b>
+            <span class="bks-sel-floor">${floorShortLabel(selObj.floor)}</span>
           </div>
           <div class="bks-sel-btns">
             <button type="button" class="bks-mini-btn" data-sel-flip>Flip [F]</button>
-            <button type="button" class="bks-mini-btn danger" data-sel-remove>Remove [Del]</button>
-            <button type="button" class="bks-mini-btn" data-sel-cancel>Cancel</button>
+            <button type="button" class="bks-mini-btn danger" data-sel-remove>Delete [Del]</button>
+            <button type="button" class="bks-mini-btn" data-sel-cancel>Deselect</button>
           </div>
         `;
       } else if (placingItem) {
@@ -754,7 +877,7 @@ export class BunkerHUD {
       level: snap.ownerLevel,
     };
 
-    // Sort unlocked/earned items first, then locked items
+    // Sort unlocked/earned items first, then locked items by price
     const sorted = [...items].sort((a, b) => {
       const ua = isCatalogItemUnlocked(a, ctx) ? 0 : 1;
       const ub = isCatalogItemUnlocked(b, ctx) ? 0 : 1;
@@ -778,7 +901,7 @@ export class BunkerHUD {
               : '#f5b942';
 
         let actionHtml = '';
-        let statusClass = unlocked ? 'unlocked' : 'locked';
+        const statusClass = unlocked ? 'unlocked' : 'locked';
 
         if (item.unlockBy) {
           if (unlocked) {
@@ -791,7 +914,8 @@ export class BunkerHUD {
             actionHtml = `<span class="bks-item-badge req">${esc(reqText)}</span>`;
           }
         } else if (unlocked) {
-          actionHtml = `<span class="bks-item-badge owned">${isPlacing ? 'PLACING' : 'OWNED'}</span>`;
+          const freeTag = item.price <= 0 ? 'FREE' : 'OWNED';
+          actionHtml = `<span class="bks-item-badge owned">${isPlacing ? 'PLACING' : freeTag}</span>`;
         } else {
           const canAfford = coins >= item.price;
           actionHtml = `<button type="button" class="bks-buy-btn ${canAfford ? '' : 'cant-afford'}" data-d-buy="${esc(item.id)}" ${isBuying ? 'disabled' : ''}>
@@ -799,14 +923,23 @@ export class BunkerHUD {
           </button>`;
         }
 
+        // Collider type chip for structural pieces
+        let structChip = '';
+        if (item.category === 'structure' && item.colliders && item.colliders.length > 0) {
+          const k = item.colliders[0].kind;
+          const label =
+            k === 'oneWay' ? 'Platform' : k === 'ladder' ? 'Ladder' : k === 'ramp_lr' || k === 'ramp_rl' ? 'Ramp/Stairs' : 'Solid Block';
+          structChip = `<span class="bks-chip struct">${label}</span>`;
+        }
+
         const floorHint = !floorAllowed
           ? `<span class="bks-floor-warn">Only ${item.allowedFloors.map(floorShortLabel).join('/')}</span>`
           : '';
 
-        const clickable = unlocked && floorAllowed && !capReached;
+        const clickable = unlocked && !capReached;
 
         return `
-          <div class="bks-item-row ${statusClass} ${isPlacing ? 'placing' : ''} ${!floorAllowed ? 'wrong-floor' : ''}"
+          <div class="bks-item-row ${statusClass} ${isPlacing ? 'placing' : ''}"
                style="--item-accent:${esc(accent)}"
                ${clickable || isPlacing ? `data-d-place="${esc(item.id)}"` : ''}>
             <div class="bks-item-main">
@@ -817,6 +950,7 @@ export class BunkerHUD {
               <div class="bks-item-desc">${esc(item.description)}</div>
               <div class="bks-item-foot">
                 <span>${item.width}×${item.height}px</span>
+                ${structChip}
                 ${item.interactive ? `<span class="bks-chip">Interactive</span>` : ''}
                 ${floorHint}
               </div>
@@ -891,14 +1025,38 @@ export class BunkerHUD {
     `;
   }
 
+  private setControlsOpen(open: boolean): void {
+    this.controlsOpen = open;
+    this.controlsPopoverEl.hidden = !open;
+    this.controlsToggleBtn.classList.toggle('active', open);
+    this.controlsToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   private bindStaticEvents(root: HTMLElement): void {
-    // Floor switcher
-    this.floorBtns.forEach((btn, floorId) => {
+    // Collapsible ? Controls popover
+    this.controlsToggleBtn.addEventListener('click', () => {
+      this.deps.onUiSound?.();
+      this.setControlsOpen(!this.controlsOpen);
+    });
+    root.querySelector('[data-bks-controls-close]')?.addEventListener('click', () => {
+      this.deps.onUiSound?.();
+      this.setControlsOpen(false);
+    });
+
+    // Diegetic Elevator floor buttons (when inside cabin)
+    this.elevFloorBtns.forEach((btn, floorId) => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
         this.deps.onUiSound?.();
         this.deps.onSwitchFloor(floorId);
       });
+    });
+
+    // Diegetic Call Elevator button (when near shaft)
+    root.querySelector('[data-bks-elev-call-btn]')?.addEventListener('click', () => {
+      this.deps.onUiSound?.();
+      if (this.deps.onCallElevator) this.deps.onCallElevator();
+      else this.deps.onTriggerInteract();
     });
 
     // Sparring toggle
@@ -911,6 +1069,7 @@ export class BunkerHUD {
     // Owner Build Mode toggle
     this.buildBtn.addEventListener('click', () => {
       this.deps.onUiSound?.();
+      this.setControlsOpen(false);
       this.deps.editor.toggleEditing();
       this.deps.onEditorChanged?.();
     });
@@ -918,11 +1077,13 @@ export class BunkerHUD {
     // Save Layout
     this.saveBtn.addEventListener('click', () => {
       this.deps.onUiSound?.();
-      void this.deps.editor.save((saved) => {
-        this.deps.onLayoutSaved?.(saved);
-      }).finally(() => {
-        this.deps.onEditorChanged?.();
-      });
+      void this.deps.editor
+        .save((saved) => {
+          this.deps.onLayoutSaved?.(saved);
+        })
+        .finally(() => {
+          this.deps.onEditorChanged?.();
+        });
     });
 
     // Discard changes
@@ -947,19 +1108,18 @@ export class BunkerHUD {
     // Confirm Exit modal actions
     root.querySelector('[data-c-save]')?.addEventListener('click', () => {
       this.deps.onUiSound?.();
-      void this.deps.editor.save((saved) => {
-        this.deps.onLayoutSaved?.(saved);
-      }).then((ok) => {
-        this.deps.onEditorChanged?.();
-        if (ok) {
+      void this.deps.editor
+        .save((saved) => {
+          this.deps.onLayoutSaved?.(saved);
+        })
+        .then((ok) => {
+          this.deps.onEditorChanged?.();
           this.confirmExitOpen = false;
           this.confirmModalEl.hidden = true;
-          this.deps.onExitBunker();
-        } else {
-          this.confirmExitOpen = false;
-          this.confirmModalEl.hidden = true;
-        }
-      });
+          if (ok) {
+            this.deps.onExitBunker();
+          }
+        });
     });
 
     root.querySelector('[data-c-discard]')?.addEventListener('click', () => {
@@ -990,13 +1150,13 @@ export class BunkerHUD {
       this.deps.onCloseInspect();
     });
 
-    // Mobile / Touch interact button
+    // Touch-only interact button
     this.interactBtn.addEventListener('click', () => {
       this.deps.onUiSound?.();
       this.deps.onTriggerInteract();
     });
 
-    // Quick Up / Down floor buttons
+    // Touch-only quick up/down elevator buttons
     this.quickUpBtn.addEventListener('click', () => {
       if (!this.lastSnap) return;
       const target = this.getAdjacentFloor(this.lastSnap.currentFloor, 1, this.lastSnap.unlockedFloors);
@@ -1029,6 +1189,13 @@ export class BunkerHUD {
     this.drawerSnapBtn.addEventListener('click', () => {
       this.deps.onUiSound?.();
       this.deps.editor.setSnapToGrid(!this.deps.editor.snapToGrid);
+      this.deps.onEditorChanged?.();
+    });
+
+    // Hitbox Debug Overlay toggle
+    this.drawerHitboxBtn.addEventListener('click', () => {
+      this.deps.onUiSound?.();
+      this.deps.editor.toggleShowHitboxes();
       this.deps.onEditorChanged?.();
     });
 
@@ -1127,11 +1294,9 @@ export class BunkerHUD {
   }
 
   private getAdjacentFloor(current: FloorId, dir: 1 | -1, unlockedFloors: readonly FloorId[]): FloorId | null {
-    // Ordered top-to-bottom: 2 -> 1 -> -1 (BUNKER_FLOORS is sorted top to bottom)
     const ordered = BUNKER_FLOORS.map((f) => f.id); // [2, 1, -1]
     const idx = ordered.indexOf(current);
     if (idx < 0) return null;
-    // dir === 1 means go UP (smaller index in [2, 1, -1]); dir === -1 means go DOWN (larger index)
     const step = dir === 1 ? -1 : 1;
     for (let i = idx + step; i >= 0 && i < ordered.length; i += step) {
       if (unlockedFloors.includes(ordered[i])) {
@@ -1143,16 +1308,16 @@ export class BunkerHUD {
 
   private resetDirtyKeys(): void {
     this.kTitle = '';
+    this.kFloorBadge = '';
     this.kVisitors = '';
-    this.kFloors = '';
     this.kSpar = '';
     this.kOwnerBar = '';
     this.kRange = '';
+    this.kElevator = '';
     this.kWeapon = '';
+    this.kReload = '';
     this.kHp = '';
-    this.kControls = '';
-    this.kInteract = '';
-    this.kQuickFloors = '';
+    this.kTouch = '';
     this.kInspect = '';
     this.kToast = '';
     this.kDrawerShell = '';

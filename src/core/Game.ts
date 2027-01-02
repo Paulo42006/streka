@@ -547,6 +547,9 @@ export class Game {
           crouching: pkt.crouching,
           grounded: pkt.grounded,
           rollT: pkt.rollT,
+          onWall: pkt.onWall,
+          onLadder: pkt.onLadder,
+          elevatorY: pkt.elevatorY,
           weaponId: pkt.weaponId,
           hp: pkt.hp,
           alive: pkt.alive,
@@ -606,7 +609,10 @@ export class Game {
     this.bunkerHud = new BunkerHUD(overlay, {
       editor: this.bunkerEditor,
       onSwitchFloor: (floor) => {
-        this.bunkerScene.switchFloor(floor);
+        this.bunkerScene.requestElevatorFloor(floor);
+      },
+      onCallElevator: () => {
+        this.bunkerScene.callElevatorToCurrentFloor();
       },
       onToggleSparring: (enabled) => {
         this.bunkerScene.setLocalSparring(enabled);

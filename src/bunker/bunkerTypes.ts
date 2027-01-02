@@ -43,6 +43,9 @@ export interface BunkerRemoteStatePacket {
   crouching: boolean;
   grounded: boolean;
   rollT: number;
+  onWall?: number;
+  onLadder?: boolean;
+  elevatorY?: number;
   weaponId: WeaponId;
   hp: number;
   alive: boolean;
@@ -56,6 +59,21 @@ export interface BunkerRemoteShotPacket {
   y: number;
   angle: number;
   weaponId: WeaponId;
+}
+
+export type BunkerRangeZone = 'headshot' | 'bullseye' | 'inner' | 'outer';
+
+export interface BunkerElevatorState {
+  /** World Y of the elevator cabin deck (feet level). */
+  cabinDeckY: number;
+  currentFloor: FloorId;
+  targetFloor: FloorId;
+  moving: boolean;
+  /** 0 = closed, 1 = fully open. */
+  doorOpen: number;
+  playerInside: boolean;
+  nearShaft: boolean;
+  canCall: boolean;
 }
 
 export interface BunkerSparHitPacket {
@@ -96,7 +114,7 @@ export interface BunkerInspectInfo {
 }
 
 export interface BunkerInteractHint {
-  kind: 'elevator_up' | 'elevator_down' | 'inspect' | 'weapon_rack' | 'light_switch' | 'jukebox' | 'ammo';
+  kind: 'elevator_call' | 'elevator_panel' | 'elevator_up' | 'elevator_down' | 'inspect' | 'weapon_rack' | 'light_switch' | 'jukebox' | 'ammo';
   label: string;
   sublabel?: string;
   worldX: number;
@@ -111,6 +129,7 @@ export interface BunkerEditorSnapshot {
   dirty: boolean;
   saving: boolean;
   snapToGrid: boolean;
+  showHitboxes: boolean;
   gridSize: number;
   selectedUid: string | null;
   placingItemId: string | null;
@@ -131,6 +150,7 @@ export interface BunkerSceneHudSnapshot {
   isOwner: boolean;
   currentFloor: FloorId;
   unlockedFloors: FloorId[];
+  elevator: BunkerElevatorState;
   visitorCount: number;
   visitorsOnOtherFloors: { floor: FloorId; count: number }[];
   sparringEnabled: boolean;
@@ -142,9 +162,52 @@ export interface BunkerSceneHudSnapshot {
   ammo: number;
   magSize: number;
   reloading: boolean;
+  reloadProgress: number;
   rangeStats: BunkerRangeStats;
   interactHint: BunkerInteractHint | null;
   inspecting: BunkerInspectInfo | null;
   editor: BunkerEditorSnapshot;
   toast: { text: string; kind: 'info' | 'ok' | 'err' } | null;
+}
+
+export interface BunkerProjectileVisual {
+  x: number;
+  y: number;
+  px: number;
+  py: number;
+  vx: number;
+  vy: number;
+  weaponId: WeaponId;
+  age: number;
+  bounces: number;
+}
+
+export interface BunkerSmokePuff {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+export interface BunkerShellCasing {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  rot: number;
+  vrot: number;
+  life: number;
+  color: string;
+}
+
+export interface BunkerDebugCollider {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: 'solid' | 'oneWay' | 'ramp_lr' | 'ramp_rl' | 'ladder' | 'elevator';
 }

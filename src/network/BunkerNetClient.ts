@@ -11,7 +11,7 @@ import type { BunkerRecord, FloorId } from '../data/bunkerCatalog';
 import type { SkinLoadout } from '../data/skins';
 
 const CLIENT_STATE_MIN_INTERVAL_MS = 40; // ~25 Hz client-side throttle
-const CLIENT_SHOT_MIN_INTERVAL_MS = 40;
+const CLIENT_SHOT_MIN_INTERVAL_MS = 35; // supports flamer/smg rapid fire streams
 const ACK_TIMEOUT_MS = 5000;
 
 export interface BunkerNetHandlers {
@@ -88,7 +88,15 @@ export class BunkerNetClient {
 
   private readonly handleRemoteState = (packet: BunkerRemoteStatePacket): void => {
     if (packet && typeof packet.socketId === 'string') {
-      this.handlers.onRemoteState?.(packet);
+      const normalized: BunkerRemoteStatePacket = {
+        ...packet,
+        onWall: packet.onWall === -1 ? -1 : packet.onWall === 1 ? 1 : 0,
+        onLadder: Boolean(packet.onLadder),
+        ...(typeof packet.elevatorY === 'number' && Number.isFinite(packet.elevatorY)
+          ? { elevatorY: packet.elevatorY }
+          : {}),
+      };
+      this.handlers.onRemoteState?.(normalized);
     }
   };
 

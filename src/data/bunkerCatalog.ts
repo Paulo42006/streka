@@ -8,11 +8,24 @@ export type FloorId = -1 | 1 | 2;
 
 export type BunkerItemCategory =
   | 'theme'
+  | 'structure'
   | 'sculpture'
   | 'trophy'
   | 'furniture'
   | 'weapon_rack'
   | 'shooting_range';
+
+export type BunkerColliderKind = 'solid' | 'oneWay' | 'ramp_lr' | 'ramp_rl' | 'ladder';
+
+export interface BunkerColliderDef {
+  /** Relative to placed item top-left (x, y) in px. Automatically mirrored when `obj.flipX === true`. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: BunkerColliderKind;
+  climbable?: boolean;
+}
 
 export type BunkerLightingPresetId =
   | 'tactical_warm'
@@ -95,6 +108,8 @@ export interface BunkerCatalogItem {
   solid: boolean;
   interactive: boolean;
   interactionKind?: string;
+  /** Optional explicit silhouette-matched sub-colliders (relative to item top-left). */
+  colliders?: readonly BunkerColliderDef[];
   allowedFloors: FloorId[];
   /** Weapon ID for `weapon_rack` items (enables equipping in Phase 2). */
   weaponId?: WeaponId;
@@ -164,9 +179,40 @@ export interface BunkerRankTier {
 // CORE CONSTANTS & FLOOR DEFINITIONS
 // ----------------------------------------------------------------------------
 
-export const BUNKER_MAX_OBJECTS = 80;
+export const BUNKER_MAX_OBJECTS = 160;
 export const BUNKER_VIEW_DWELL_MS = 5000;
 export const BUNKER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+// Continuous vertical multi-floor world geometry (saved layouts stay floor-local & 100% backward compatible)
+export const BUNKER_WORLD_WIDTH = 1600;
+export const BUNKER_SLAB_H = 48;
+export const BUNKER_SHAFT_X = 36;
+export const BUNKER_SHAFT_W = 112;
+export const BUNKER_CABIN_W = 104;
+export const BUNKER_CABIN_H = 128;
+export const BUNKER_CABIN_DECK_H = 14;
+/** World Y top of each floor in the continuous vertical stack: F+2 (0..560), F+1 (608..1248), F-1 (1296..1856). */
+export const BUNKER_FLOOR_WORLD_TOP: Readonly<Record<FloorId, number>> = {
+  [2]: 0,
+  [1]: 560 + BUNKER_SLAB_H, // 608
+  [-1]: 560 + BUNKER_SLAB_H + 640 + BUNKER_SLAB_H, // 1296
+};
+export const BUNKER_WORLD_HEIGHT = BUNKER_FLOOR_WORLD_TOP[-1] + 560; // 1856
+
+export function getFloorWorldY(floor: FloorId): number {
+  return BUNKER_FLOOR_WORLD_TOP[floor] ?? BUNKER_FLOOR_WORLD_TOP[1];
+}
+
+export function getFloorDeckWorldY(floor: FloorId): number {
+  const def = BUNKER_FLOOR_MAP[floor] ?? BUNKER_FLOOR_MAP[1];
+  return getFloorWorldY(floor) + def.height;
+}
+
+export function getFloorAtWorldY(worldY: number): FloorId {
+  if (worldY < BUNKER_FLOOR_WORLD_TOP[1] - BUNKER_SLAB_H * 0.5) return 2;
+  if (worldY < BUNKER_FLOOR_WORLD_TOP[-1] - BUNKER_SLAB_H * 0.5) return 1;
+  return -1;
+}
 
 export const BUNKER_DEFAULT_THEME_ID = 'theme_tactical_concrete';
 export const BUNKER_DEFAULT_LIGHTING_ID: BunkerLightingPresetId = 'tactical_warm';
@@ -1318,12 +1364,197 @@ const SHOOTING_RANGE_ITEMS: BunkerCatalogItem[] = [
   },
 ];
 
+const STRUCTURE_ITEMS: BunkerCatalogItem[] = [
+  {
+    id: 'struct_catwalk_short',
+    category: 'structure',
+    name: 'Steel Catwalk (Short)',
+    description: 'Drop-through perforated steel catwalk for elevated walkways and mezzanines.',
+    price: 0,
+    width: 140,
+    height: 20,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 140, h: 16, kind: 'oneWay' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_catwalk',
+    styleMeta: { material: 'steel', primary: '#475569', accent: '#f5b942' },
+  },
+  {
+    id: 'struct_catwalk_med',
+    category: 'structure',
+    name: 'Steel Catwalk (Medium)',
+    description: 'Reinforced industrial steel catwalk platform; jump up through or double-tap S to drop.',
+    price: 80,
+    width: 260,
+    height: 20,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 260, h: 16, kind: 'oneWay' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_catwalk',
+    styleMeta: { material: 'steel', primary: '#475569', accent: '#38bdf8' },
+  },
+  {
+    id: 'struct_catwalk_long',
+    category: 'structure',
+    name: 'Steel Catwalk (Long)',
+    description: 'Wide second-story gantry deck spanning across your bunker hall.',
+    price: 140,
+    width: 400,
+    height: 20,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 400, h: 16, kind: 'oneWay' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_catwalk',
+    styleMeta: { material: 'steel', primary: '#334155', accent: '#f5b942' },
+  },
+  {
+    id: 'struct_wood_platform',
+    category: 'structure',
+    name: 'Timber Loft Deck',
+    description: 'Warm timber loft platform with steel brackets for lounge mezzanines.',
+    price: 60,
+    width: 220,
+    height: 22,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 220, h: 16, kind: 'oneWay' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_wood_platform',
+    styleMeta: { material: 'wood', primary: '#92400e', accent: '#d97706' },
+  },
+  {
+    id: 'struct_glass_bridge',
+    category: 'structure',
+    name: 'Ballistic Glass Bridge',
+    description: 'Sleek translucent armored walkway with cyan LED edge strips.',
+    price: 160,
+    width: 240,
+    height: 18,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 240, h: 14, kind: 'oneWay' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_glass_bridge',
+    styleMeta: { material: 'glass', primary: '#38bdf8', accent: '#bae6fd' },
+  },
+  {
+    id: 'struct_riser_block',
+    category: 'structure',
+    name: 'Concrete Riser Block',
+    description: 'Solid 4-sided reinforced block for raised stages, sniper nests, and climbable pillars.',
+    price: 0,
+    width: 120,
+    height: 80,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 120, h: 80, kind: 'solid', climbable: true }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_riser_block',
+    styleMeta: { primary: '#475569', accent: '#94a3b8' },
+  },
+  {
+    id: 'struct_tactical_wall',
+    category: 'structure',
+    name: 'Reinforced Partition Wall',
+    description: 'Climbable structural concrete wall for building interior rooms and wall-jump lanes.',
+    price: 90,
+    width: 36,
+    height: 180,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 36, h: 180, kind: 'solid', climbable: true }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_tactical_wall',
+    styleMeta: { primary: '#334155', accent: '#f5b942' },
+  },
+  {
+    id: 'struct_cover_crate',
+    category: 'structure',
+    name: 'Tactical Crouch Block',
+    description: 'Exact 36px crouch-peek cover block matching Streka arena cover height.',
+    price: 50,
+    width: 64,
+    height: 36,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 64, h: 36, kind: 'solid', climbable: false }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_cover_crate',
+    styleMeta: { primary: '#64748b', accent: '#f5b942' },
+  },
+  {
+    id: 'struct_stairs_lr',
+    category: 'structure',
+    name: 'Steel Stairs (Up Right ↗)',
+    description: 'Smooth walk-up industrial staircase ascending left-to-right (press F to flip direction).',
+    price: 0,
+    width: 160,
+    height: 120,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 160, h: 120, kind: 'ramp_lr' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_stairs',
+    styleMeta: { primary: '#475569', accent: '#f5b942', dir: 'lr' },
+  },
+  {
+    id: 'struct_stairs_rl',
+    category: 'structure',
+    name: 'Steel Stairs (Up Left ↖)',
+    description: 'Smooth walk-up industrial staircase ascending right-to-left.',
+    price: 60,
+    width: 160,
+    height: 120,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 160, h: 120, kind: 'ramp_rl' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_stairs',
+    styleMeta: { primary: '#475569', accent: '#38bdf8', dir: 'rl' },
+  },
+  {
+    id: 'struct_ramp_lr',
+    category: 'structure',
+    name: 'Tactical Sloped Ramp',
+    description: 'Low-profile steel ramp for smooth sprint/roll traversal (press F to flip slope).',
+    price: 100,
+    width: 180,
+    height: 96,
+    solid: true,
+    interactive: false,
+    colliders: [{ x: 0, y: 0, w: 180, h: 96, kind: 'ramp_lr' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_ramp',
+    styleMeta: { primary: '#334155', accent: '#f5b942', dir: 'lr' },
+  },
+  {
+    id: 'struct_ladder_tall',
+    category: 'structure',
+    name: 'Vertical Steel Ladder',
+    description: 'Climbable steel rung ladder — hold W/S or ↑/↓ to climb cleanly between platforms.',
+    price: 0,
+    width: 48,
+    height: 220,
+    solid: false,
+    interactive: true,
+    interactionKind: 'ladder',
+    colliders: [{ x: 8, y: 0, w: 32, h: 220, kind: 'ladder' }],
+    allowedFloors: [...ALL_FLOORS],
+    svgKey: 'struct_ladder',
+    styleMeta: { primary: '#94a3b8', accent: '#f5b942' },
+  },
+];
+
 // ----------------------------------------------------------------------------
 // UNIFIED CATALOG EXPORTS & LOOKUPS
 // ----------------------------------------------------------------------------
 
 export const BUNKER_CATALOG: readonly BunkerCatalogItem[] = [
   ...THEME_ITEMS,
+  ...STRUCTURE_ITEMS,
   ...SCULPTURE_ITEMS,
   ...RANK_TROPHY_ITEMS,
   ...ACHIEVEMENT_TROPHY_ITEMS,
@@ -1344,9 +1575,91 @@ export function getBunkerCatalogByCategory(category: BunkerItemCategory): Bunker
   return BUNKER_CATALOG.filter((item) => item.category === category);
 }
 
+/**
+ * Returns silhouette-matched sub-colliders for any placed catalog item (relative to item top-left).
+ * Handles horizontal flip mirroring (`flipX`) including `ramp_lr` <-> `ramp_rl`.
+ * Prevents stickmen from floating in mid-air on uneven decorative sculptures/trophies/props.
+ */
+export function getItemColliders(item: BunkerCatalogItem, flipX = false): BunkerColliderDef[] {
+  let base: readonly BunkerColliderDef[];
+  if (item.colliders && item.colliders.length > 0) {
+    base = item.colliders;
+  } else if (item.category === 'sculpture') {
+    // Pedestal-only solid top so decorative upper busts/statues never cause mid-air floating
+    const plinthH = Math.min(40, Math.round(item.height * 0.24));
+    const insetX = Math.round(item.width * 0.16);
+    base = [{ x: insetX, y: item.height - plinthH, w: item.width - insetX * 2, h: plinthH, kind: 'solid' }];
+  } else if (item.category === 'trophy' || item.category === 'weapon_rack' || item.category === 'theme') {
+    base = [];
+  } else if (item.category === 'furniture') {
+    switch (item.id) {
+      case 'furn_tactical_bed':
+      case 'furn_luxury_bed':
+        base = [{ x: 6, y: item.height - 30, w: item.width - 12, h: 30, kind: 'oneWay' }];
+        break;
+      case 'furn_trampoline':
+        base = [{ x: 8, y: item.height - 18, w: item.width - 16, h: 18, kind: 'oneWay' }];
+        break;
+      case 'furn_tactical_sofa':
+        base = [{ x: 8, y: item.height - 34, w: item.width - 16, h: 34, kind: 'oneWay' }];
+        break;
+      case 'furn_gaming_pc_desk':
+        base = [{ x: 4, y: item.height - 52, w: item.width - 8, h: 14, kind: 'oneWay' }];
+        break;
+      case 'furn_holo_war_table':
+        base = [{ x: 8, y: item.height - 46, w: item.width - 16, h: 46, kind: 'solid' }];
+        break;
+      case 'furn_weight_bench':
+        base = [{ x: 18, y: item.height - 32, w: item.width - 36, h: 14, kind: 'oneWay' }];
+        break;
+      case 'furn_armored_safe':
+      case 'furn_vending_machine':
+      case 'furn_arcade_cabinet':
+      case 'furn_jukebox':
+        base = [{ x: 6, y: 10, w: item.width - 12, h: item.height - 10, kind: 'solid', climbable: true }];
+        break;
+      default:
+        // Neon signs, light switches, display mannequins are non-solid decorative/interactive
+        base = [];
+        break;
+    }
+  } else if (item.category === 'shooting_range') {
+    switch (item.id) {
+      case 'range_sandbag_barrier':
+        base = [{ x: 6, y: item.height - 36, w: item.width - 12, h: 36, kind: 'solid' }];
+        break;
+      case 'range_cqb_wall':
+      case 'range_ballistic_shield':
+        base = [{ x: 4, y: 0, w: item.width - 8, h: item.height, kind: 'solid', climbable: true }];
+        break;
+      case 'range_ammo_crate':
+        base = [{ x: 4, y: item.height - 46, w: item.width - 8, h: 46, kind: 'solid' }];
+        break;
+      case 'range_explosive_barrel':
+        base = [{ x: 8, y: 8, w: item.width - 16, h: item.height - 8, kind: 'solid' }];
+        break;
+      default:
+        base = [];
+        break;
+    }
+  } else if (item.solid) {
+    base = [{ x: 0, y: 0, w: item.width, h: item.height, kind: 'solid' }];
+  } else {
+    base = [];
+  }
+
+  if (!flipX) return base.map((c) => ({ ...c }));
+  return base.map((c) => ({
+    ...c,
+    x: item.width - (c.x + c.w),
+    kind: c.kind === 'ramp_lr' ? 'ramp_rl' : c.kind === 'ramp_rl' ? 'ramp_lr' : c.kind,
+  }));
+}
+
 export const BUNKER_CATEGORY_META: Readonly<
   Record<BunkerItemCategory, { label: string; short: string; icon: string }>
 > = {
+  structure: { label: 'Structure & Levels', short: 'Structure', icon: '🧱' },
   trophy: { label: 'Earned Trophies', short: 'Trophies', icon: '🏆' },
   sculpture: { label: 'Giant Sculptures', short: 'Sculptures', icon: '🗿' },
   weapon_rack: { label: 'Weapon Racks', short: 'Weapons', icon: '🔫' },

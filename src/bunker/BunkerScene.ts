@@ -1,5 +1,7 @@
 import { ACHIEVEMENT_MAP } from '../data/achievements';
 import {
+  BUNKER_CABIN_DECK_H,
+  BUNKER_CABIN_H,
   BUNKER_CATALOG_MAP,
   BUNKER_DEFAULT_BACKDROP_ID,
   BUNKER_DEFAULT_LIGHTING_ID,
@@ -9,6 +11,15 @@ import {
   BUNKER_LIGHTING_PRESETS,
   BUNKER_MAX_OBJECTS,
   BUNKER_RANK_TIERS,
+  BUNKER_SHAFT_W,
+  BUNKER_SHAFT_X,
+  BUNKER_SLAB_H,
+  BUNKER_WORLD_HEIGHT,
+  BUNKER_WORLD_WIDTH,
+  getFloorAtWorldY,
+  getFloorDeckWorldY,
+  getFloorWorldY,
+  getItemColliders,
   type BunkerBackdropId,
   type BunkerCatalogItem,
   type BunkerLightingPresetId,
@@ -23,7 +34,15 @@ import type { AudioSys } from '../core/Audio';
 import { Camera } from '../core/Camera';
 import { raycast, segCircle, segRect, type Rect, type Solid } from '../core/Physics';
 import { clamp, emptyCommand, rand, type GameEvent, type PlayerCommand, type WeaponId } from '../core/types';
-import { computePose, Stickman, type CollisionMap } from '../entities/Stickman';
+import { Projectile } from '../entities/Projectile';
+import {
+  computePose,
+  computeShotBloomStep,
+  computeShotRecoil,
+  computeWeaponSpread,
+  Stickman,
+  type CollisionMap,
+} from '../entities/Stickman';
 import { WEAPONS, WeaponState } from '../entities/Weapon';
 import {
   renderBunkerWorld,
@@ -33,18 +52,25 @@ import {
   type BunkerMuzzleFlash,
   type BunkerRangePropVisual,
   type BunkerRenderCharacter,
+  type BunkerRenderState,
   type BunkerSpark,
   type BunkerTracer,
 } from './BunkerRenderer';
 import type {
+  BunkerDebugCollider,
   BunkerEditorSnapshot,
+  BunkerElevatorState,
   BunkerEnterRequest,
   BunkerInspectInfo,
   BunkerInteractHint,
+  BunkerProjectileVisual,
   BunkerRangeStats,
+  BunkerRangeZone,
   BunkerRemoteShotPacket,
   BunkerRemoteStatePacket,
   BunkerSceneHudSnapshot,
+  BunkerShellCasing,
+  BunkerSmokePuff,
   BunkerSparDamagedPacket,
   BunkerSparHitPacket,
   BunkerVisitorInfo,
@@ -85,12 +111,33 @@ export interface BunkerMouseInput {
 interface RangePropRuntime extends BunkerRangePropVisual {
   uid: string;
   itemId: string;
+  floor: FloorId;
   wobbleVel: number;
   phase: number;
   hp: number;
   resetTimer: number;
   respawnTimer: number;
   bounceCd: number;
+  burnT: number;
+  burnTickT: number;
+  lastHitZone?: BunkerRangeZone;
+  lastHitZoneFlash?: number;
+}
+
+interface BunkerRampRuntime {
+  uid: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: 'ramp_lr' | 'ramp_rl';
+}
+
+interface BunkerProjectileRuntime {
+  proj: Projectile;
+  isLocal: boolean;
+  hitUids?: Set<string>;
+  hitSocketIds?: Set<string>;
 }
 
 interface RemoteVisitorRuntime {
@@ -112,8 +159,37 @@ interface DamageWindowSample {
   damage: number;
 }
 
-const ELEVATOR_SPAWN_X = 182;
-const ELEVATOR_INTERACT_MAX_X = 185;
+type Phase21RenderState = BunkerRenderState & {
+  elevator: BunkerElevatorState;
+  projectiles: readonly BunkerProjectileVisual[];
+  smokePuffs: readonly BunkerSmokePuff[];
+  shellCasings: readonly BunkerShellCasing[];
+  debugColliders?: readonly BunkerDebugCollider[];
+  worldWidth: number;
+  worldHeight: number;
+};
+
+// ============================================================================
+// CONSTANTS (Match-parity physics & continuous 3-floor bunker geometry)
+// ============================================================================
+
+const ALL_FLOOR_IDS: readonly FloorId[] = [2, 1, -1];
+const SHAFT_RIGHT_X = BUNKER_SHAFT_X + BUNKER_SHAFT_W; // 148
+const ELEVATOR_SPAWN_X = 196;
+const ELEVATOR_NEAR_MAX_X = 220;
+const ELEVATOR_MAX_SPEED = 380;
+const ELEVATOR_ACCEL = 760;
+const ELEVATOR_DOOR_SPEED = 3.2;
+
+const GL_GRAVITY = 980;
+const GL_FUSE_SEC = 1.8;
+const GL_MAX_BOUNCES = 3;
+const GL_BOUNCE_RESTITUTION = 0.58;
+const FLAMER_LIFT_ACCEL = 140;
+const FLAMER_BURN_DUR = 2.6;
+const FLAMER_BURN_TICK_SEC = 0.32;
+const FLAMER_BURN_TICK_DMG = 11;
+
 const BARREL_MAX_HP = 45;
 const BARREL_RESPAWN_SEC = 4.0;
 const POPPER_RESET_SEC = 2.2;
@@ -126,6 +202,7 @@ function defaultEditorSnapshot(bunker?: BunkerRecord): BunkerEditorSnapshot {
     dirty: false,
     saving: false,
     snapToGrid: true,
+    showHitboxes: false,
     gridSize: 16,
     selectedUid: null,
     placingItemId: null,
@@ -168,6 +245,67 @@ function fallbackBunker(): BunkerRecord {
   };
 }
 
+function defaultElevatorState(): BunkerElevatorState {
+  return {
+    cabinDeckY: getFloorDeckWorldY(1),
+    currentFloor: 1,
+    targetFloor: 1,
+    moving: false,
+    doorOpen: 1,
+    playerInside: false,
+    nearShaft: false,
+    canCall: false,
+  };
+}
+
+function evaluateTargetBand(relY: number): {
+  zone: BunkerRangeZone;
+  points: number;
+  label: string;
+  color: string;
+  big: boolean;
+  isCrit: boolean;
+} {
+  if (relY >= 0.06 && relY <= 0.24) {
+    return {
+      zone: 'headshot',
+      points: 150,
+      label: 'HEADSHOT! 150',
+      color: '#fde047',
+      big: true,
+      isCrit: true,
+    };
+  }
+  if (relY >= 0.38 && relY <= 0.54) {
+    return {
+      zone: 'bullseye',
+      points: 100,
+      label: 'BULLSEYE! 100',
+      color: '#ef4444',
+      big: true,
+      isCrit: true,
+    };
+  }
+  if ((relY > 0.24 && relY < 0.38) || (relY > 0.54 && relY <= 0.68)) {
+    return {
+      zone: 'inner',
+      points: 50,
+      label: 'INNER 50',
+      color: '#fbbf24',
+      big: false,
+      isCrit: false,
+    };
+  }
+  return {
+    zone: 'outer',
+    points: 20,
+    label: 'EDGE 20',
+    color: '#e2e8f0',
+    big: false,
+    isCrit: false,
+  };
+}
+
 // ============================================================================
 // BUNKER SCENE RUNTIME
 // ============================================================================
@@ -189,12 +327,18 @@ export class BunkerScene {
   private jukeboxPlaying = false;
   private jukeboxBeatT = 0;
 
+  // Physical continuous elevator state
+  private elevator: BunkerElevatorState = defaultElevatorState();
+  private elevatorVelY = 0;
+
   private localPlayer: Stickman;
   private sparringEnabled = false;
   private localRespawnT = 0;
   private wasGroundedBeforeMove = true;
   private preMoveVy = 0;
+  private wasOnRamp = false;
   private lastDownTapAt = -99;
+  private activeReloadDur = 1.4;
 
   private camera = new Camera();
   private lastPxW = 1280;
@@ -202,18 +346,27 @@ export class BunkerScene {
   private lastCssW = 1280;
   private lastCssH = 720;
 
-  // Collision & prop state for current floor
+  // Continuous 3-floor world geometry & dynamic elevator colliders
+  private staticMoveSolids: Solid[] = [];
+  private staticBulletSolids: Solid[] = [];
+  private staticLadders: Rect[] = [];
+  private staticDebugColliders: BunkerDebugCollider[] = [];
+  private ramps: BunkerRampRuntime[] = [];
   private moveSolids: Solid[] = [];
   private bulletSolids: Solid[] = [];
   private solidToObjectUid = new Map<Solid, string>();
   private collisionMap: CollisionMap = { solids: [], ladders: [] };
   private rangeProps = new Map<string, RangePropRuntime>();
-  private lastObjectsSig = '';
+  private lastWorldSig = '';
 
-  // Combat & visual effects
+  // Real projectile simulation & visual effects
+  private projectiles: BunkerProjectileRuntime[] = [];
+  private projectileVisuals: BunkerProjectileVisual[] = [];
   private tracers: BunkerTracer[] = [];
   private muzzleFlashes: BunkerMuzzleFlash[] = [];
   private sparks: BunkerSpark[] = [];
+  private smokePuffs: BunkerSmokePuff[] = [];
+  private shellCasings: BunkerShellCasing[] = [];
   private blastRings: BunkerBlastRing[] = [];
   private floatingNumbers: BunkerFloatingNumber[] = [];
 
@@ -253,6 +406,7 @@ export class BunkerScene {
   // ==========================================================================
 
   enter(req: BunkerEnterRequest): void {
+    this.clearProjectiles();
     this.active = true;
     this.time = 0;
     this.bunker = {
@@ -271,9 +425,13 @@ export class BunkerScene {
     this.jukeboxPlaying = false;
     this.sparringEnabled = false;
     this.localRespawnT = 0;
+    this.wasOnRamp = false;
     this.inspecting = null;
     this.interactHint = null;
     this.toast = null;
+
+    this.elevator = defaultElevatorState();
+    this.elevatorVelY = 0;
 
     this.editorSnapshot = defaultEditorSnapshot(this.bunker);
     this.editorOverrides = {};
@@ -281,12 +439,14 @@ export class BunkerScene {
     this.tracers.length = 0;
     this.muzzleFlashes.length = 0;
     this.sparks.length = 0;
+    this.smokePuffs.length = 0;
+    this.shellCasings.length = 0;
     this.blastRings.length = 0;
     this.floatingNumbers.length = 0;
     this.visitors.clear();
     this.resetRangeStats();
 
-    // Initialize local player Stickman from current profile kit & skin
+    // Initialize local player Stickman from current profile kit & skin on Main Floor deck (world Y = 1248)
     const kit = getKit(this.deps.profile.data.kit);
     this.localPlayer = new Stickman(
       0,
@@ -296,26 +456,37 @@ export class BunkerScene {
       { ...this.deps.profile.data.equipped },
       kit,
     );
-    const floorDef = BUNKER_FLOOR_MAP[this.currentFloor];
-    this.localPlayer.spawn(ELEVATOR_SPAWN_X, floorDef.height);
+    const mainDeckY = getFloorDeckWorldY(1);
+    this.localPlayer.spawn(ELEVATOR_SPAWN_X, mainDeckY);
     this.localPlayer.spawnProtect = 0;
     this.localPlayer.grenades = 0;
     this.localPlayer.smokeGrenades = 0;
     this.refillLocalAmmo(false);
 
-    // Snap camera immediately to local player
+    // Snap camera immediately to local player in continuous world coordinates
     const vp = this.deps.getViewport();
     this.syncCameraViewport(vp.cssW, vp.cssH, vp.cssW, vp.cssH);
-    this.camera.x = clamp(this.localPlayer.x + 120, this.camera.viewW / 2, Math.max(this.camera.viewW / 2, floorDef.width - this.camera.viewW / 2));
-    this.camera.y = floorDef.height * 0.5;
+    this.camera.x = clamp(
+      this.localPlayer.x + 120,
+      this.camera.viewW / 2,
+      Math.max(this.camera.viewW / 2, BUNKER_WORLD_WIDTH - this.camera.viewW / 2),
+    );
+    this.camera.y = clamp(
+      mainDeckY - 260,
+      this.camera.viewH * 0.5 - 40,
+      Math.max(this.camera.viewH * 0.5 - 40, BUNKER_WORLD_HEIGHT + 40 - this.camera.viewH * 0.5),
+    );
 
-    this.lastObjectsSig = '';
-    this.rebuildFloorState();
+    this.lastWorldSig = '';
+    this.rebuildWorldState();
+    this.refreshDynamicSolids();
+    this.updateElevatorProximityFlags();
     this.emitHudNow();
     this.emitLocalStateNow();
   }
 
   exit(): void {
+    this.clearProjectiles();
     this.active = false;
     this.jukeboxPlaying = false;
     this.inspecting = null;
@@ -325,13 +496,15 @@ export class BunkerScene {
     this.tracers.length = 0;
     this.muzzleFlashes.length = 0;
     this.sparks.length = 0;
+    this.smokePuffs.length = 0;
+    this.shellCasings.length = 0;
     this.blastRings.length = 0;
     this.floatingNumbers.length = 0;
     this.rangeProps.clear();
   }
 
   // ==========================================================================
-  // FLOOR TRAVERSAL & PUBLIC GETTERS / EDITOR BRIDGE
+  // ELEVATOR & PUBLIC GETTERS / EDITOR BRIDGE
   // ==========================================================================
 
   getCurrentFloor(): FloorId {
@@ -355,16 +528,25 @@ export class BunkerScene {
       objects: bunker.objects.map((o) => ({ ...o })),
     };
     this.localLightingOverride = null;
+
+    // Ensure elevator target & player remain on unlocked floors
+    if (!this.bunker.unlockedFloors.includes(this.elevator.targetFloor)) {
+      this.elevator.targetFloor = 1;
+    }
     if (!this.bunker.unlockedFloors.includes(this.currentFloor)) {
       this.currentFloor = 1;
-      const fd = BUNKER_FLOOR_MAP[1];
+      const mainDeckY = getFloorDeckWorldY(1);
       this.localPlayer.x = ELEVATOR_SPAWN_X;
-      this.localPlayer.y = fd.height;
+      this.localPlayer.y = mainDeckY;
       this.localPlayer.vx = 0;
       this.localPlayer.vy = 0;
+      this.elevator = defaultElevatorState();
+      this.elevatorVelY = 0;
     }
-    this.lastObjectsSig = '';
-    this.rebuildFloorState();
+
+    this.lastWorldSig = '';
+    this.rebuildWorldState();
+    this.refreshDynamicSolids();
     this.emitHudNow();
   }
 
@@ -381,42 +563,43 @@ export class BunkerScene {
     this.syncObjectsIfChanged();
   }
 
-  switchFloor(targetFloor: FloorId): boolean {
+  /** Smoothly dispatches the physical elevator cabin to `targetFloor` (ZERO teleportation!). */
+  requestElevatorFloor(targetFloor: FloorId): boolean {
     if (!this.bunker.unlockedFloors.includes(targetFloor)) {
       const fName = BUNKER_FLOOR_MAP[targetFloor]?.name ?? `Floor ${targetFloor}`;
       this.showToast(`${fName} is locked — unlock it in the Bunker menu.`, 'err');
       this.deps.audio.dry();
       return false;
     }
-    if (targetFloor === this.currentFloor) return true;
 
-    this.currentFloor = targetFloor;
-    const fd = BUNKER_FLOOR_MAP[targetFloor];
-    this.localPlayer.x = ELEVATOR_SPAWN_X;
-    this.localPlayer.y = fd.height;
-    this.localPlayer.vx = 0;
-    this.localPlayer.vy = 0;
-    this.localPlayer.grounded = true;
-    this.localPlayer.jumpsUsed = 0;
-    this.localPlayer.onWall = 0;
-    this.localPlayer.rolling = false;
-    this.localPlayer.backSim.reset();
+    const targetY = getFloorDeckWorldY(targetFloor);
+    const alreadyDocked = !this.elevator.moving && Math.abs(this.elevator.cabinDeckY - targetY) < 1.5;
+    if (alreadyDocked && this.elevator.targetFloor === targetFloor) {
+      this.elevator.currentFloor = targetFloor;
+      return true;
+    }
+
+    this.elevator.targetFloor = targetFloor;
     this.inspecting = null;
-
-    this.tracers.length = 0;
-    this.muzzleFlashes.length = 0;
-    this.sparks.length = 0;
-    this.blastRings.length = 0;
-    this.floatingNumbers.length = 0;
-
-    this.lastObjectsSig = '';
-    this.rebuildFloorState();
     this.deps.audio.ui();
-    this.deps.audio.whoosh(0.25, 0);
-    this.showToast(`Arrived at ${fd.name}`, 'info');
-    this.emitLocalStateNow();
+    const fName = BUNKER_FLOOR_MAP[targetFloor].name;
+    this.showToast(
+      this.elevator.playerInside ? `Elevator departing for ${fName}...` : `Elevator dispatched to ${fName}`,
+      'info',
+    );
     this.emitHudNow();
     return true;
+  }
+
+  /** Summons the physical elevator cabin to the player's current floor. */
+  callElevatorToCurrentFloor(): boolean {
+    const playerFloor = getFloorAtWorldY(this.localPlayer.y - 20);
+    return this.requestElevatorFloor(playerFloor);
+  }
+
+  /** Public alias retained for HUD/Game compatibility — dispatches the physical elevator smoothly. */
+  switchFloor(targetFloor: FloorId): boolean {
+    return this.requestElevatorFloor(targetFloor);
   }
 
   screenToWorld(cssX: number, cssY: number): { x: number; y: number } {
@@ -447,10 +630,29 @@ export class BunkerScene {
     if (!hint) return;
 
     switch (hint.kind) {
+      case 'elevator_call': {
+        this.callElevatorToCurrentFloor();
+        break;
+      }
+
+      case 'elevator_panel': {
+        // Convenience: pressing E inside cabin cycles to the next unlocked floor
+        const ordered: FloorId[] = [-1, 1, 2].filter((f): f is FloorId => this.bunker.unlockedFloors.includes(f as FloorId));
+        if (ordered.length <= 1) {
+          this.showToast('Unlock Upper Floor or Basement in the Bunker menu to travel.', 'err');
+          this.deps.audio.dry();
+        } else {
+          const idx = ordered.indexOf(this.elevator.targetFloor);
+          const next = ordered[(idx + 1) % ordered.length];
+          this.requestElevatorFloor(next);
+        }
+        break;
+      }
+
       case 'elevator_up':
       case 'elevator_down': {
         if (hint.targetFloor !== undefined) {
-          this.switchFloor(hint.targetFloor);
+          this.requestElevatorFloor(hint.targetFloor);
         } else {
           this.showToast('Adjacent floors are locked — unlock them in the Bunker menu.', 'err');
           this.deps.audio.dry();
@@ -584,6 +786,7 @@ export class BunkerScene {
     if (this.localSocketId && pkt.socketId === this.localSocketId) return;
     const v = this.visitors.get(pkt.socketId);
     if (!v) return;
+
     v.floor = pkt.floor;
     v.sparring = pkt.sparring;
     v.targetX = pkt.x;
@@ -594,7 +797,7 @@ export class BunkerScene {
     v.targetFacing = pkt.facing >= 0 ? 1 : -1;
 
     const s = v.stickman;
-    if (!v.hasPacket) {
+    if (!v.hasPacket || Math.abs(pkt.y - s.y) > 520) {
       s.x = pkt.x;
       s.y = pkt.y;
       v.hasPacket = true;
@@ -604,6 +807,8 @@ export class BunkerScene {
     s.h = pkt.crouching ? 32 : 60;
     s.rolling = pkt.rollT > 0;
     s.rollT = pkt.rollT;
+    s.onWall = pkt.onWall === -1 ? -1 : pkt.onWall === 1 ? 1 : 0;
+    s.onLadder = Boolean(pkt.onLadder);
     s.hp = pkt.hp;
     s.alive = pkt.alive;
     if (s.weapon.def.id !== pkt.weaponId && WEAPONS[pkt.weaponId]) {
@@ -614,7 +819,6 @@ export class BunkerScene {
 
   onRemoteShot(pkt: BunkerRemoteShotPacket): void {
     if (this.localSocketId && pkt.socketId === this.localSocketId) return;
-    if (pkt.floor !== this.currentFloor) return;
     const wid: WeaponId = WEAPONS[pkt.weaponId] ? pkt.weaponId : 'ar';
     const def = WEAPONS[wid];
     const v = this.visitors.get(pkt.socketId);
@@ -622,19 +826,22 @@ export class BunkerScene {
       v.stickman.recoil = Math.min(1.1, v.stickman.recoil + 0.55);
     }
 
-    const endX = pkt.x + Math.cos(pkt.angle) * Math.min(def.range, 960);
-    const endY = pkt.y + Math.sin(pkt.angle) * Math.min(def.range, 960);
-    const wallHit = raycast(this.bulletSolids, pkt.x, pkt.y, endX, endY);
-    const hx = wallHit ? wallHit.x : endX;
-    const hy = wallHit ? wallHit.y : endY;
-
-    this.spawnTracer(pkt.x, pkt.y, hx, hy, wid);
     this.spawnMuzzleFlash(pkt.x, pkt.y, pkt.angle, wid);
-    if (wallHit) this.spawnSparks(hx, hy, wallHit.nx, wallHit.ny, 4, '#facc15');
+    this.ejectShellCasing(pkt.x, pkt.y, pkt.angle, wid);
+
+    // Spawn matching real visual projectiles (gl arcing grenades, rpg rockets, flamer puffs, firearms!)
+    const pellets = Math.max(1, def.pellets);
+    for (let i = 0; i < pellets; i++) {
+      const ang = pellets > 1 ? pkt.angle + (Math.random() * 2 - 1) * def.spread : pkt.angle;
+      const proj = Projectile.acquire(-1, 0, pkt.x, pkt.y, ang, def, 0);
+      this.projectiles.push({ proj, isLocal: false });
+    }
 
     const dx = pkt.x - this.localPlayer.x;
+    const dy = pkt.y - this.localPlayer.y;
+    const dist = Math.hypot(dx, dy);
     const pan = clamp(dx / 600, -0.85, 0.85);
-    const vol = clamp(1 - Math.abs(dx) / 1400, 0.15, 0.65);
+    const vol = clamp(1 - dist / 1600, 0.12, 0.65);
     this.deps.audio.shot(wid, vol, pan);
   }
 
@@ -652,18 +859,22 @@ export class BunkerScene {
   }
 
   onRemoteSparDamaged(pkt: BunkerSparDamagedPacket): void {
-    // Check if damage is on another visitor we can visually flash
     const targetVisitor = this.visitors.get(pkt.targetSocketId);
     if (targetVisitor) {
       targetVisitor.stickman.flash = 0.25;
-      if (targetVisitor.floor === this.currentFloor) {
-        const cy = targetVisitor.stickman.y - targetVisitor.stickman.h * 0.6;
-        this.spawnSparks(targetVisitor.stickman.x, cy, pkt.dirX, pkt.dirY, pkt.headshot ? 10 : 6, pkt.headshot ? '#facc15' : '#ef4444');
-      }
+      const cy = targetVisitor.stickman.y - targetVisitor.stickman.h * 0.6;
+      this.spawnSparks(
+        targetVisitor.stickman.x,
+        cy,
+        pkt.dirX,
+        pkt.dirY,
+        pkt.headshot ? 10 : 6,
+        pkt.headshot ? '#facc15' : '#ef4444',
+      );
       return;
     }
 
-    // Otherwise, if this targets the local player (and local sparring is ON)
+    // Incoming friendly-sparring damage on local player (ONLY when local sparring is ON)
     if (!this.sparringEnabled || !this.localPlayer.alive) return;
     if (this.localSocketId && pkt.targetSocketId !== this.localSocketId) return;
 
@@ -726,7 +937,7 @@ export class BunkerScene {
     const dt = clamp(rawDt, 0.001, 0.05);
     this.time += dt;
 
-    // Keep floor solids/range props synced if editor mutated objects
+    // Keep continuous 3-floor world colliders synced if editor mutated objects
     this.syncObjectsIfChanged();
 
     // Update toast TTL
@@ -738,7 +949,7 @@ export class BunkerScene {
       }
     }
 
-    // Handle Escape to close inspect modal (or request exit if nothing open & not editing)
+    // Escape closes inspect modal (or requests exit if not editing)
     if (pressed.has('Escape')) {
       if (this.inspecting) {
         this.closeInspect();
@@ -748,16 +959,20 @@ export class BunkerScene {
     }
 
     const editing = this.editorSnapshot.editing;
-    const floorDef = BUNKER_FLOOR_MAP[this.currentFloor];
+
+    // 1. Update physical moving elevator cabin & carry player cleanly BEFORE player movement
+    this.updateElevator(dt);
+    this.refreshDynamicSolids();
 
     // Respawn countdown if knocked out during friendly sparring
     if (!this.localPlayer.alive) {
       this.localRespawnT = Math.max(0, this.localRespawnT - dt);
       if (this.localRespawnT <= 0) {
+        const respawnFloor: FloorId = this.bunker.unlockedFloors.includes(this.currentFloor) ? this.currentFloor : 1;
         this.localPlayer.alive = true;
         this.localPlayer.hp = this.localPlayer.maxHp;
         this.localPlayer.x = ELEVATOR_SPAWN_X;
-        this.localPlayer.y = floorDef.height;
+        this.localPlayer.y = getFloorDeckWorldY(respawnFloor);
         this.localPlayer.vx = 0;
         this.localPlayer.vy = 0;
         this.localPlayer.flash = 0;
@@ -767,58 +982,60 @@ export class BunkerScene {
       }
     }
 
-    // Update local player movement & controls
     const aimWorld = this.screenToWorld(mouse.x, mouse.y);
+
+    // 2. Local player movement, elevator controls & combat
     if (this.localPlayer.alive) {
-      let consumedJumpForElevator = false;
-
-      // Quick elevator traversal with ArrowUp/ArrowDown or W/S when inside elevator alcove
-      if (!editing && !this.inspecting && this.localPlayer.x <= 156 && this.localPlayer.y > floorDef.height - 210) {
-        const upFloor: FloorId | null = this.currentFloor === -1 ? 1 : this.currentFloor === 1 ? 2 : null;
-        const downFloor: FloorId | null = this.currentFloor === 2 ? 1 : this.currentFloor === 1 ? -1 : null;
-
-        if (
-          upFloor !== null &&
-          (pressed.has('ArrowUp') ||
-            (pressed.has('KeyW') &&
-              this.localPlayer.x <= 138 &&
-              this.localPlayer.grounded &&
-              this.bunker.unlockedFloors.includes(upFloor)))
-        ) {
-          if (this.switchFloor(upFloor)) {
-            consumedJumpForElevator = true;
-          }
-        } else if (
-          downFloor !== null &&
-          this.localPlayer.grounded &&
-          (pressed.has('ArrowDown') || (pressed.has('KeyS') && this.localPlayer.x <= 138))
-        ) {
-          this.switchFloor(downFloor);
-        }
+      // Dedicated inside-cabin elevator keys: Digit1 = Basement (F-1), Digit2 = Main (F+1), Digit3 = Upper (F+2)
+      // NEVER hijacks W/S/ArrowUp/ArrowDown; outside cabin Digit1/2/3 switch weapons normally!
+      const inCabinControl = !editing && !this.inspecting && this.elevator.playerInside;
+      if (inCabinControl) {
+        if (pressed.has('Digit1')) this.requestElevatorFloor(-1);
+        else if (pressed.has('Digit2')) this.requestElevatorFloor(1);
+        else if (pressed.has('Digit3')) this.requestElevatorFloor(2);
       }
 
-      const cmd = this.buildLocalCommand(keys, pressed, mouse, aimWorld, editing || this.inspecting !== null, consumedJumpForElevator);
+      const cmd = this.buildLocalCommand(keys, pressed, mouse, aimWorld, editing || this.inspecting !== null, inCabinControl);
 
-      // Handle weapon slot switching (1/2/3 or scroll wheel)
+      // Handle weapon slot switching (1/2/3 outside cabin, Q toggle, or mouse wheel)
       if (cmd.switchSlot >= 0 && cmd.switchSlot <= 2) {
         this.localPlayer.switchTo(cmd.switchSlot, (ev) => this.handleStickmanEvent(ev));
       }
 
-      // Reload (R) — also allows reloading power weapons in Bunker for endless testing!
+      // Reload (R) — also allows reloading power weapons (`gl`, `rpg`, `flamer`) in Bunker for endless range testing
       if (cmd.reload && !this.localPlayer.weapon.isMelee) {
-        const w = this.localPlayer.weapon;
-        if (!w.reloading && w.ammo < w.def.mag) {
-          if (w.reserve <= 0) w.reserve = Math.max(w.def.mag * 4, 24);
-          w.reloading = true;
-          w.reloadT = Math.max(0.85, w.def.reload || 1.25);
-          this.deps.audio.reload(w.reloadT, w.def.id);
-        }
+        this.startBunkerReload(this.localPlayer.weapon);
       }
 
+      const prevPlayerY = this.localPlayer.y;
+      const prevWasOnRamp = this.wasOnRamp;
       this.wasGroundedBeforeMove = this.localPlayer.grounded;
       this.preMoveVy = this.localPlayer.vy;
 
+      // Exact match movement parity via Stickman.update (run, air control, coyote, jump buffer,
+      // crouch, dodge roll, wall-slide, wall-jump, wall-climb/mantle, ladders, one-way drop-through)
       this.localPlayer.update(cmd, dt, this.collisionMap, (ev) => this.handleStickmanEvent(ev));
+
+      // Smooth sloped stairs & ramps resolution right after Stickman.update
+      this.resolveRamps(prevPlayerY, prevWasOnRamp, dt);
+
+      // Keep local player safely inside moving cabin walls if riding
+      if (this.elevator.playerInside && (this.elevator.moving || this.elevator.doorOpen < 0.7)) {
+        this.localPlayer.x = clamp(this.localPlayer.x, BUNKER_SHAFT_X + 12, SHAFT_RIGHT_X - 14);
+        if (this.localPlayer.y > this.elevator.cabinDeckY) {
+          this.localPlayer.y = this.elevator.cabinDeckY;
+          this.localPlayer.vy = Math.min(0, this.localPlayer.vy);
+          this.localPlayer.grounded = true;
+        }
+      }
+
+      // Update current floor continuously from player's world Y
+      this.currentFloor = getFloorAtWorldY(this.localPlayer.y - 20);
+
+      // Refresh elevator proximity flags after movement
+      this.updateElevatorProximityFlags();
+
+      // Weapons & visual procedural animations (including dodge-roll ghosts & back gear)
       this.localPlayer.updateWeapons(dt, (ev) => this.handleStickmanEvent(ev));
       this.localPlayer.stepVisualAnim(dt);
       const localPose = computePose(this.localPlayer.poseInput());
@@ -838,7 +1055,7 @@ export class BunkerScene {
         },
       );
 
-      // Check bouncy furniture (Beds & Trampolines)
+      // Check bouncy furniture (Beds & Trampolines) across all unlocked floors
       this.checkBouncyProps(cmd.jump);
 
       // Firing (strictly suppressed in Build Mode or while inspecting)
@@ -850,28 +1067,33 @@ export class BunkerScene {
         }
       }
 
-      // [E] Interact
+      // [E] Interact / Call Elevator
       if (!editing && pressed.has('KeyE')) {
         this.triggerInteract();
       }
+    } else {
+      this.updateElevatorProximityFlags();
     }
 
-    // Update interactive hint
+    // 3. Simulate active projectiles (`gl`, `rpg`, `flamer`, firearms)
+    this.updateProjectiles(dt);
+
+    // 4. Update interactive hint
     this.interactHint = editing ? null : this.computeInteractHint();
 
-    // Update shooting-range props (moving rail, wobble springs, popper reset, barrel respawn, bed flex)
+    // 5. Update shooting-range props (moving rail, wobble, popper reset, barrel respawn, flamer burn DoT)
     this.updateRangeProps(dt);
 
-    // Update rolling DPS window
+    // 6. Update rolling DPS window
     this.updateRollingDps();
 
-    // Update remote visitors interpolation & animation
+    // 7. Update remote visitors interpolation & animation
     this.updateRemoteVisitors(dt);
 
-    // Update particles / tracers / floating damage numbers
+    // 8. Update visual FX (tracers, smoke puffs, brass shell casings, sparks, blast rings, floating numbers)
     this.updateFx(dt);
 
-    // Subtle jukebox rhythm synth chime pulse when active
+    // Subtle jukebox rhythm synth pulse when active
     if (this.jukeboxPlaying) {
       this.jukeboxBeatT -= dt;
       if (this.jukeboxBeatT <= 0) {
@@ -880,17 +1102,17 @@ export class BunkerScene {
       }
     }
 
-    // Update follow camera
+    // 9. Update smooth continuous follow camera
     this.updateCamera(dt, aimWorld, editing);
 
-    // Throttled local state network sync (~25 Hz)
+    // 10. Throttled local state network sync (~25 Hz)
     this.stateSyncTimer -= dt;
     if (this.stateSyncTimer <= 0) {
       this.stateSyncTimer = 0.04;
       this.emitLocalStateNow();
     }
 
-    // Throttled HUD snapshot notification (~20 Hz)
+    // 11. Throttled HUD snapshot notification (~20 Hz)
     this.hudEmitTimer -= dt;
     if (this.hudEmitTimer <= 0) {
       this.hudEmitTimer = 0.05;
@@ -912,9 +1134,11 @@ export class BunkerScene {
     ctx.save();
     this.camera.apply(ctx);
 
+    // Include ALL visitors across all unlocked floors in the continuous 3-floor stack
+    const unlockedSet = new Set<FloorId>(this.bunker.unlockedFloors);
     const characters: BunkerRenderCharacter[] = [];
     for (const rv of this.visitors.values()) {
-      if (rv.floor !== this.currentFloor) continue;
+      if (!unlockedSet.has(rv.floor)) continue;
       characters.push({
         stickman: rv.stickman,
         isLocal: false,
@@ -929,25 +1153,43 @@ export class BunkerScene {
       isOwner: this.isOwner,
     });
 
-    const floorDef = BUNKER_FLOOR_MAP[this.currentFloor];
-    const nearElevator =
-      this.localPlayer.alive &&
-      this.localPlayer.x < ELEVATOR_INTERACT_MAX_X &&
-      this.localPlayer.y > floorDef.height - 210;
+    // Export active projectile visuals cleanly without extra allocations
+    this.projectileVisuals.length = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i].proj;
+      if (!pr.alive) continue;
+      this.projectileVisuals.push({
+        x: pr.x,
+        y: pr.y,
+        px: pr.px,
+        py: pr.py,
+        vx: pr.vx,
+        vy: pr.vy,
+        weaponId: pr.weaponId,
+        age: pr.age,
+        bounces: pr.bounces,
+      });
+    }
 
-    renderBunkerWorld(ctx, {
+    const debugColliders =
+      this.editorSnapshot.editing && this.editorSnapshot.showHitboxes
+        ? this.buildDebugCollidersSnapshot()
+        : undefined;
+
+    const renderState: Phase21RenderState = {
       time: this.time,
       floor: this.currentFloor,
       unlockedFloors: this.bunker.unlockedFloors,
       themeId: this.getActiveThemeId(),
       lightingPreset: this.getActiveLighting(),
       backdropId: this.getActiveBackdrop(),
-      objects: this.getActiveObjectsOnFloor(this.currentFloor),
+      // ALL objects across ALL unlocked floors (floor-local coords converted via getFloorWorldY in renderer)
+      objects: this.getActiveUnlockedObjects(),
       rangeProps: this.rangeProps,
       characters,
       ownerSkin: this.ownerSkin,
       jukeboxPlaying: this.jukeboxPlaying,
-      nearElevator,
+      nearElevator: this.elevator.playerInside || this.elevator.nearShaft,
       tracers: this.tracers,
       muzzleFlashes: this.muzzleFlashes,
       sparks: this.sparks,
@@ -960,7 +1202,17 @@ export class BunkerScene {
       cameraTop: this.camera.top,
       viewW: this.camera.viewW,
       viewH: this.camera.viewH,
-    });
+      // Phase 2.1 continuous world, elevator, real projectiles & hitbox debug fields
+      elevator: { ...this.elevator },
+      projectiles: this.projectileVisuals,
+      smokePuffs: this.smokePuffs,
+      shellCasings: this.shellCasings,
+      ...(debugColliders ? { debugColliders } : {}),
+      worldWidth: BUNKER_WORLD_WIDTH,
+      worldHeight: BUNKER_WORLD_HEIGHT,
+    };
+
+    renderBunkerWorld(ctx, renderState);
 
     ctx.restore();
   }
@@ -978,6 +1230,9 @@ export class BunkerScene {
     }
 
     const w = this.localPlayer.weapon;
+    const reloadProgress =
+      w.reloading && this.activeReloadDur > 0 ? clamp(1 - w.reloadT / this.activeReloadDur, 0, 1) : 0;
+
     return {
       ownerUserId: this.bunker.userId,
       ownerName: this.ownerName,
@@ -986,6 +1241,7 @@ export class BunkerScene {
       isOwner: this.isOwner,
       currentFloor: this.currentFloor,
       unlockedFloors: [...this.bunker.unlockedFloors],
+      elevator: { ...this.elevator },
       visitorCount: 1 + this.visitors.size,
       visitorsOnOtherFloors,
       sparringEnabled: this.sparringEnabled,
@@ -997,6 +1253,7 @@ export class BunkerScene {
       ammo: w.isMelee ? 0 : w.ammo,
       magSize: w.isMelee ? 0 : w.def.mag,
       reloading: w.reloading,
+      reloadProgress,
       rangeStats: { ...this.rangeStats },
       interactHint: this.interactHint ? { ...this.interactHint } : null,
       inspecting: this.inspecting ? { ...this.inspecting } : null,
@@ -1006,7 +1263,111 @@ export class BunkerScene {
   }
 
   // ==========================================================================
-  // INTERNAL HELPERS: INPUT, PHYSICS & PROPS
+  // PHYSICAL ELEVATOR SIMULATION
+  // ==========================================================================
+
+  private isPlayerInsideCabin(cabinDeckY: number): boolean {
+    const p = this.localPlayer;
+    if (!p.alive) return false;
+    return (
+      p.x >= BUNKER_SHAFT_X - 2 &&
+      p.x <= SHAFT_RIGHT_X - 2 &&
+      p.y <= cabinDeckY + 14 &&
+      p.y >= cabinDeckY - BUNKER_CABIN_H + 14
+    );
+  }
+
+  private updateElevator(dt: number): void {
+    // Clamp target floor strictly to unlocked floors
+    if (!this.bunker.unlockedFloors.includes(this.elevator.targetFloor)) {
+      this.elevator.targetFloor = 1;
+    }
+
+    const prevCabinY = this.elevator.cabinDeckY;
+    const wasInside = this.isPlayerInsideCabin(prevCabinY);
+    const targetY = getFloorDeckWorldY(this.elevator.targetFloor);
+    const dist = targetY - this.elevator.cabinDeckY;
+
+    if (Math.abs(dist) > 0.75) {
+      // Smoothly slide doors shut before accelerating cabin
+      if (this.elevator.doorOpen > 0.02) {
+        this.elevator.doorOpen = Math.max(0, this.elevator.doorOpen - ELEVATOR_DOOR_SPEED * dt);
+        this.elevator.moving = false;
+        this.elevatorVelY = 0;
+      } else {
+        this.elevator.doorOpen = 0;
+        this.elevator.moving = true;
+
+        // Ease-in / ease-out speed curve up to 380 px/s
+        const brakingSpeed = Math.sqrt(2 * ELEVATOR_ACCEL * Math.abs(dist)) + 26;
+        const targetVel = Math.sign(dist) * Math.min(ELEVATOR_MAX_SPEED, brakingSpeed);
+        const dv = targetVel - this.elevatorVelY;
+        const maxDv = ELEVATOR_ACCEL * dt;
+        this.elevatorVelY += Math.abs(dv) <= maxDv ? dv : Math.sign(dv) * maxDv;
+
+        const step = this.elevatorVelY * dt;
+        if (Math.abs(step) >= Math.abs(dist) || Math.abs(dist) <= 1.6) {
+          this.elevator.cabinDeckY = targetY;
+          this.elevatorVelY = 0;
+          this.elevator.moving = false;
+          this.elevator.currentFloor = this.elevator.targetFloor;
+          this.deps.audio.broadcastChime();
+          if (wasInside) {
+            this.showToast(`Arrived at ${BUNKER_FLOOR_MAP[this.elevator.currentFloor].name}`, 'info');
+          }
+        } else {
+          this.elevator.cabinDeckY += step;
+          this.elevator.currentFloor = getFloorAtWorldY(this.elevator.cabinDeckY - 40);
+        }
+      }
+    } else {
+      this.elevator.cabinDeckY = targetY;
+      this.elevatorVelY = 0;
+      this.elevator.moving = false;
+      this.elevator.currentFloor = this.elevator.targetFloor;
+      this.elevator.doorOpen = Math.min(1, this.elevator.doorOpen + ELEVATOR_DOOR_SPEED * dt);
+    }
+
+    const deltaCabinY = this.elevator.cabinDeckY - prevCabinY;
+
+    // Carry player vertically with cabin with zero jitter
+    if (wasInside && deltaCabinY !== 0) {
+      this.localPlayer.y += deltaCabinY;
+      // Keep grounded player cleanly flush on the cabin floor when descending
+      if (this.localPlayer.grounded && deltaCabinY > 0 && Math.abs(this.localPlayer.y - this.elevator.cabinDeckY) < 12) {
+        this.localPlayer.y = this.elevator.cabinDeckY;
+        this.localPlayer.vy = Math.max(0, this.localPlayer.vy);
+      }
+      // Prevent clipping cabin ceiling when ascending quickly
+      const minY = this.elevator.cabinDeckY - BUNKER_CABIN_H + 12 + this.localPlayer.h;
+      if (this.localPlayer.y < minY) {
+        this.localPlayer.y = minY;
+        this.localPlayer.vy = Math.max(0, this.localPlayer.vy);
+      }
+    }
+
+    this.updateElevatorProximityFlags();
+  }
+
+  private updateElevatorProximityFlags(): void {
+    const p = this.localPlayer;
+    const inside = this.isPlayerInsideCabin(this.elevator.cabinDeckY);
+    const nearShaft = p.alive && !inside && p.x <= ELEVATOR_NEAR_MAX_X;
+    const playerFloor = getFloorAtWorldY(p.y - 20);
+    const playerDeckY = getFloorDeckWorldY(playerFloor);
+    const dockedHere =
+      !this.elevator.moving &&
+      this.elevator.targetFloor === playerFloor &&
+      Math.abs(this.elevator.cabinDeckY - playerDeckY) < 2 &&
+      this.elevator.doorOpen >= 0.7;
+
+    this.elevator.playerInside = inside;
+    this.elevator.nearShaft = nearShaft;
+    this.elevator.canCall = nearShaft && !dockedHere && this.bunker.unlockedFloors.includes(playerFloor);
+  }
+
+  // ==========================================================================
+  // INPUT, MOVEMENT PARITY & SMOOTH SLOPED RAMPS
   // ==========================================================================
 
   private buildLocalCommand(
@@ -1015,17 +1376,17 @@ export class BunkerScene {
     mouse: BunkerMouseInput,
     aimWorld: { x: number; y: number },
     suppressCombat: boolean,
-    consumedJumpForElevator: boolean,
+    suppressDigitSlotsForElevator: boolean,
   ): PlayerCommand {
     const cmd = emptyCommand();
     const left = keys.has('KeyA') || keys.has('ArrowLeft');
     const right = keys.has('KeyD') || keys.has('ArrowRight');
     cmd.moveX = (right ? 1 : 0) - (left ? 1 : 0);
     cmd.up = keys.has('KeyW') || keys.has('ArrowUp');
-    cmd.down = keys.has('KeyS') || keys.has('ArrowDown');
+    cmd.down = keys.has('KeyS') || keys.has('ArrowDown') || keys.has('ControlLeft');
 
-    const downEdge = pressed.has('KeyS') || pressed.has('ArrowDown');
-    if (downEdge) {
+    // Double-tap S / Down Arrow drops through one-way platforms (alongside classic S + Space in Stickman.update)
+    if (pressed.has('KeyS') || pressed.has('ArrowDown')) {
       if (this.time - this.lastDownTapAt <= 0.28) {
         cmd.dropDown = true;
         this.lastDownTapAt = -99;
@@ -1034,11 +1395,10 @@ export class BunkerScene {
       }
     }
 
-    const spaceEdge = pressed.has('Space');
-    const upEdge = pressed.has('KeyW') || pressed.has('ArrowUp');
-    cmd.jump = !consumedJumpForElevator && (spaceEdge || upEdge);
-    cmd.upPressed = !consumedJumpForElevator && upEdge;
-    cmd.jumpHeld = keys.has('Space') || keys.has('KeyW') || keys.has('ArrowUp');
+    // Match Input.ts parity: Space jumps / wall-jumps / double-jumps; W climbs ladders & walls without jumping off
+    cmd.jump = pressed.has('Space');
+    cmd.upPressed = false;
+    cmd.jumpHeld = keys.has('Space');
     cmd.spaceHeld = keys.has('Space');
     cmd.roll = pressed.has('ShiftLeft') || pressed.has('ShiftRight');
 
@@ -1049,29 +1409,104 @@ export class BunkerScene {
       cmd.fire = mouse.down;
       cmd.firePressed = mouse.pressed;
       cmd.reload = pressed.has('KeyR');
-      if (pressed.has('Digit1')) cmd.switchSlot = 0;
-      else if (pressed.has('Digit2')) cmd.switchSlot = 1;
-      else if (pressed.has('Digit3')) cmd.switchSlot = 2;
-      else if (mouse.wheel !== 0) {
-        const cur = this.localPlayer.slot <= 2 ? this.localPlayer.slot : 0;
-        cmd.switchSlot = (cur + (mouse.wheel > 0 ? 1 : 2)) % 3;
+
+      if (!suppressDigitSlotsForElevator) {
+        if (pressed.has('Digit1')) cmd.switchSlot = 0;
+        else if (pressed.has('Digit2')) cmd.switchSlot = 1;
+        else if (pressed.has('Digit3')) cmd.switchSlot = 2;
+      }
+      if (cmd.switchSlot < 0) {
+        if (pressed.has('KeyQ')) {
+          cmd.switchSlot = this.localPlayer.slot === 0 ? 1 : 0;
+        } else if (mouse.wheel !== 0) {
+          const cur = this.localPlayer.slot <= 2 ? this.localPlayer.slot : 0;
+          cmd.switchSlot = (cur + (mouse.wheel > 0 ? 1 : 2)) % 3;
+        }
       }
     }
 
     return cmd;
   }
 
+  private resolveRamps(prevY: number, prevWasOnRamp: boolean, dt: number): void {
+    const p = this.localPlayer;
+    this.wasOnRamp = false;
+
+    if (!p.alive || this.ramps.length === 0) return;
+    if (p.onLadder || p.onWall !== 0) return;
+    // Allow clean jump launch and intentional drop-through
+    if (p.vy < -50 || p.dropT > 0) return;
+
+    let bestRamp: BunkerRampRuntime | null = null;
+    let bestSurfaceY = Infinity;
+
+    for (let i = 0; i < this.ramps.length; i++) {
+      const r = this.ramps[i];
+      if (p.x < r.x - 6 || p.x > r.x + r.w + 6) continue;
+      const frac = clamp((p.x - r.x) / Math.max(1, r.w), 0, 1);
+      const surfaceY = r.kind === 'ramp_lr' ? r.y + r.h - frac * r.h : r.y + frac * r.h;
+
+      // Step-up / landing check: player feet were near or above the slope surface and crossed onto it
+      const stepUpTol = prevWasOnRamp ? 24 : 18;
+      const stickDownTol = prevWasOnRamp ? 20 : 4;
+      const wasAboveOrNear = prevY <= surfaceY + stepUpTol;
+      const nowAtOrPast = p.y >= surfaceY - stickDownTol && p.y <= surfaceY + stepUpTol + 8;
+
+      if (wasAboveOrNear && nowAtOrPast && surfaceY < bestSurfaceY) {
+        bestSurfaceY = surfaceY;
+        bestRamp = r;
+      }
+    }
+
+    if (!bestRamp) return;
+
+    const wasGrounded = this.wasGroundedBeforeMove || prevWasOnRamp;
+    const fallSpeed = this.preMoveVy;
+
+    p.y = bestSurfaceY;
+    p.vy = 0;
+    p.grounded = true;
+    p.ground = null;
+    p.coyote = 0.09;
+    p.jumpsUsed = 0;
+    p.wallDetachT = 0;
+    this.wasOnRamp = true;
+
+    if (!wasGrounded && fallSpeed > 340) {
+      this.handleStickmanEvent({ type: 'land', id: p.id, speed: fallSpeed });
+    }
+    if (!p.crouching && !p.rolling && !this.wasGroundedBeforeMove) {
+      p.runPhase += Math.abs(p.vx) * dt * 0.052;
+    }
+  }
+
   private handleStickmanEvent(ev: GameEvent): void {
+    const p = this.localPlayer;
     switch (ev.type) {
       case 'jump':
         this.deps.audio.whoosh(ev.double ? 0.28 : 0.2, 0);
+        this.spawnSmokePuff(p.x, p.y - 3, rand(-35, 35), rand(-20, -5), ev.double ? 9 : 7, 0.28, 'rgba(226,232,240,0.42)');
+        this.spawnSparks(p.x, p.y - 2, 0, -1, ev.double ? 6 : 4, ev.double ? '#bae6fd' : '#cbd5e1');
         break;
       case 'roll':
         this.deps.audio.whoosh(0.32, 0);
+        this.spawnSmokePuff(p.x - p.rollDir * 8, p.y - 4, -p.rollDir * 60, -18, 10, 0.34, 'rgba(203,213,225,0.48)');
+        this.spawnSparks(p.x - p.rollDir * 6, p.y - 3, -p.rollDir, -0.35, 7, '#cbd5e1');
         break;
-      case 'land':
-        this.deps.audio.thud(clamp(ev.speed / 1100, 0.12, 0.45), 0);
+      case 'wallpush':
+        this.deps.audio.thud(ev.jump ? 0.26 : 0.16, 0);
+        this.spawnSparks(p.x + ev.wallDir * 10, p.y - 26, -ev.wallDir, -0.3, ev.jump ? 8 : 5, '#e2e8f0');
+        this.spawnSmokePuff(p.x + ev.wallDir * 9, p.y - 24, -ev.wallDir * 35, -14, 8, 0.3, 'rgba(226,232,240,0.45)');
         break;
+      case 'land': {
+        const intensity = clamp(ev.speed / 1100, 0.12, 0.45);
+        this.deps.audio.thud(intensity, 0);
+        const count = ev.speed > 680 ? 8 : 4;
+        this.spawnSparks(p.x, p.y - 2, 0, -1, count, '#cbd5e1');
+        this.spawnSmokePuff(p.x - 6, p.y - 3, -45, -12, 8, 0.32, 'rgba(203,213,225,0.42)');
+        this.spawnSmokePuff(p.x + 6, p.y - 3, 45, -12, 8, 0.32, 'rgba(203,213,225,0.42)');
+        break;
+      }
       case 'reload':
         this.deps.audio.ui();
         break;
@@ -1083,7 +1518,7 @@ export class BunkerScene {
 
   private checkBouncyProps(jumpPressed: boolean): void {
     const p = this.localPlayer;
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+    const objs = this.getActiveUnlockedObjects();
 
     for (const obj of objs) {
       const item = BUNKER_CATALOG_MAP[obj.itemId];
@@ -1093,12 +1528,13 @@ export class BunkerScene {
       const prop = this.rangeProps.get(obj.uid);
       if (prop && prop.bounceCd > 0) continue;
 
+      const objWorldY = getFloorWorldY(obj.floor) + obj.y;
       const inX = p.x >= obj.x - 4 && p.x <= obj.x + obj.width + 4;
       if (!inX) continue;
 
       if (item.interactionKind === 'bounce_high') {
-        // High kinetic trampoline bounce (vy = -940) on landing OR stepping onto pad
-        const onPadY = p.y >= obj.y + 4 && p.y <= obj.y + obj.height + 6;
+        const padTop = objWorldY + obj.height - 24;
+        const onPadY = p.y >= padTop && p.y <= objWorldY + obj.height + 6;
         if (onPadY && p.vy >= -20) {
           p.vy = -940;
           p.grounded = false;
@@ -1109,13 +1545,12 @@ export class BunkerScene {
             prop.bounceFlex = 1.0;
             prop.bounceCd = 0.14;
           }
-          this.spawnSparks(p.x, obj.y + 12, 0, -1, 10, '#22d3ee');
+          this.spawnSparks(p.x, padTop + 4, 0, -1, 10, '#22d3ee');
           this.deps.audio.whoosh(0.55, 0);
           this.deps.audio.ui();
           return;
         }
       } else if (item.interactionKind === 'bounce_soft') {
-        // Soft mattress bounce when landing from a jump OR pressing jump while standing on the bed
         const landedOnBed =
           p.grounded &&
           p.ground !== null &&
@@ -1137,6 +1572,23 @@ export class BunkerScene {
         }
       }
     }
+  }
+
+  private startBunkerReload(w: WeaponState): void {
+    if (w.isMelee || w.reloading || w.ammo >= w.def.mag) return;
+    if (w.reserve <= 0) w.reserve = Math.max(w.def.mag * 4, 24);
+    const dur =
+      w.def.reload > 0
+        ? w.def.reload
+        : w.def.id === 'rpg'
+          ? 1.65
+          : w.def.id === 'gl'
+            ? 1.45
+            : 1.35;
+    this.activeReloadDur = dur;
+    w.reloading = true;
+    w.reloadT = dur;
+    this.deps.audio.reload(dur, w.def.id);
   }
 
   private equipBunkerWeapon(wid: WeaponId): void {
@@ -1238,7 +1690,7 @@ export class BunkerScene {
     const p = this.localPlayer;
     if (!p.alive) return null;
     const pc = p.center();
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+    const objs = this.getActiveUnlockedObjects();
 
     let bestHint: BunkerInteractHint | null = null;
     let bestDistSq = Infinity;
@@ -1249,6 +1701,7 @@ export class BunkerScene {
       if (
         item.interactionKind === 'bounce_soft' ||
         item.interactionKind === 'bounce_high' ||
+        item.interactionKind === 'ladder' ||
         item.interactionKind === 'target_static' ||
         item.interactionKind === 'target_moving' ||
         item.interactionKind === 'dps_dummy' ||
@@ -1258,25 +1711,25 @@ export class BunkerScene {
         continue;
       }
 
-      // Expanded AABB reach test
+      const objWorldY = getFloorWorldY(obj.floor) + obj.y;
       const pad = 34;
       if (
         pc.x < obj.x - pad ||
         pc.x > obj.x + obj.width + pad ||
-        pc.y < obj.y - pad ||
-        pc.y > obj.y + obj.height + pad
+        pc.y < objWorldY - pad ||
+        pc.y > objWorldY + obj.height + pad
       ) {
         continue;
       }
 
       const ox = obj.x + obj.width / 2;
-      const oy = obj.y + obj.height / 2;
+      const oy = objWorldY + obj.height / 2;
       const dSq = (pc.x - ox) * (pc.x - ox) + (pc.y - oy) * (pc.y - oy);
       if (dSq >= bestDistSq) continue;
       bestDistSq = dSq;
 
       const worldX = ox;
-      const worldY = obj.y;
+      const worldY = objWorldY;
 
       if (item.category === 'weapon_rack' && item.weaponId) {
         bestHint = {
@@ -1322,7 +1775,10 @@ export class BunkerScene {
       } else {
         bestHint = {
           kind: 'inspect',
-          label: item.category === 'trophy' || item.category === 'sculpture' ? `Inspect ${item.name}` : `Use ${item.name}`,
+          label:
+            item.category === 'trophy' || item.category === 'sculpture'
+              ? `Inspect ${item.name}`
+              : `Use ${item.name}`,
           sublabel: item.unlockBy ? 'View Earned Condition' : undefined,
           worldX,
           worldY,
@@ -1334,40 +1790,27 @@ export class BunkerScene {
 
     if (bestHint) return bestHint;
 
-    // Elevator shaft proximity prompt
-    const fd = BUNKER_FLOOR_MAP[this.currentFloor];
-    if (p.x < ELEVATOR_INTERACT_MAX_X && p.y > fd.height - 210) {
-      const upFloor: FloorId | null = this.currentFloor === -1 ? 1 : this.currentFloor === 1 ? 2 : null;
-      const downFloor: FloorId | null = this.currentFloor === 2 ? 1 : this.currentFloor === 1 ? -1 : null;
-      const upUnlocked = upFloor !== null && this.bunker.unlockedFloors.includes(upFloor);
-      const downUnlocked = downFloor !== null && this.bunker.unlockedFloors.includes(downFloor);
-
-      if (upUnlocked && upFloor !== null) {
-        return {
-          kind: 'elevator_up',
-          label: `Go to ${BUNKER_FLOOR_MAP[upFloor].name}`,
-          sublabel: downUnlocked && downFloor !== null ? `W/E Up • S Down (${BUNKER_FLOOR_MAP[downFloor].name})` : 'Press E or W',
-          worldX: 90,
-          worldY: fd.height - 196,
-          targetFloor: upFloor,
-        };
-      }
-      if (downUnlocked && downFloor !== null) {
-        return {
-          kind: 'elevator_down',
-          label: `Go to ${BUNKER_FLOOR_MAP[downFloor].name}`,
-          sublabel: 'Press E or S',
-          worldX: 90,
-          worldY: fd.height - 196,
-          targetFloor: downFloor,
-        };
-      }
+    // Physical elevator shaft & cabin prompts
+    if (this.elevator.playerInside && !this.elevator.moving) {
       return {
-        kind: 'elevator_up',
-        label: 'Elevator (Floors Locked)',
-        sublabel: 'Unlock Upper / Basement in Bunker Menu',
-        worldX: 90,
-        worldY: fd.height - 196,
+        kind: 'elevator_panel',
+        label: 'Elevator Panel',
+        sublabel: '1 Basement • 2 Main • 3 Upper',
+        worldX: BUNKER_SHAFT_X + BUNKER_SHAFT_W * 0.5,
+        worldY: this.elevator.cabinDeckY - BUNKER_CABIN_H - 12,
+      };
+    }
+
+    if (this.elevator.nearShaft && this.elevator.canCall) {
+      const pFloor = getFloorAtWorldY(p.y - 20);
+      const pDeckY = getFloorDeckWorldY(pFloor);
+      return {
+        kind: 'elevator_call',
+        label: 'Call Elevator',
+        sublabel: 'Press E to summon lift',
+        worldX: SHAFT_RIGHT_X + 22,
+        worldY: pDeckY - 114,
+        targetFloor: pFloor,
       };
     }
 
@@ -1375,7 +1818,7 @@ export class BunkerScene {
   }
 
   // ==========================================================================
-  // WEAPON FIRING, SHOOTING RANGE & FRIENDLY SPARRING BALLISTICS
+  // REAL MATCH WEAPONS, PROJECTILES (`gl`, `rpg`, `flamer`, FIREARMS) & RANGE
   // ==========================================================================
 
   private fireLocalWeapon(): void {
@@ -1392,48 +1835,59 @@ export class BunkerScene {
     }
 
     if (w.ammo <= 0) {
-      if (w.reserve <= 0) w.reserve = Math.max(def.mag * 4, 24);
-      w.reloading = true;
-      w.reloadT = Math.max(0.85, def.reload || 1.25);
       this.deps.audio.dry();
-      this.deps.audio.reload(w.reloadT, def.id);
+      this.startBunkerReload(w);
       return;
     }
 
     w.ammo = Math.max(0, w.ammo - 1);
     w.cooldown = def.interval;
-    p.recoil = Math.min(1.2, p.recoil + 0.55);
-    p.bloom = Math.min(def.maxBloom, p.bloom + def.bloom);
+    const recoilScale = computeShotRecoil(p);
+    p.recoil = Math.min(1.2, p.recoil + 0.55 * recoilScale);
+    const spread = computeWeaponSpread(p);
+    p.bloom = Math.min(def.maxBloom, p.bloom + computeShotBloomStep(p));
 
     const muzzle = p.muzzle();
     const baseAngle = p.aim;
     this.deps.audio.shot(def.id, 0.72, 0);
-    this.camera.kick(-Math.cos(baseAngle), -Math.sin(baseAngle), def.shake * 4.2);
+    this.camera.kick(-Math.cos(baseAngle), -Math.sin(baseAngle), def.shake * 4.2 * recoilScale);
     this.spawnMuzzleFlash(muzzle.x, muzzle.y, baseAngle, def.id);
+    this.ejectShellCasing(p.shoulder().x + Math.cos(baseAngle) * (def.grip + 4), p.shoulder().y + Math.sin(baseAngle) * (def.grip + 4), baseAngle, def.id);
+
+    // Subtle backblast puff when firing RPG or GL
+    if (def.id === 'rpg') {
+      this.spawnSmokePuff(
+        muzzle.x - Math.cos(baseAngle) * 38,
+        muzzle.y - Math.sin(baseAngle) * 38,
+        -Math.cos(baseAngle) * 120,
+        -Math.sin(baseAngle) * 120 - 20,
+        14,
+        0.55,
+        'rgba(226,232,240,0.65)',
+      );
+    } else if (def.id === 'gl') {
+      this.spawnSmokePuff(muzzle.x, muzzle.y, Math.cos(baseAngle) * 40, Math.sin(baseAngle) * 40 - 15, 9, 0.35, 'rgba(203,213,225,0.55)');
+    }
 
     this.deps.onLocalShot?.({
       socketId: this.localSocketId ?? '',
       floor: this.currentFloor,
-      x: muzzle.x,
-      y: muzzle.y,
-      angle: baseAngle,
+      x: Math.round(muzzle.x * 10) / 10,
+      y: Math.round(muzzle.y * 10) / 10,
+      angle: Number(baseAngle.toFixed(4)),
       weaponId: def.id,
     });
 
-    const spread = def.spread + p.bloom;
     const pellets = Math.max(1, def.pellets);
-
     for (let i = 0; i < pellets; i++) {
       const ang = baseAngle + (Math.random() * 2 - 1) * spread;
-      this.traceBunkerBullet(muzzle.x, muzzle.y, ang, def.id);
+      const proj = Projectile.acquire(p.id, p.team, muzzle.x, muzzle.y, ang, def, 0);
+      this.projectiles.push({ proj, isLocal: true });
     }
 
     // Auto-reload when magazine hits 0
     if (w.ammo <= 0) {
-      if (w.reserve <= 0) w.reserve = Math.max(def.mag * 4, 24);
-      w.reloading = true;
-      w.reloadT = Math.max(0.85, def.reload || 1.25);
-      this.deps.audio.reload(w.reloadT, def.id);
+      this.startBunkerReload(w);
     }
   }
 
@@ -1442,22 +1896,20 @@ export class BunkerScene {
     const reachX = p.x + Math.cos(p.aim) * 44;
     const reachY = p.y - p.h * 0.55 + Math.sin(p.aim) * 44;
 
-    // Check shooting-range targets within melee arc
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+    const objs = this.getActiveUnlockedObjects();
     for (const obj of objs) {
       const hitInfo = this.getRangePropHitbox(obj);
       if (!hitInfo) continue;
       const cx = hitInfo.body.x + hitInfo.body.w * 0.5;
       const cy = hitInfo.body.y + hitInfo.body.h * 0.5;
       if (Math.hypot(cx - reachX, cy - reachY) <= 58) {
-        this.applyRangePropHit(obj, damage, false, cx, cy, Math.cos(p.aim), Math.sin(p.aim));
+        this.applyRangePropHit(obj, damage, false, cx, cy, Math.cos(p.aim), Math.sin(p.aim), weaponId);
       }
     }
 
-    // Check friendly sparring targets within melee arc
     if (this.sparringEnabled) {
       for (const rv of this.visitors.values()) {
-        if (rv.floor !== this.currentFloor || !rv.sparring || !rv.stickman.alive) continue;
+        if (!rv.sparring || !rv.stickman.alive) continue;
         const c = rv.stickman.center();
         if (Math.hypot(c.x - reachX, c.y - reachY) <= 52) {
           this.applySparHitOnRemote(rv, damage, weaponId, false, c.x, c.y, Math.cos(p.aim), Math.sin(p.aim));
@@ -1466,147 +1918,348 @@ export class BunkerScene {
     }
   }
 
-  private traceBunkerBullet(x0: number, y0: number, angle: number, weaponId: WeaponId): void {
-    const def = WEAPONS[weaponId];
-    const dirX = Math.cos(angle);
-    const dirY = Math.sin(angle);
-    const maxDist = Math.min(def.range, 1650);
-    const x1 = x0 + dirX * maxDist;
-    const y1 = y0 + dirY * maxDist;
+  private updateProjectiles(dt: number): void {
+    const objs = this.getActiveUnlockedObjects();
 
-    const wallHit = raycast(this.bulletSolids, x0, y0, x1, y1);
-    let bestT = wallHit ? wallHit.t : 1;
-    let hitX = wallHit ? wallHit.x : x1;
-    let hitY = wallHit ? wallHit.y : y1;
-    let hitNx = wallHit ? wallHit.nx : -dirX;
-    let hitNy = wallHit ? wallHit.ny : -dirY;
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const entry = this.projectiles[i];
+      const pr = entry.proj;
+      if (!pr.alive) {
+        Projectile.release(pr);
+        this.projectiles.splice(i, 1);
+        continue;
+      }
 
-    let hitProp: { obj: BunkerPlacedObject; bullseye: boolean } | null = null;
-    let hitVisitor: { rv: RemoteVisitorRuntime; headshot: boolean } | null = null;
+      pr.age += dt;
+      const isGl = pr.weaponId === 'gl';
+      const isRpg = pr.weaponId === 'rpg';
+      const isFlamer = pr.weaponId === 'flamer';
 
-    // 1. Test shootable range props on current floor
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
-    for (const obj of objs) {
-      const box = this.getRangePropHitbox(obj);
-      if (!box) continue;
+      // Match gravity / lift / fuse behavior
+      if (isGl) {
+        pr.vy += GL_GRAVITY * dt;
+        pr.trailT -= dt;
+        if (pr.trailT <= 0) {
+          pr.trailT = 0.032;
+          this.spawnSmokePuff(pr.x, pr.y, rand(-14, 14), rand(-18, -4), 5.5, 0.32, 'rgba(203,213,225,0.45)');
+        }
+        if (pr.age >= GL_FUSE_SEC) {
+          this.detonateBunkerExplosive(pr.x, pr.y, 'gl', entry.isLocal);
+          Projectile.release(pr);
+          this.projectiles.splice(i, 1);
+          continue;
+        }
+      } else if (isRpg) {
+        pr.trailT -= dt;
+        if (pr.trailT <= 0) {
+          pr.trailT = 0.016;
+          this.spawnSmokePuff(
+            pr.x - pr.vx * 0.008,
+            pr.y - pr.vy * 0.008,
+            rand(-24, 24),
+            rand(-30, -6),
+            rand(6.5, 10.5),
+            0.48,
+            'rgba(226,232,240,0.58)',
+          );
+          this.spawnSparks(pr.x, pr.y, -pr.vx / (pr.speed || 1), -pr.vy / (pr.speed || 1), 1, '#fb923c');
+        }
+      } else if (isFlamer) {
+        pr.vy -= FLAMER_LIFT_ACCEL * dt;
+        pr.vx *= Math.max(0.5, 1 - dt * 1.45);
+        pr.trailT -= dt;
+        if (pr.trailT <= 0) {
+          pr.trailT = 0.038;
+          this.spawnSmokePuff(
+            pr.x,
+            pr.y,
+            pr.vx * 0.12 + rand(-18, 18),
+            -42 + rand(-18, 6),
+            rand(7, 13),
+            0.34,
+            pr.age < 0.14 ? 'rgba(251,146,60,0.55)' : 'rgba(148,163,184,0.32)',
+          );
+        }
+      }
 
-      if (box.bullseye) {
-        const bt = segCircle(x0, y0, x1, y1, box.bullseye.x, box.bullseye.y, box.bullseye.r);
-        if (bt >= 0 && bt < bestT) {
-          bestT = bt;
-          hitX = x0 + (x1 - x0) * bt;
-          hitY = y0 + (y1 - y0) * bt;
-          hitProp = { obj, bullseye: true };
+      const rem = pr.def.range - pr.traveled;
+      if (rem <= 0) {
+        if (isRpg) {
+          this.detonateBunkerExplosive(pr.x, pr.y, 'rpg', entry.isLocal);
+        }
+        Projectile.release(pr);
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+
+      const x0 = pr.x;
+      const y0 = pr.y;
+      const dx = pr.vx * dt;
+      const dy = pr.vy * dt;
+      const rawLen = Math.hypot(dx, dy);
+      const cap = rawLen > rem && rawLen > 0 ? rem / rawLen : 1;
+      const x1 = x0 + dx * cap;
+      const y1 = y0 + dy * cap;
+
+      const wall = raycast(this.bulletSolids, x0, y0, x1, y1);
+      let bestT = wall ? wall.t : 1;
+      let hitProp: { obj: BunkerPlacedObject; headshot: boolean } | null = null;
+      let hitVisitor: { rv: RemoteVisitorRuntime; headshot: boolean } | null = null;
+
+      // 1. Test shootable range props across all unlocked floors
+      for (let j = 0; j < objs.length; j++) {
+        const obj = objs[j];
+        if (isFlamer && entry.hitUids?.has(obj.uid)) continue;
+        const box = this.getRangePropHitbox(obj);
+        if (!box) continue;
+
+        if (box.headCircle && !isFlamer && !isGl && !isRpg) {
+          const ht = segCircle(x0, y0, x1, y1, box.headCircle.x, box.headCircle.y, box.headCircle.r);
+          if (ht >= 0 && ht < bestT) {
+            bestT = ht;
+            hitProp = { obj, headshot: true };
+            hitVisitor = null;
+          }
+        }
+
+        const bodyRect = isFlamer
+          ? { x: box.body.x - 10, y: box.body.y - 8, w: box.body.w + 20, h: box.body.h + 16 }
+          : box.body;
+        const bh = segRect(x0, y0, x1, y1, bodyRect);
+        if (bh && bh.t < bestT) {
+          bestT = bh.t;
+          hitProp = { obj, headshot: false };
           hitVisitor = null;
         }
       }
 
-      const bodyHit = segRect(x0, y0, x1, y1, box.body);
-      if (bodyHit && bodyHit.t < bestT) {
-        bestT = bodyHit.t;
-        hitX = bodyHit.x;
-        hitY = bodyHit.y;
-        hitNx = bodyHit.nx;
-        hitNy = bodyHit.ny;
-        hitProp = { obj, bullseye: false };
-        hitVisitor = null;
-      }
-    }
+      // 2. Test friendly sparring visitors (ONLY local shots & BOTH have sparring === true)
+      if (entry.isLocal && this.sparringEnabled) {
+        for (const rv of this.visitors.values()) {
+          if (!rv.sparring || !rv.stickman.alive) continue;
+          if (isFlamer && entry.hitSocketIds?.has(rv.info.socketId)) continue;
 
-    // 2. Test friendly sparring visitors on current floor (ONLY when BOTH have sparring === true)
-    if (this.sparringEnabled) {
-      for (const rv of this.visitors.values()) {
-        if (rv.floor !== this.currentFloor || !rv.sparring || !rv.stickman.alive) continue;
-        const head = rv.stickman.head();
-        if (head) {
-          const ht = segCircle(x0, y0, x1, y1, head.x, head.y, head.r + 1.5);
-          if (ht >= 0 && ht < bestT) {
-            bestT = ht;
-            hitX = x0 + (x1 - x0) * ht;
-            hitY = y0 + (y1 - y0) * ht;
-            hitVisitor = { rv, headshot: true };
+          const head = rv.stickman.head();
+          if (head && !isFlamer && !isGl && !isRpg) {
+            const ht = segCircle(x0, y0, x1, y1, head.x, head.y, head.r + 1.5);
+            if (ht >= 0 && ht < bestT) {
+              bestT = ht;
+              hitVisitor = { rv, headshot: true };
+              hitProp = null;
+            }
+          }
+          const rawBody = rv.stickman.bodyHit();
+          const bodyRect = isFlamer
+            ? { x: rawBody.x - 10, y: rawBody.y - 8, w: rawBody.w + 20, h: rawBody.h + 14 }
+            : rawBody;
+          const bHit = segRect(x0, y0, x1, y1, bodyRect);
+          if (bHit && bHit.t < bestT) {
+            bestT = bHit.t;
+            hitVisitor = { rv, headshot: false };
             hitProp = null;
           }
         }
-        const bHit = segRect(x0, y0, x1, y1, rv.stickman.bodyHit());
-        if (bHit && bHit.t < bestT) {
-          bestT = bHit.t;
-          hitX = bHit.x;
-          hitY = bHit.y;
-          hitVisitor = { rv, headshot: false };
-          hitProp = null;
+      }
+
+      const hx = x0 + (x1 - x0) * bestT;
+      const hy = y0 + (y1 - y0) * bestT;
+      const segLen = rawLen * cap;
+      pr.traveled += segLen * bestT;
+      const sp = pr.speed || 1;
+      const dirX = pr.vx / sp;
+      const dirY = pr.vy / sp;
+
+      // Crisp firearm tracers along traveled segment
+      if (!isGl && !isRpg && !isFlamer) {
+        this.spawnTracer(x0, y0, hx, hy, pr.weaponId);
+      }
+
+      if (hitVisitor) {
+        if (isGl || isRpg) {
+          this.detonateBunkerExplosive(hx, hy, isRpg ? 'rpg' : 'gl', entry.isLocal);
+          pr.alive = false;
+        } else if (isFlamer) {
+          if (!entry.hitSocketIds) entry.hitSocketIds = new Set();
+          entry.hitSocketIds.add(hitVisitor.rv.info.socketId);
+          this.applySparHitOnRemote(
+            hitVisitor.rv,
+            Math.round(pr.damage()),
+            'flamer',
+            false,
+            hx,
+            hy,
+            dirX,
+            dirY,
+          );
+          pr.px = x0;
+          pr.py = y0;
+          pr.x = x1;
+          pr.y = y1;
+          if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
+        } else {
+          const dmg = Math.round(pr.damage() * (hitVisitor.headshot ? pr.def.headMult : 1));
+          this.applySparHitOnRemote(
+            hitVisitor.rv,
+            dmg,
+            pr.weaponId,
+            hitVisitor.headshot,
+            hx,
+            hy,
+            dirX,
+            dirY,
+          );
+          pr.alive = false;
         }
+      } else if (hitProp) {
+        if (isGl || isRpg) {
+          this.detonateBunkerExplosive(hx, hy, isRpg ? 'rpg' : 'gl', entry.isLocal);
+          pr.alive = false;
+        } else if (isFlamer) {
+          if (!entry.hitUids) entry.hitUids = new Set();
+          entry.hitUids.add(hitProp.obj.uid);
+          if (entry.isLocal) {
+            this.applyRangePropHit(hitProp.obj, Math.round(pr.damage()), false, hx, hy, dirX, dirY, 'flamer');
+            this.igniteRangeProp(hitProp.obj.uid);
+          } else {
+            this.spawnSparks(hx, hy, -dirX, -dirY, 4, '#fb923c');
+          }
+          pr.px = x0;
+          pr.py = y0;
+          pr.x = x1;
+          pr.y = y1;
+          if (cap < 1 || pr.traveled >= pr.def.range) pr.alive = false;
+        } else {
+          if (entry.isLocal) {
+            const dmg = Math.round(pr.damage() * (hitProp.headshot ? pr.def.headMult : 1));
+            this.applyRangePropHit(hitProp.obj, dmg, hitProp.headshot, hx, hy, dirX, dirY, pr.weaponId);
+          } else {
+            this.spawnSparks(hx, hy, -dirX, -dirY, 5, '#facc15');
+          }
+          pr.alive = false;
+        }
+      } else if (wall) {
+        if (isGl) {
+          if (pr.bounces < GL_MAX_BOUNCES) {
+            pr.bounces += 1;
+            const dot = pr.vx * wall.nx + pr.vy * wall.ny;
+            pr.vx = (pr.vx - 2 * dot * wall.nx) * GL_BOUNCE_RESTITUTION;
+            pr.vy = (pr.vy - 2 * dot * wall.ny) * GL_BOUNCE_RESTITUTION;
+            pr.x = hx + wall.nx * 3.5;
+            pr.y = hy + wall.ny * 3.5;
+            pr.px = pr.x;
+            pr.py = pr.y;
+            this.spawnSparks(hx, hy, wall.nx, wall.ny, 5, '#facc15');
+            const pan = clamp((hx - this.localPlayer.x) / 600, -0.8, 0.8);
+            this.deps.audio.thud(0.32, pan);
+          } else {
+            this.detonateBunkerExplosive(hx + wall.nx * 4, hy + wall.ny * 4, 'gl', entry.isLocal);
+            pr.alive = false;
+          }
+        } else if (isRpg) {
+          this.detonateBunkerExplosive(hx + wall.nx * 4, hy + wall.ny * 4, 'rpg', entry.isLocal);
+          pr.alive = false;
+        } else if (isFlamer) {
+          this.spawnSmokePuff(hx + wall.nx * 4, hy + wall.ny * 4, wall.nx * 40, -35, 11, 0.36, 'rgba(251,146,60,0.48)');
+          pr.alive = false;
+        } else {
+          this.spawnSparks(hx, hy, wall.nx, wall.ny, 5, '#facc15');
+          const pan = clamp((hx - this.localPlayer.x) / 600, -0.8, 0.8);
+          this.deps.audio.impact(0.42, pan);
+          pr.alive = false;
+        }
+      } else {
+        pr.px = x0;
+        pr.py = y0;
+        pr.x = x1;
+        pr.y = y1;
+        if (cap < 1 || pr.traveled >= pr.def.range) {
+          if (isRpg) {
+            this.detonateBunkerExplosive(pr.x, pr.y, 'rpg', entry.isLocal);
+          }
+          pr.alive = false;
+        }
+      }
+
+      if (!pr.alive) {
+        Projectile.release(pr);
+        this.projectiles.splice(i, 1);
+      }
+    }
+  }
+
+  private detonateBunkerExplosive(x: number, y: number, weaponId: 'gl' | 'rpg', applyGameplayDamage: boolean): void {
+    const def = WEAPONS[weaponId];
+    const radius = def.splashRadius ?? (weaponId === 'rpg' ? 245 : 195);
+    this.spawnExplosionVisual(x, y, radius * 0.72, weaponId === 'rpg' ? 0.44 : 0.32);
+
+    // Subtle blast impulse on local player if standing close (purely fun physics feel, zero safe-zone HP damage)
+    const p = this.localPlayer;
+    if (p.alive) {
+      const dx = p.x - x;
+      const dy = p.y - 28 - y;
+      const d = Math.hypot(dx, dy);
+      if (d < radius) {
+        const falloff = clamp(1 - d / radius, 0.15, 1);
+        const nx = d > 1 ? dx / d : 0;
+        const ny = d > 1 ? dy / d - 0.4 : -1;
+        const kb = (weaponId === 'rpg' ? 320 : 240) * falloff;
+        p.vx += nx * kb;
+        p.vy += ny * kb;
       }
     }
 
-    // Spawn bullet tracer
-    this.spawnTracer(x0, y0, hitX, hitY, weaponId);
-
-    // Explosive launcher splash (GL / RPG)
-    if (def.splashRadius && def.splashRadius > 0) {
-      this.spawnExplosionVisual(hitX, hitY, def.splashRadius * 0.65);
-      this.applySplashDamage(hitX, hitY, def.splashRadius * 0.72, def.damage, weaponId);
-      return;
-    }
-
-    if (hitVisitor) {
-      const dmg = Math.round(def.damage * (hitVisitor.headshot ? def.headMult : 1));
-      this.applySparHitOnRemote(hitVisitor.rv, dmg, weaponId, hitVisitor.headshot, hitX, hitY, dirX, dirY);
-    } else if (hitProp) {
-      const dmg = Math.round(def.damage * (hitProp.bullseye ? def.headMult : 1));
-      this.applyRangePropHit(hitProp.obj, dmg, hitProp.bullseye, hitX, hitY, dirX, dirY);
-    } else if (wallHit) {
-      this.spawnSparks(hitX, hitY, hitNx, hitNy, 5, '#facc15');
-      this.deps.audio.impact(0.45, clamp((hitX - this.localPlayer.x) / 600, -0.8, 0.8));
+    if (applyGameplayDamage) {
+      this.applySplashDamage(x, y, radius, def.damage, weaponId);
     }
   }
 
   private getRangePropHitbox(
     obj: BunkerPlacedObject,
-  ): { body: Rect; bullseye?: { x: number; y: number; r: number } } | null {
+  ): { body: Rect; headCircle?: { x: number; y: number; r: number }; isSideViewBandTarget?: boolean } | null {
     const prop = this.rangeProps.get(obj.uid);
+    const worldY = getFloorWorldY(obj.floor) + obj.y;
 
     switch (obj.itemId) {
       case 'range_target_static': {
         const boardW = obj.width - 12;
         const boardH = obj.height - 52;
         const bx = obj.x + 6;
-        const by = obj.y + 2;
+        const by = worldY + 2;
         return {
           body: { x: bx, y: by, w: boardW, h: boardH },
-          bullseye: { x: obj.x + obj.width * 0.5, y: by + boardH * 0.44, r: 10 },
+          isSideViewBandTarget: true,
         };
       }
       case 'range_target_moving': {
         const offX = prop ? prop.movingOffsetX : (obj.width - 56) * 0.5;
         const carCx = obj.flipX ? obj.x + obj.width - (28 + offX) : obj.x + 28 + offX;
-        const topY = obj.y + obj.height - 118;
+        const topY = worldY + obj.height - 118;
         return {
           body: { x: carCx - 20, y: topY, w: 40, h: 68 },
-          bullseye: { x: carCx, y: topY + 28, r: 9.5 },
+          isSideViewBandTarget: true,
         };
       }
       case 'range_dps_dummy': {
         const cx = obj.x + obj.width * 0.5;
-        const base = obj.y + obj.height - 14;
+        const base = worldY + obj.height - 14;
         return {
           body: { x: cx - 17, y: base - 86, w: 34, h: 66 },
-          bullseye: { x: cx, y: base - 101, r: 13.5 },
+          headCircle: { x: cx, y: base - 101, r: 13.5 },
         };
       }
       case 'range_steel_popper': {
         if (prop?.knockedDown) return null;
         const cx = obj.x + obj.width * 0.5;
-        const base = obj.y + obj.height - 10;
+        const base = worldY + obj.height - 10;
         return {
           body: { x: cx - 16, y: base - 94, w: 32, h: 92 },
-          bullseye: { x: cx, y: base - 82, r: 10 },
+          headCircle: { x: cx, y: base - 82, r: 10 },
         };
       }
       case 'range_explosive_barrel': {
         if (prop?.detonated) return null;
         return {
-          body: { x: obj.x + 6, y: obj.y + 4, w: obj.width - 12, h: obj.height - 4 },
+          body: { x: obj.x + 6, y: worldY + 4, w: obj.width - 12, h: obj.height - 4 },
         };
       }
       default:
@@ -1614,39 +2267,75 @@ export class BunkerScene {
     }
   }
 
+  private igniteRangeProp(uid: string): void {
+    const prop = this.rangeProps.get(uid);
+    if (!prop) return;
+    prop.burnT = FLAMER_BURN_DUR;
+    if (prop.burnTickT <= 0) prop.burnTickT = FLAMER_BURN_TICK_SEC;
+  }
+
   private applyRangePropHit(
     obj: BunkerPlacedObject,
     damage: number,
-    bullseye: boolean,
+    headshot: boolean,
     hitX: number,
     hitY: number,
     dirX: number,
     dirY: number,
+    weaponId: WeaponId,
+    isBurnTick = false,
   ): void {
     const prop = this.rangeProps.get(obj.uid);
     if (!prop) return;
 
     prop.hitFlash = 0.16;
-    prop.wobbleVel += (dirX >= 0 ? 1 : -1) * clamp(damage * 0.08, 2.2, 7.5);
+    if (!isBurnTick) {
+      prop.wobbleVel += (dirX >= 0 ? 1 : -1) * clamp(damage * 0.08, 2.2, 7.5);
+    }
+
+    // 2D Side-View Vertical Y Scoring Bands for static & moving shooting range targets!
+    const isBandTarget = obj.itemId === 'range_target_static' || obj.itemId === 'range_target_moving';
+    let displayText = headshot ? `${damage}!` : `${damage}`;
+    let displayColor = isBurnTick ? '#fb923c' : headshot ? '#facc15' : '#f8fafc';
+    let isBig = headshot;
+    let isCrit = headshot;
+    let recordedDmg = damage;
+
+    if (isBandTarget && !isBurnTick && weaponId !== 'gl' && weaponId !== 'rpg' && weaponId !== 'flamer' && weaponId !== 'knife') {
+      const box = this.getRangePropHitbox(obj);
+      if (box && box.body.h > 0) {
+        const relY = clamp((hitY - box.body.y) / box.body.h, 0, 1);
+        const band = evaluateTargetBand(relY);
+        prop.lastHitZone = band.zone;
+        prop.lastHitZoneFlash = 0.45;
+        displayText = band.label;
+        displayColor = band.color;
+        isBig = band.big;
+        isCrit = band.isCrit;
+        recordedDmg = band.points;
+      }
+    } else if (isBandTarget && (weaponId === 'gl' || weaponId === 'rpg' || weaponId === 'flamer')) {
+      prop.lastHitZone = 'bullseye';
+      prop.lastHitZoneFlash = 0.45;
+      displayText = weaponId === 'flamer' ? `${damage}` : `${damage}!`;
+      displayColor = '#fb923c';
+      isBig = weaponId !== 'flamer';
+    }
 
     // Record shooting range metrics (strictly local, zero ranked impact)
     this.rangeStats.shotsHit += 1;
-    this.rangeStats.totalDamage += damage;
-    if (damage > this.rangeStats.bestHit) this.rangeStats.bestHit = damage;
-    if (bullseye) this.rangeStats.bullseyes += 1;
+    this.rangeStats.totalDamage += recordedDmg;
+    if (recordedDmg > this.rangeStats.bestHit) this.rangeStats.bestHit = recordedDmg;
+    if (isCrit) this.rangeStats.bullseyes += 1;
     this.rangeStats.lastHitAt = this.time;
-    this.dpsSamples.push({ at: this.time, damage });
+    this.dpsSamples.push({ at: this.time, damage: recordedDmg });
     this.updateRollingDps();
 
-    this.deps.audio.hit(bullseye, 0.65);
-    this.spawnSparks(hitX, hitY, -dirX, -dirY, bullseye ? 10 : 6, bullseye ? '#facc15' : '#f8fafc');
-    this.spawnDamageNumber(
-      hitX,
-      hitY - 10,
-      bullseye ? `${damage}!` : `${damage}`,
-      bullseye ? '#facc15' : '#f8fafc',
-      bullseye,
-    );
+    if (!isBurnTick) {
+      this.deps.audio.hit(isCrit, 0.65);
+      this.spawnSparks(hitX, hitY, -dirX, -dirY, isCrit ? 10 : 6, displayColor);
+    }
+    this.spawnDamageNumber(hitX, hitY - 10, displayText, displayColor, isBig);
 
     if (obj.itemId === 'range_steel_popper' && !prop.knockedDown) {
       prop.knockedDown = true;
@@ -1664,17 +2353,20 @@ export class BunkerScene {
 
   private detonateBarrel(obj: BunkerPlacedObject, prop: RangePropRuntime): void {
     prop.detonated = true;
+    prop.burnT = 0;
     prop.respawnTimer = BARREL_RESPAWN_SEC;
     prop.respawnProgress = 0;
     this.rangeStats.targetsDowned += 1;
 
+    const worldY = getFloorWorldY(obj.floor) + obj.y;
     const cx = obj.x + obj.width / 2;
-    const cy = obj.y + obj.height / 2;
-    this.spawnExplosionVisual(cx, cy, 118);
-    this.spawnDamageNumber(cx, obj.y - 12, 'BOOM!', '#fb923c', true);
+    const cy = worldY + obj.height / 2;
+    this.spawnExplosionVisual(cx, cy, 128, 0.34);
+    this.spawnDamageNumber(cx, worldY - 12, 'BOOM!', '#fb923c', true);
 
-    // Rebuild bullet solids so detonated barrel doesn't block movement/shots while respawning
-    this.rebuildFloorSolidsOnly();
+    // Rebuild static world colliders so detonated barrel doesn't block movement while respawning
+    this.rebuildStaticWorldColliders();
+    this.refreshDynamicSolids();
   }
 
   private applySplashDamage(
@@ -1684,7 +2376,7 @@ export class BunkerScene {
     baseDamage: number,
     weaponId: WeaponId,
   ): void {
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+    const objs = this.getActiveUnlockedObjects();
     for (const obj of objs) {
       const box = this.getRangePropHitbox(obj);
       if (!box) continue;
@@ -1692,18 +2384,20 @@ export class BunkerScene {
       const oy = box.body.y + box.body.h / 2;
       const dist = Math.hypot(ox - cx, oy - cy);
       if (dist <= radius) {
-        const dmg = Math.max(12, Math.round(baseDamage * (1 - (dist / radius) * 0.55)));
-        this.applyRangePropHit(obj, dmg, false, ox, oy, Math.sign(ox - cx) || 1, -0.4);
+        const falloff = clamp(1 - (dist / radius) * 0.52, 0.45, 1);
+        const dmg = Math.max(15, Math.round(baseDamage * falloff));
+        this.applyRangePropHit(obj, dmg, false, ox, oy, Math.sign(ox - cx) || 1, -0.4, weaponId);
       }
     }
 
     if (this.sparringEnabled) {
       for (const rv of this.visitors.values()) {
-        if (rv.floor !== this.currentFloor || !rv.sparring || !rv.stickman.alive) continue;
+        if (!rv.sparring || !rv.stickman.alive) continue;
         const c = rv.stickman.center();
         const dist = Math.hypot(c.x - cx, c.y - cy);
         if (dist <= radius) {
-          const dmg = Math.max(15, Math.round(baseDamage * (1 - (dist / radius) * 0.55)));
+          const falloff = clamp(1 - (dist / radius) * 0.52, 0.45, 1);
+          const dmg = Math.max(15, Math.round(baseDamage * falloff));
           const dx = dist > 1 ? (c.x - cx) / dist : 1;
           const dy = dist > 1 ? (c.y - cy) / dist : -0.5;
           this.applySparHitOnRemote(rv, dmg, weaponId, false, c.x, c.y, dx, dy);
@@ -1744,7 +2438,7 @@ export class BunkerScene {
 
   private updateRangeProps(dt: number): void {
     let solidsDirty = false;
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+    const objs = this.getActiveUnlockedObjects();
     const objMap = new Map<string, BunkerPlacedObject>(objs.map((o) => [o.uid, o]));
 
     for (const prop of this.rangeProps.values()) {
@@ -1752,6 +2446,9 @@ export class BunkerScene {
       if (!obj) continue;
 
       if (prop.hitFlash > 0) prop.hitFlash = Math.max(0, prop.hitFlash - dt);
+      if (prop.lastHitZoneFlash && prop.lastHitZoneFlash > 0) {
+        prop.lastHitZoneFlash = Math.max(0, prop.lastHitZoneFlash - dt);
+      }
       if (prop.bounceFlex > 0) prop.bounceFlex = Math.max(0, prop.bounceFlex - dt * 4.5);
       if (prop.bounceCd > 0) prop.bounceCd = Math.max(0, prop.bounceCd - dt);
 
@@ -1768,6 +2465,22 @@ export class BunkerScene {
         const omega = (speed * 2) / travel;
         prop.phase += dt * omega;
         prop.movingOffsetX = (0.5 + 0.5 * Math.sin(prop.phase)) * travel;
+      }
+
+      // Flamer burn DoT ticks on range targets / dummies / poppers / barrels
+      if (prop.burnT > 0 && !prop.detonated && !prop.knockedDown) {
+        prop.burnT = Math.max(0, prop.burnT - dt);
+        prop.burnTickT -= dt;
+        if (prop.burnTickT <= 0) {
+          prop.burnTickT = FLAMER_BURN_TICK_SEC;
+          const box = this.getRangePropHitbox(obj);
+          if (box) {
+            const bx = box.body.x + box.body.w * 0.5;
+            const by = box.body.y + box.body.h * 0.4;
+            this.spawnSmokePuff(bx + rand(-8, 8), by, rand(-16, 16), -45, 9, 0.35, 'rgba(251,146,60,0.58)');
+            this.applyRangePropHit(obj, FLAMER_BURN_TICK_DMG, false, bx, by, 0, -1, 'flamer', true);
+          }
+        }
       }
 
       // Steel popper knockdown & auto-reset (2.2s)
@@ -1794,13 +2507,15 @@ export class BunkerScene {
           prop.hp = BARREL_MAX_HP;
           prop.respawnProgress = 0;
           solidsDirty = true;
-          this.spawnSparks(obj.x + obj.width / 2, obj.y + obj.height / 2, 0, -1, 8, '#facc15');
+          const wy = getFloorWorldY(obj.floor) + obj.y;
+          this.spawnSparks(obj.x + obj.width / 2, wy + obj.height / 2, 0, -1, 8, '#facc15');
         }
       }
     }
 
     if (solidsDirty) {
-      this.rebuildFloorSolidsOnly();
+      this.rebuildStaticWorldColliders();
+      this.refreshDynamicSolids();
     }
   }
 
@@ -1820,12 +2535,17 @@ export class BunkerScene {
   }
 
   // ==========================================================================
-  // FLOOR SOLIDS, CAMERA, VISITORS & FX HELPERS
+  // CONTINUOUS 3-FLOOR WORLD GEOMETRY & COMPOSITE HITBOXES
   // ==========================================================================
 
   private getActiveAllObjects(): readonly BunkerPlacedObject[] {
     if (this.editorOverrides.objects) return this.editorOverrides.objects;
     return this.bunker.objects;
+  }
+
+  private getActiveUnlockedObjects(): BunkerPlacedObject[] {
+    const unlockedSet = new Set<FloorId>(this.bunker.unlockedFloors);
+    return this.getActiveAllObjects().filter((o) => unlockedSet.has(o.floor));
   }
 
   private getActiveThemeId(): string {
@@ -1846,28 +2566,33 @@ export class BunkerScene {
   }
 
   private syncObjectsIfChanged(): void {
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
-    let sig = `${this.currentFloor}|${objs.length}`;
+    const objs = this.getActiveAllObjects();
+    let sig = `${this.bunker.unlockedFloors.join(',')}|${objs.length}`;
     for (let i = 0; i < objs.length; i++) {
       const o = objs[i];
-      sig += `|${o.uid}:${o.x},${o.y},${o.flipX ? 1 : 0}`;
+      sig += `|${o.uid}:${o.floor},${o.x},${o.y},${o.flipX ? 1 : 0}`;
     }
-    if (sig !== this.lastObjectsSig) {
-      this.lastObjectsSig = sig;
-      this.rebuildFloorState();
+    if (sig !== this.lastWorldSig) {
+      this.lastWorldSig = sig;
+      this.rebuildWorldState();
+      this.refreshDynamicSolids();
     }
   }
 
-  private rebuildFloorState(): void {
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
+  private rebuildWorldState(): void {
+    const objs = this.getActiveUnlockedObjects();
     const keepUids = new Set<string>();
 
     for (const obj of objs) {
       keepUids.add(obj.uid);
-      if (!this.rangeProps.has(obj.uid)) {
+      const existing = this.rangeProps.get(obj.uid);
+      if (existing) {
+        existing.floor = obj.floor;
+      } else {
         this.rangeProps.set(obj.uid, {
           uid: obj.uid,
           itemId: obj.itemId,
+          floor: obj.floor,
           hitFlash: 0,
           wobbleAngle: 0,
           wobbleVel: 0,
@@ -1883,6 +2608,8 @@ export class BunkerScene {
           resetTimer: 0,
           respawnTimer: 0,
           bounceCd: 0,
+          burnT: 0,
+          burnTickT: 0,
         });
       }
     }
@@ -1890,96 +2617,221 @@ export class BunkerScene {
       if (!keepUids.has(uid)) this.rangeProps.delete(uid);
     }
 
-    this.rebuildFloorSolidsOnly();
+    this.rebuildStaticWorldColliders();
   }
 
-  private rebuildFloorSolidsOnly(): void {
-    const fd = BUNKER_FLOOR_MAP[this.currentFloor];
-    const fw = fd.width;
-    const fh = fd.height;
-
+  private rebuildStaticWorldColliders(): void {
+    const unlockedSet = new Set<FloorId>(this.bunker.unlockedFloors);
     const moveSolids: Solid[] = [
-      // Room bounding shell
-      { x: -48, y: -48, w: fw + 96, h: 48, kind: 'ceiling', oneWay: false, climbable: false },
-      { x: -48, y: fh, w: fw + 96, h: 64, kind: 'ground', oneWay: false, climbable: false },
-      { x: -48, y: 0, w: 48, h: fh, kind: 'wall', oneWay: false, climbable: true },
-      { x: fw, y: 0, w: 48, h: fh, kind: 'wall', oneWay: false, climbable: true },
+      // Continuous vertical outer walls (climbable!)
+      { x: -40, y: -60, w: 40, h: BUNKER_WORLD_HEIGHT + 120, kind: 'wall', oneWay: false, climbable: true },
+      { x: BUNKER_WORLD_WIDTH, y: -60, w: 40, h: BUNKER_WORLD_HEIGHT + 120, kind: 'wall', oneWay: false, climbable: true },
+      // Top roof slab & bottom bedrock
+      { x: -40, y: -48, w: BUNKER_WORLD_WIDTH + 80, h: 48, kind: 'ceiling', oneWay: false, climbable: false },
+      { x: -40, y: BUNKER_WORLD_HEIGHT, w: BUNKER_WORLD_WIDTH + 80, h: 54, kind: 'ground', oneWay: false, climbable: false },
+      // Left elevator shaft outer wall (x = 0..36, full height)
+      { x: 0, y: 0, w: BUNKER_SHAFT_X, h: BUNKER_WORLD_HEIGHT, kind: 'wall', oneWay: false, climbable: false },
+      // Concrete floor slabs between F+2/F+1 (y = 560..608) and F+1/F-1 (y = 1248..1296), leaving shaft x=36..148 open!
+      { x: SHAFT_RIGHT_X, y: 560, w: BUNKER_WORLD_WIDTH - SHAFT_RIGHT_X, h: BUNKER_SLAB_H, kind: 'ground', oneWay: false, climbable: false },
+      { x: SHAFT_RIGHT_X, y: 1248, w: BUNKER_WORLD_WIDTH - SHAFT_RIGHT_X, h: BUNKER_SLAB_H, kind: 'ground', oneWay: false, climbable: false },
     ];
     const bulletSolids: Solid[] = [...moveSolids];
-    this.solidToObjectUid.clear();
+    const ladders: Rect[] = [];
+    const ramps: BunkerRampRuntime[] = [];
+    const debugColliders: BunkerDebugCollider[] = [
+      // Show slabs in debug overlay
+      { x: SHAFT_RIGHT_X, y: 560, w: BUNKER_WORLD_WIDTH - SHAFT_RIGHT_X, h: BUNKER_SLAB_H, kind: 'solid' },
+      { x: SHAFT_RIGHT_X, y: 1248, w: BUNKER_WORLD_WIDTH - SHAFT_RIGHT_X, h: BUNKER_SLAB_H, kind: 'solid' },
+    ];
 
-    const objs = this.getActiveObjectsOnFloor(this.currentFloor);
-    for (const obj of objs) {
-      const item = BUNKER_CATALOG_MAP[obj.itemId];
-      if (!item || !item.solid) continue;
-
-      // Detonated explosive barrel doesn't block movement or bullets while respawning
-      if (obj.itemId === 'range_explosive_barrel') {
-        const prop = this.rangeProps.get(obj.uid);
-        if (prop?.detonated) continue;
-        const barrelSolid: Solid = {
-          x: obj.x + 6,
-          y: obj.y + 4,
-          w: obj.width - 12,
-          h: obj.height - 4,
-          kind: 'crate',
-          oneWay: true,
+    // Shaft wall lintels above unlocked doorways & permanent welded security shutters on locked floors
+    for (const f of ALL_FLOOR_IDS) {
+      const fTop = getFloorWorldY(f);
+      const fDeck = getFloorDeckWorldY(f);
+      if (!unlockedSet.has(f)) {
+        const shutter: Solid = {
+          x: SHAFT_RIGHT_X - 4, // 144..158
+          y: fTop,
+          w: 14,
+          h: fDeck - fTop,
+          kind: 'wall',
+          oneWay: false,
           climbable: false,
         };
-        moveSolids.push(barrelSolid);
-        this.solidToObjectUid.set(barrelSolid, obj.uid);
-        continue;
+        moveSolids.push(shutter);
+        bulletSolids.push(shutter);
+        debugColliders.push({ x: shutter.x, y: shutter.y, w: shutter.w, h: shutter.h, kind: 'solid' });
+      } else {
+        // Upper shaft wall above the 128px cabin doorway so player cannot jump over cabin roof into shaft
+        const lintelH = Math.max(0, fDeck - BUNKER_CABIN_H - fTop);
+        if (lintelH > 4) {
+          const lintel: Solid = {
+            x: SHAFT_RIGHT_X - 4,
+            y: fTop,
+            w: 10,
+            h: lintelH,
+            kind: 'wall',
+            oneWay: false,
+            climbable: true,
+          };
+          moveSolids.push(lintel);
+          bulletSolids.push(lintel);
+        }
       }
-
-      // Tactical shooting-range cover walls stop both movement & bullets
-      if (
-        obj.itemId === 'range_cqb_wall' ||
-        obj.itemId === 'range_ballistic_shield' ||
-        obj.itemId === 'range_sandbag_barrier' ||
-        obj.itemId === 'range_ammo_crate'
-      ) {
-        const isTall = obj.height >= 120;
-        const coverSolid: Solid = {
-          x: obj.x + 2,
-          y: obj.y + 2,
-          w: Math.max(8, obj.width - 4),
-          h: Math.max(8, obj.height - 2),
-          kind: isTall ? 'wall' : 'crate',
-          oneWay: !isTall,
-          climbable: isTall,
-        };
-        moveSolids.push(coverSolid);
-        bulletSolids.push(coverSolid);
-        this.solidToObjectUid.set(coverSolid, obj.uid);
-        continue;
-      }
-
-      // Beds, trampolines, furniture & sculptures act as smooth walkable one-way top perches
-      const topInset =
-        item.interactionKind === 'bounce_high'
-          ? 12
-          : item.interactionKind === 'bounce_soft'
-            ? 18
-            : item.category === 'sculpture'
-              ? 10
-              : 10;
-      const plat: Solid = {
-        x: obj.x + 4,
-        y: obj.y + topInset,
-        w: Math.max(12, obj.width - 8),
-        h: Math.max(12, obj.height - topInset),
-        kind: 'platform',
-        oneWay: true,
-        climbable: false,
-      };
-      moveSolids.push(plat);
-      this.solidToObjectUid.set(plat, obj.uid);
     }
 
-    this.moveSolids = moveSolids;
-    this.bulletSolids = bulletSolids;
-    this.collisionMap = { solids: this.moveSolids, ladders: [] };
+    this.solidToObjectUid.clear();
+
+    // Composite / stepped item colliders via getItemColliders(item, Boolean(obj.flipX))
+    const objs = this.getActiveUnlockedObjects();
+    for (const obj of objs) {
+      const item = BUNKER_CATALOG_MAP[obj.itemId];
+      if (!item) continue;
+
+      // Detonated explosive barrel doesn't block movement while respawning
+      if (obj.itemId === 'range_explosive_barrel' && this.rangeProps.get(obj.uid)?.detonated) {
+        continue;
+      }
+
+      const defs = getItemColliders(item, Boolean(obj.flipX));
+      if (defs.length === 0) continue;
+
+      const floorWorldY = getFloorWorldY(obj.floor);
+      for (const c of defs) {
+        const wx = obj.x + c.x;
+        const wy = floorWorldY + obj.y + c.y;
+
+        if (c.kind === 'solid') {
+          const solid: Solid = {
+            x: wx,
+            y: wy,
+            w: c.w,
+            h: c.h,
+            kind: c.climbable ? 'wall' : 'crate',
+            oneWay: false,
+            climbable: Boolean(c.climbable),
+          };
+          moveSolids.push(solid);
+          this.solidToObjectUid.set(solid, obj.uid);
+          // Explosive barrels are hit directly via range prop hitbox (don't occlude them with wall raycast)
+          if (obj.itemId !== 'range_explosive_barrel') {
+            bulletSolids.push(solid);
+          }
+          debugColliders.push({ x: wx, y: wy, w: c.w, h: c.h, kind: 'solid' });
+        } else if (c.kind === 'oneWay') {
+          const plat: Solid = {
+            x: wx,
+            y: wy,
+            w: c.w,
+            h: c.h,
+            kind: 'platform',
+            oneWay: true,
+            climbable: false,
+          };
+          moveSolids.push(plat);
+          this.solidToObjectUid.set(plat, obj.uid);
+          debugColliders.push({ x: wx, y: wy, w: c.w, h: c.h, kind: 'oneWay' });
+        } else if (c.kind === 'ladder') {
+          ladders.push({ x: wx, y: wy, w: c.w, h: c.h });
+          debugColliders.push({ x: wx, y: wy, w: c.w, h: c.h, kind: 'ladder' });
+        } else if (c.kind === 'ramp_lr' || c.kind === 'ramp_rl') {
+          ramps.push({ uid: obj.uid, x: wx, y: wy, w: c.w, h: c.h, kind: c.kind });
+          debugColliders.push({ x: wx, y: wy, w: c.w, h: c.h, kind: c.kind });
+        }
+      }
+    }
+
+    this.staticMoveSolids = moveSolids;
+    this.staticBulletSolids = bulletSolids;
+    this.staticLadders = ladders;
+    this.staticDebugColliders = debugColliders;
+    this.ramps = ramps;
   }
+
+  /** Appends current-frame physical elevator cabin & landing safety door solids cleanly. */
+  private refreshDynamicSolids(): void {
+    const move = this.staticMoveSolids.slice();
+    const bullet = this.staticBulletSolids.slice();
+    const cabinDeckY = this.elevator.cabinDeckY;
+
+    // Physical elevator cabin floor deck (flush across shaft 36..148 so zero threshold gap!)
+    const cabinDeck: Solid = {
+      x: BUNKER_SHAFT_X,
+      y: cabinDeckY,
+      w: BUNKER_SHAFT_W,
+      h: BUNKER_CABIN_DECK_H,
+      kind: 'ground',
+      oneWay: false,
+      climbable: false,
+    };
+    // Physical elevator cabin roof
+    const cabinRoof: Solid = {
+      x: BUNKER_SHAFT_X,
+      y: cabinDeckY - BUNKER_CABIN_H,
+      w: BUNKER_SHAFT_W,
+      h: 10,
+      kind: 'ceiling',
+      oneWay: false,
+      climbable: false,
+    };
+    move.push(cabinDeck, cabinRoof);
+    bullet.push(cabinDeck, cabinRoof);
+
+    // Temporary right-side cabin door solid while moving or doors closed
+    if (this.elevator.moving || this.elevator.doorOpen < 0.7) {
+      const cabinDoor: Solid = {
+        x: SHAFT_RIGHT_X - 8,
+        y: cabinDeckY - BUNKER_CABIN_H,
+        w: 8,
+        h: BUNKER_CABIN_H,
+        kind: 'wall',
+        oneWay: false,
+        climbable: false,
+      };
+      move.push(cabinDoor);
+    }
+
+    // Automatic landing safety doors on unlocked floors whenever cabin is NOT docked & open at that floor
+    // Prevents falling down an empty shaft or getting trapped beneath the elevator cabin!
+    for (const f of this.bunker.unlockedFloors) {
+      const deckY = getFloorDeckWorldY(f);
+      const cabinDockedOpenHere =
+        !this.elevator.moving && Math.abs(cabinDeckY - deckY) < 6 && this.elevator.doorOpen >= 0.65;
+      if (!cabinDockedOpenHere) {
+        const landingGate: Solid = {
+          x: SHAFT_RIGHT_X - 4,
+          y: deckY - BUNKER_CABIN_H,
+          w: 8,
+          h: BUNKER_CABIN_H,
+          kind: 'wall',
+          oneWay: false,
+          climbable: false,
+        };
+        move.push(landingGate);
+      }
+    }
+
+    this.moveSolids = move;
+    this.bulletSolids = bullet;
+    this.collisionMap = { solids: this.moveSolids, ladders: this.staticLadders };
+  }
+
+  private buildDebugCollidersSnapshot(): BunkerDebugCollider[] {
+    const out = this.staticDebugColliders.slice();
+    const cabinDeckY = this.elevator.cabinDeckY;
+    out.push(
+      { x: BUNKER_SHAFT_X, y: cabinDeckY, w: BUNKER_SHAFT_W, h: BUNKER_CABIN_DECK_H, kind: 'elevator' },
+      { x: BUNKER_SHAFT_X, y: cabinDeckY - BUNKER_CABIN_H, w: BUNKER_SHAFT_W, h: 10, kind: 'elevator' },
+    );
+    if (this.elevator.moving || this.elevator.doorOpen < 0.7) {
+      out.push({ x: SHAFT_RIGHT_X - 8, y: cabinDeckY - BUNKER_CABIN_H, w: 8, h: BUNKER_CABIN_H, kind: 'elevator' });
+    }
+    return out;
+  }
+
+  // ==========================================================================
+  // VISITORS, CAMERA & VISUAL FX HELPERS
+  // ==========================================================================
 
   private createVisitorRuntime(info: BunkerVisitorInfo): RemoteVisitorRuntime {
     const kit = getKit('assault');
@@ -1991,8 +2843,8 @@ export class BunkerScene {
       { ...(info.skin ?? DEFAULT_SKIN) },
       kit,
     );
-    const fd = BUNKER_FLOOR_MAP[info.floor] ?? BUNKER_FLOOR_MAP[1];
-    st.spawn(ELEVATOR_SPAWN_X + 26, fd.height);
+    const deckY = getFloorDeckWorldY(info.floor ?? 1);
+    st.spawn(ELEVATOR_SPAWN_X + 26, deckY);
     st.isAdmin = Boolean(info.isAdmin);
     if (WEAPONS[info.weaponId]) {
       st.weapons[0] = new WeaponState(info.weaponId);
@@ -2027,7 +2879,6 @@ export class BunkerScene {
       s.vy = rv.targetVy;
       s.facing = rv.targetFacing;
 
-      // Shortest-angle aim interpolation
       let da = rv.targetAim - s.aim;
       while (da > Math.PI) da -= Math.PI * 2;
       while (da < -Math.PI) da += Math.PI * 2;
@@ -2035,6 +2886,9 @@ export class BunkerScene {
 
       if (s.grounded && !s.crouching && !s.rolling) {
         s.runPhase += Math.abs(s.vx) * dt * 0.052;
+      }
+      if ((s.onLadder || s.onWall !== 0) && Math.abs(s.vy) > 5) {
+        s.climbPhase += dt * 13;
       }
       s.stepVisualAnim(dt);
       const rvPose = computePose(s.poseInput());
@@ -2062,63 +2916,65 @@ export class BunkerScene {
     this.lastCssW = Math.max(1, cssW);
     this.lastCssH = Math.max(1, cssH);
 
-    const fd = BUNKER_FLOOR_MAP[this.currentFloor];
-    const desiredH = fd.height + 160;
+    // Show a clean floor + glimpses of adjacent vertical slabs & elevator shaft
+    const desiredH = 740;
     const aspect = this.lastPxW / this.lastPxH;
-    this.camera.setViewWidth(clamp(desiredH * aspect, 840, 1280));
+    this.camera.setViewWidth(clamp(desiredH * aspect, 880, 1340));
     this.camera.resize(this.lastPxW, this.lastPxH, this.lastCssW, this.lastCssH);
   }
 
   private updateCamera(dt: number, aimWorld: { x: number; y: number }, editing: boolean): void {
-    const fd = BUNKER_FLOOR_MAP[this.currentFloor];
     const p = this.localPlayer;
     this.camera.update(
       dt,
       p.x,
-      p.y - 30,
+      p.y - 44,
       aimWorld.x,
       aimWorld.y,
-      fd.width,
-      fd.height + 48,
-      !editing,
+      BUNKER_WORLD_WIDTH,
+      BUNKER_WORLD_HEIGHT + 48,
+      !editing && !this.elevator.moving,
       0,
     );
 
-    // Keep room vertically centered cleanly with breathing space below the top HUD bar
-    const roomSpanH = fd.height + 100;
-    if (this.camera.viewH >= roomSpanH) {
-      const targetCenterY = fd.height * 0.5 - 12;
-      this.camera.y += (targetCenterY - this.camera.y) * (1 - Math.exp(-dt * 10));
+    // Clamp cleanly to continuous 3-floor world bounds
+    const minY = this.camera.viewH * 0.5 - 52;
+    const maxY = BUNKER_WORLD_HEIGHT + 56 - this.camera.viewH * 0.5;
+    if (minY <= maxY) {
+      this.camera.y = clamp(this.camera.y, minY, maxY);
     } else {
-      const minY = this.camera.viewH * 0.5 - 56;
-      const maxY = fd.height + 64 - this.camera.viewH * 0.5;
-      this.camera.y = clamp(this.camera.y, minY, Math.max(minY, maxY));
+      this.camera.y = BUNKER_WORLD_HEIGHT * 0.5;
     }
 
-    // Clamp horizontal view with subtle room framing margin
-    if (this.camera.viewW >= fd.width + 88) {
-      this.camera.x = fd.width * 0.5;
+    if (this.camera.viewW >= BUNKER_WORLD_WIDTH + 88) {
+      this.camera.x = BUNKER_WORLD_WIDTH * 0.5;
     } else {
       this.camera.x = clamp(
         this.camera.x,
         this.camera.viewW * 0.5 - 44,
-        fd.width + 44 - this.camera.viewW * 0.5,
+        BUNKER_WORLD_WIDTH + 44 - this.camera.viewW * 0.5,
       );
     }
   }
 
+  private clearProjectiles(): void {
+    for (let i = 0; i < this.projectiles.length; i++) {
+      Projectile.release(this.projectiles[i].proj);
+    }
+    this.projectiles.length = 0;
+    this.projectileVisuals.length = 0;
+  }
+
   private spawnTracer(x0: number, y0: number, x1: number, y1: number, wid: WeaponId): void {
     const color =
-      wid === 'flamer'
-        ? '#fb923c'
-        : wid === 'sniper'
-          ? '#38bdf8'
-          : wid === 'rpg' || wid === 'gl'
-            ? '#facc15'
-            : '#fef08a';
-    const width = wid === 'sniper' ? 2.6 : wid === 'flamer' ? 4.5 : 1.7;
-    if (this.tracers.length > 48) this.tracers.shift();
-    this.tracers.push({ x0, y0, x1, y1, life: 0.09, maxLife: 0.09, color, width });
+      wid === 'sniper'
+        ? '#38bdf8'
+        : wid === 'shotgun'
+          ? '#fde047'
+          : '#fef08a';
+    const width = wid === 'sniper' ? 2.5 : 1.6;
+    if (this.tracers.length > 56) this.tracers.shift();
+    this.tracers.push({ x0, y0, x1, y1, life: 0.085, maxLife: 0.085, color, width });
   }
 
   private spawnMuzzleFlash(x: number, y: number, angle: number, wid: WeaponId): void {
@@ -2126,6 +2982,36 @@ export class BunkerScene {
     const color = wid === 'flamer' ? '#fb923c' : '#fde047';
     if (this.muzzleFlashes.length > 24) this.muzzleFlashes.shift();
     this.muzzleFlashes.push({ x, y, angle, life: 0.055, maxLife: 0.055, size, color });
+  }
+
+  private ejectShellCasing(x: number, y: number, aimAngle: number, wid: WeaponId): void {
+    if (wid === 'knife' || wid === 'flamer' || wid === 'rpg' || wid === 'revolver') return;
+    if (this.shellCasings.length > 48) this.shellCasings.shift();
+    const backDir = Math.cos(aimAngle) >= 0 ? -1 : 1;
+    const color = wid === 'shotgun' ? '#dc2626' : wid === 'gl' ? '#f59e0b' : '#eab308';
+    this.shellCasings.push({
+      x,
+      y,
+      vx: backDir * rand(65, 145) + rand(-25, 25),
+      vy: rand(-190, -110),
+      rot: rand(0, Math.PI * 2),
+      vrot: rand(-18, 18),
+      life: rand(1.1, 1.7),
+      color,
+    });
+  }
+
+  private spawnSmokePuff(
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    r: number,
+    life: number,
+    color: string,
+  ): void {
+    if (this.smokePuffs.length > 120) this.smokePuffs.shift();
+    this.smokePuffs.push({ x, y, vx, vy, r, life, maxLife: life, color });
   }
 
   private spawnSparks(
@@ -2137,7 +3023,7 @@ export class BunkerScene {
     color: string,
   ): void {
     for (let i = 0; i < count; i++) {
-      if (this.sparks.length > 140) this.sparks.shift();
+      if (this.sparks.length > 160) this.sparks.shift();
       const baseAng = Math.atan2(ny, nx);
       const ang = baseAng + rand(-1.1, 1.1);
       const spd = rand(90, 290);
@@ -2156,26 +3042,39 @@ export class BunkerScene {
     }
   }
 
-  private spawnExplosionVisual(x: number, y: number, radius: number): void {
+  private spawnExplosionVisual(x: number, y: number, radius: number, shakeAmt = 0.34): void {
     const pan = clamp((x - this.localPlayer.x) / 600, -0.85, 0.85);
-    this.deps.audio.explosion(0.75, pan);
-    this.camera.shake(0.32);
-    this.blastRings.push({ x, y, maxR: radius, life: 0.36, maxLife: 0.36, color: '#fb923c' });
-    this.blastRings.push({ x, y, maxR: radius * 0.62, life: 0.24, maxLife: 0.24, color: '#fef08a' });
-    this.spawnSparks(x, y, 0, -1, 18, '#fb923c');
-    this.spawnSparks(x, y, 0, -1, 10, '#facc15');
+    this.deps.audio.explosion(0.78, pan);
+    this.camera.shake(shakeAmt);
+    this.blastRings.push({ x, y, maxR: radius, life: 0.38, maxLife: 0.38, color: '#fb923c' });
+    this.blastRings.push({ x, y, maxR: radius * 0.62, life: 0.25, maxLife: 0.25, color: '#fef08a' });
+    this.spawnSparks(x, y, 0, -1, 20, '#fb923c');
+    this.spawnSparks(x, y, 0, -1, 12, '#facc15');
+    for (let i = 0; i < 8; i++) {
+      const ang = (Math.PI * 2 * i) / 8 + rand(-0.25, 0.25);
+      const spd = rand(45, 135);
+      this.spawnSmokePuff(
+        x + Math.cos(ang) * rand(4, 18),
+        y + Math.sin(ang) * rand(4, 18),
+        Math.cos(ang) * spd,
+        Math.sin(ang) * spd - 35,
+        rand(14, 24),
+        rand(0.45, 0.8),
+        i % 2 === 0 ? 'rgba(71,85,105,0.62)' : 'rgba(251,146,60,0.45)',
+      );
+    }
   }
 
   private spawnDamageNumber(x: number, y: number, text: string, color: string, big = false): void {
-    if (this.floatingNumbers.length > 36) this.floatingNumbers.shift();
+    if (this.floatingNumbers.length > 40) this.floatingNumbers.shift();
     this.floatingNumbers.push({
       x: x + rand(-8, 8),
       y,
-      vy: big ? -58 : -44,
+      vy: big ? -60 : -46,
       text,
       color,
-      life: big ? 0.95 : 0.72,
-      maxLife: big ? 0.95 : 0.72,
+      life: big ? 0.98 : 0.74,
+      maxLife: big ? 0.98 : 0.74,
       big,
     });
   }
@@ -2204,6 +3103,41 @@ export class BunkerScene {
       s.x += s.vx * dt;
       s.y += s.vy * dt;
     }
+    for (let i = this.smokePuffs.length - 1; i >= 0; i--) {
+      const sm = this.smokePuffs[i];
+      sm.life -= dt;
+      if (sm.life <= 0) {
+        this.smokePuffs.splice(i, 1);
+        continue;
+      }
+      sm.x += sm.vx * dt;
+      sm.y += sm.vy * dt;
+      sm.vx *= Math.max(0.5, 1 - dt * 2.4);
+      sm.vy -= 18 * dt;
+      sm.r += dt * 14;
+    }
+    for (let i = this.shellCasings.length - 1; i >= 0; i--) {
+      const c = this.shellCasings[i];
+      c.life -= dt;
+      if (c.life <= 0) {
+        this.shellCasings.splice(i, 1);
+        continue;
+      }
+      c.vy += 980 * dt;
+      const nx = c.x + c.vx * dt;
+      const ny = c.y + c.vy * dt;
+      const deckY = getFloorDeckWorldY(getFloorAtWorldY(c.y));
+      if (ny >= deckY - 2 && c.y <= deckY + 4 && c.vy > 0) {
+        c.y = deckY - 2;
+        c.vy = -c.vy * 0.42;
+        c.vx *= 0.65;
+        c.vrot *= 0.6;
+      } else {
+        c.x = nx;
+        c.y = ny;
+      }
+      c.rot += c.vrot * dt;
+    }
     for (let i = this.floatingNumbers.length - 1; i >= 0; i--) {
       const f = this.floatingNumbers[i];
       f.life -= dt;
@@ -2231,6 +3165,9 @@ export class BunkerScene {
       crouching: p.crouching,
       grounded: p.grounded,
       rollT: p.rolling ? Number(p.rollT.toFixed(3)) : 0,
+      onWall: p.onWall,
+      onLadder: p.onLadder,
+      elevatorY: Math.round(this.elevator.cabinDeckY * 10) / 10,
       weaponId: p.weapon.def.id,
       hp: Math.ceil(p.hp),
       alive: p.alive,
