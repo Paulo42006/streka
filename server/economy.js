@@ -9,6 +9,47 @@
 const MAX_MEM_BALANCES = 2000;
 
 /**
+ * Returns true if a token looks like a 3-segment JWT (e.g. legacy Supabase anon/service_role
+ * keys or user access tokens). New Supabase `sb_secret_...` / `sb_publishable_...` keys are
+ * opaque strings and MUST NOT be sent in `Authorization: Bearer ...` (PostgREST rejects them
+ * with 401 CompactDecodeError).
+ */
+export function isJwtLike(token) {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  if (trimmed.length < 20 || !trimmed.startsWith('eyJ')) return false;
+  return trimmed.split('.').length === 3;
+}
+
+/**
+ * Builds PostgREST headers compatible with BOTH legacy JWT keys and new `sb_secret_`/`sb_publishable_` keys.
+ */
+export function buildSupabaseHeaders(apiKey, bearerToken, extra = {}) {
+  const headers = { apikey: apiKey, ...extra };
+  if (bearerToken && isJwtLike(bearerToken)) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+  return headers;
+}
+
+function describeAuthMode(apiKey, bearerToken) {
+  if (bearerToken && isJwtLike(bearerToken) && bearerToken !== apiKey) return 'user_jwt';
+  if (typeof apiKey === 'string' && apiKey.startsWith('sb_secret_')) return 'sb_secret';
+  if (typeof apiKey === 'string' && apiKey.startsWith('sb_publishable_')) return 'sb_publishable';
+  if (isJwtLike(apiKey)) return 'jwt_key';
+  return apiKey ? 'opaque_key' : 'none';
+}
+
+async function readErrorSnippet(resp) {
+  try {
+    const txt = await resp.text();
+    return txt.replace(/\s+/g, ' ').trim().slice(0, 240);
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Parses a numeric Strekas balance strictly; rejects null, undefined, NaN,
  * Infinity, booleans, empty strings, and negative numbers.
  */
@@ -57,18 +98,11 @@ export function createEconomyService(config = {}) {
     return clean;
   }
 
-  async function fetchSupabaseBalance(userId, authBearer) {
-    if (!hasSupabase || !authBearer) {
-      return { ok: false, balance: null, error: 'Missing Supabase credentials for balance lookup.' };
-    }
-    const headers = {
-      apikey: serviceRoleKey || anonOrFallbackKey,
-      Authorization: `Bearer ${authBearer}`,
-    };
+  async function queryBalanceWithHeaders(userId, apiKey, bearerToken) {
+    const headers = buildSupabaseHeaders(apiKey, bearerToken);
+    const mode = describeAuthMode(apiKey, bearerToken);
 
-    let invBalance = null;
-    let profBalance = null;
-
+    // 1. Primary source of truth (matches src/services/supabase.ts): player_inventory.strekas
     try {
       const invResp = await fetchImpl(
         `${supabaseUrl}/rest/v1/player_inventory?user_id=eq.${encodeURIComponent(userId)}&select=strekas&limit=1`,
@@ -77,17 +111,31 @@ export function createEconomyService(config = {}) {
       if (invResp.ok) {
         const rows = await invResp.json();
         if (Array.isArray(rows) && rows[0] && Object.prototype.hasOwnProperty.call(rows[0], 'strekas')) {
-          invBalance = parseStrictBalance(rows[0].strekas);
+          const invBalance = parseStrictBalance(rows[0].strekas);
+          if (invBalance !== null) {
+            return { ok: true, balance: invBalance, source: 'player_inventory' };
+          }
+          console.error(
+            `[streka-economy] Non-numeric player_inventory.strekas for user=${userId} (auth=${mode})`,
+          );
+        } else {
+          console.warn(
+            `[streka-economy] Empty player_inventory lookup for user=${userId} (auth=${mode}, rows=${Array.isArray(rows) ? rows.length : 'non-array'})`,
+          );
         }
+      } else {
+        const snippet = await readErrorSnippet(invResp);
+        console.error(
+          `[streka-economy] GET player_inventory failed: HTTP ${invResp.status} (auth=${mode}, user=${userId}) ${snippet}`,
+        );
       }
-    } catch {
-      /* checked below */
+    } catch (err) {
+      console.error(
+        `[streka-economy] GET player_inventory threw (auth=${mode}, user=${userId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
-    if (invBalance !== null) {
-      return { ok: true, balance: invBalance, source: 'player_inventory' };
-    }
-
+    // 2. Fallback source of truth (matches src/services/supabase.ts): profiles.coins
     try {
       const profResp = await fetchImpl(
         `${supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=coins&limit=1`,
@@ -96,15 +144,28 @@ export function createEconomyService(config = {}) {
       if (profResp.ok) {
         const rows = await profResp.json();
         if (Array.isArray(rows) && rows[0] && Object.prototype.hasOwnProperty.call(rows[0], 'coins')) {
-          profBalance = parseStrictBalance(rows[0].coins);
+          const profBalance = parseStrictBalance(rows[0].coins);
+          if (profBalance !== null) {
+            return { ok: true, balance: profBalance, source: 'profiles' };
+          }
+          console.error(
+            `[streka-economy] Non-numeric profiles.coins for user=${userId} (auth=${mode})`,
+          );
+        } else {
+          console.warn(
+            `[streka-economy] Empty profiles lookup for user=${userId} (auth=${mode}, rows=${Array.isArray(rows) ? rows.length : 'non-array'})`,
+          );
         }
+      } else {
+        const snippet = await readErrorSnippet(profResp);
+        console.error(
+          `[streka-economy] GET profiles failed: HTTP ${profResp.status} (auth=${mode}, user=${userId}) ${snippet}`,
+        );
       }
-    } catch {
-      /* checked below */
-    }
-
-    if (profBalance !== null) {
-      return { ok: true, balance: profBalance, source: 'profiles' };
+    } catch (err) {
+      console.error(
+        `[streka-economy] GET profiles threw (auth=${mode}, user=${userId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     return {
@@ -114,16 +175,37 @@ export function createEconomyService(config = {}) {
     };
   }
 
-  async function writeSupabaseBalance(userId, newBalance, authBearer) {
-    const clean = parseStrictBalance(newBalance);
-    if (clean === null || !hasSupabase || !authBearer) return false;
+  async function fetchSupabaseBalance(userId, userToken) {
+    if (!hasSupabase) {
+      console.error(`[streka-economy] Missing SUPABASE_URL or key for balance lookup (user=${userId})`);
+      return { ok: false, balance: null, error: 'Missing Supabase credentials for balance lookup.' };
+    }
 
-    const headers = {
-      'Content-Type': 'application/json',
-      apikey: serviceRoleKey || anonOrFallbackKey,
-      Authorization: `Bearer ${authBearer}`,
-      Prefer: 'return=representation',
+    // Attempt 1: service role key when configured (supports both legacy eyJ... JWT and new sb_secret_... keys)
+    if (serviceRoleKey) {
+      const res = await queryBalanceWithHeaders(userId, serviceRoleKey, serviceRoleKey);
+      if (res.ok) return { ...res, usedUserToken: false };
+    }
+
+    // Attempt 2: caller's verified Supabase user JWT with anon/publishable/fallback apikey (satisfies RLS auth.uid() = user_id)
+    if (userToken && isJwtLike(userToken)) {
+      const res = await queryBalanceWithHeaders(userId, anonOrFallbackKey, userToken);
+      if (res.ok) return { ...res, usedUserToken: true };
+    }
+
+    return {
+      ok: false,
+      balance: null,
+      error: 'Could not read verified Strekas balance from database.',
     };
+  }
+
+  async function patchBalanceWithHeaders(userId, clean, apiKey, bearerToken) {
+    const headers = buildSupabaseHeaders(apiKey, bearerToken, {
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation',
+    });
+    const mode = describeAuthMode(apiKey, bearerToken);
 
     let invOk = false;
     let profOk = false;
@@ -136,8 +218,19 @@ export function createEconomyService(config = {}) {
       if (r1.ok) {
         const rows = await r1.json().catch(() => null);
         invOk = !Array.isArray(rows) || rows.length > 0;
+        if (!invOk) {
+          console.warn(`[streka-economy] PATCH player_inventory matched 0 rows (auth=${mode}, user=${userId})`);
+        }
+      } else {
+        const snippet = await readErrorSnippet(r1);
+        console.error(
+          `[streka-economy] PATCH player_inventory failed: HTTP ${r1.status} (auth=${mode}, user=${userId}) ${snippet}`,
+        );
       }
-    } catch {
+    } catch (err) {
+      console.error(
+        `[streka-economy] PATCH player_inventory threw (auth=${mode}, user=${userId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
       invOk = false;
     }
 
@@ -149,12 +242,44 @@ export function createEconomyService(config = {}) {
       if (r2.ok) {
         const rows = await r2.json().catch(() => null);
         profOk = !Array.isArray(rows) || rows.length > 0;
+        if (!profOk) {
+          console.warn(`[streka-economy] PATCH profiles matched 0 rows (auth=${mode}, user=${userId})`);
+        }
+      } else {
+        const snippet = await readErrorSnippet(r2);
+        console.error(
+          `[streka-economy] PATCH profiles failed: HTTP ${r2.status} (auth=${mode}, user=${userId}) ${snippet}`,
+        );
       }
-    } catch {
+    } catch (err) {
+      console.error(
+        `[streka-economy] PATCH profiles threw (auth=${mode}, user=${userId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
       profOk = false;
     }
 
     return invOk || profOk;
+  }
+
+  async function writeSupabaseBalance(userId, newBalance, userToken, preferUserToken = false) {
+    const clean = parseStrictBalance(newBalance);
+    if (clean === null || !hasSupabase) return false;
+
+    if (!preferUserToken && serviceRoleKey) {
+      const ok = await patchBalanceWithHeaders(userId, clean, serviceRoleKey, serviceRoleKey);
+      if (ok) return true;
+    }
+
+    if (userToken && isJwtLike(userToken)) {
+      const ok = await patchBalanceWithHeaders(userId, clean, anonOrFallbackKey, userToken);
+      if (ok) return true;
+    }
+
+    if (preferUserToken && serviceRoleKey) {
+      return patchBalanceWithHeaders(userId, clean, serviceRoleKey, serviceRoleKey);
+    }
+
+    return false;
   }
 
   return {
@@ -166,8 +291,7 @@ export function createEconomyService(config = {}) {
     async getBalance(userId, userToken) {
       if (!userId || typeof userId !== 'string') return null;
       if (hasSupabase) {
-        const bearer = serviceRoleKey || userToken || '';
-        const res = await fetchSupabaseBalance(userId, bearer);
+        const res = await fetchSupabaseBalance(userId, userToken);
         if (res.ok && res.balance !== null) {
           setMemBalance(userId, res.balance);
           return res.balance;
@@ -194,11 +318,11 @@ export function createEconomyService(config = {}) {
       }
 
       return withUserLock(userId, async () => {
-        const bearer = serviceRoleKey || opts.userToken || '';
         let current = null;
+        let usedUserToken = false;
 
         if (hasSupabase) {
-          const readRes = await fetchSupabaseBalance(userId, bearer);
+          const readRes = await fetchSupabaseBalance(userId, opts.userToken);
           if (!readRes.ok || readRes.balance === null) {
             return {
               ok: false,
@@ -207,6 +331,7 @@ export function createEconomyService(config = {}) {
             };
           }
           current = readRes.balance;
+          usedUserToken = Boolean(readRes.usedUserToken);
         } else {
           if (!memBalances.has(userId)) {
             return {
@@ -234,7 +359,7 @@ export function createEconomyService(config = {}) {
         }
 
         if (hasSupabase) {
-          const persisted = await writeSupabaseBalance(userId, next, bearer);
+          const persisted = await writeSupabaseBalance(userId, next, opts.userToken, usedUserToken);
           if (!persisted) {
             return {
               ok: false,
@@ -257,13 +382,11 @@ export function createEconomyService(config = {}) {
       }
       if (hasSupabase) {
         try {
+          const key = serviceRoleKey || anonOrFallbackKey;
           const resp = await fetchImpl(
             `${supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,level&limit=1`,
             {
-              headers: {
-                apikey: serviceRoleKey || anonOrFallbackKey,
-                Authorization: `Bearer ${serviceRoleKey || anonOrFallbackKey}`,
-              },
+              headers: buildSupabaseHeaders(key, key),
             },
           );
           if (resp.ok) {

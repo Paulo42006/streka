@@ -2,6 +2,7 @@
 // STREKA BUNKER — Server API Routes (ESM, zero TypeScript runtime dependencies)
 // Exported contract: registerBunkerRoutes(app, deps)
 // ============================================================================
+import { buildSupabaseHeaders } from './economy.js';
 
 const BUNKER_MAX_OBJECTS = 80;
 const BUNKER_VIEW_DWELL_MS = 5000;
@@ -272,11 +273,7 @@ export function registerBunkerRoutes(app, deps) {
   }
 
   function sbServiceHeaders(extra = {}) {
-    return {
-      apikey: sb.serviceKey,
-      Authorization: `Bearer ${sb.serviceKey}`,
-      ...extra,
-    };
+    return buildSupabaseHeaders(sb.serviceKey, sb.serviceKey, extra);
   }
 
   async function loadBunker(userId) {

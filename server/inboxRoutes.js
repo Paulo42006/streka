@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { buildSupabaseHeaders } from './economy.js';
 
 const MIN_GIFT = 10;
 const MAX_GIFT = 5000;
@@ -128,12 +129,10 @@ export function registerInboxRoutes(app, deps) {
   async function sbRest(tableName, queryPath, options = {}) {
     if (!canUseTable(tableName)) return { ok: false, missing: false, data: null, status: 0 };
     try {
-      const headers = {
-        apikey: supabase.serviceKey,
-        Authorization: `Bearer ${supabase.serviceKey}`,
+      const headers = buildSupabaseHeaders(supabase.serviceKey, supabase.serviceKey, {
         'Content-Type': 'application/json',
         ...(options.headers || {}),
-      };
+      });
       const resp = await fetch(`${supabase.url}/rest/v1/${tableName}${queryPath}`, {
         method: options.method || 'GET',
         headers,
