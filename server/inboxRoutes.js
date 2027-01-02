@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { buildSupabaseHeaders } from './economy.js';
+import { buildSupabaseHeaders, isJwtLike } from './economy.js';
 
 const MIN_GIFT = 10;
 const MAX_GIFT = 5000;
@@ -90,6 +90,62 @@ function isMissingTableResponse(status, text) {
   return false;
 }
 
+function isMissingRpcResponse(status, text) {
+  if (status === 404) return true;
+  if (status >= 400 && status < 500) {
+    return /PGRST202|42883|could not find the function|does not exist/i.test(text || '');
+  }
+  return false;
+}
+
+function describeKeyMode(apiKey, bearerToken) {
+  if (bearerToken && isJwtLike(bearerToken) && bearerToken !== apiKey) return 'user_jwt';
+  if (typeof apiKey === 'string' && apiKey.startsWith('sb_secret_')) return 'sb_secret';
+  if (typeof apiKey === 'string' && apiKey.startsWith('sb_publishable_')) return 'sb_publishable';
+  if (isJwtLike(apiKey)) return 'jwt_key';
+  return apiKey ? 'opaque_key' : 'none';
+}
+
+function extractPgErrorMessage(errorText) {
+  if (!errorText) return '';
+  try {
+    const parsed = JSON.parse(errorText);
+    if (parsed && typeof parsed.message === 'string') return parsed.message;
+    if (parsed && typeof parsed.error === 'string') return parsed.error;
+  } catch {
+    /* raw text */
+  }
+  return String(errorText).replace(/\s+/g, ' ').trim();
+}
+
+function parseRpcDomainError(rawMessage) {
+  const msg = String(rawMessage || '');
+  const match = msg.match(
+    /\b(FORBIDDEN|INVALID_INPUT|SELF_GIFT|INVALID_AMOUNT|RECIPIENT_NOT_FOUND|SENDER_NOT_FOUND|BALANCE_UNAVAILABLE|DAILY_LIMIT_EXCEEDED|INSUFFICIENT_BALANCE|GIFT_NOT_FOUND|GIFT_FORBIDDEN|GIFT_ALREADY_CLAIMED):(.*)$/,
+  );
+  if (!match) return null;
+  const code = match[1];
+  const clean = match[2].trim() || msg;
+  const status =
+    code === 'GIFT_NOT_FOUND' || code === 'RECIPIENT_NOT_FOUND' || code === 'SENDER_NOT_FOUND'
+      ? 404
+      : code === 'FORBIDDEN' || code === 'GIFT_FORBIDDEN'
+        ? 403
+        : code === 'GIFT_ALREADY_CLAIMED'
+          ? 409
+          : code === 'BALANCE_UNAVAILABLE'
+            ? 503
+            : 400;
+  return { code, message: clean, status };
+}
+
+function logInboxFailure(op, target, status, authMode, errorText, extra = '') {
+  const snippet = String(errorText || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  console.error(
+    `[streka-inbox] ${op} ${target} failed: HTTP ${status} (auth=${authMode}${extra ? `, ${extra}` : ''}) ${snippet}`,
+  );
+}
+
 /**
  * Registers Unified Inbox (Gifts, Requests, Updates) HTTP routes on the Express app.
  * Uses Supabase REST persistence when `deps.supabase.hasServiceRole` is true,
@@ -119,22 +175,29 @@ export function registerInboxRoutes(app, deps) {
   const claimingGiftIds = new Set();
   const sendingUserIds = new Set();
 
-  // Track if a Supabase table isn't provisioned yet so we fall back cleanly without log spam
+  // Track if a Supabase table or RPC isn't provisioned yet so we fall back cleanly without log spam
   const missingTables = new Set();
+  const missingRpcs = new Set();
 
   function canUseTable(tableName) {
     return Boolean(supabase?.hasServiceRole && supabase?.url && supabase?.serviceKey && !missingTables.has(tableName));
   }
 
+  function canUseRpc(fnName) {
+    return Boolean(supabase?.configured && supabase?.url && (supabase?.serviceKey || supabase?.key) && !missingRpcs.has(fnName));
+  }
+
   async function sbRest(tableName, queryPath, options = {}) {
     if (!canUseTable(tableName)) return { ok: false, missing: false, data: null, status: 0 };
+    const method = options.method || 'GET';
+    const mode = describeKeyMode(supabase.serviceKey, supabase.serviceKey);
     try {
       const headers = buildSupabaseHeaders(supabase.serviceKey, supabase.serviceKey, {
         'Content-Type': 'application/json',
         ...(options.headers || {}),
       });
       const resp = await fetch(`${supabase.url}/rest/v1/${tableName}${queryPath}`, {
-        method: options.method || 'GET',
+        method,
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       });
@@ -142,8 +205,10 @@ export function registerInboxRoutes(app, deps) {
       if (!resp.ok) {
         if (isMissingTableResponse(resp.status, text)) {
           missingTables.add(tableName);
+          console.warn(`[streka-inbox] Table ${tableName} not provisioned (HTTP ${resp.status}); using in-memory fallback.`);
           return { ok: false, missing: true, data: null, status: resp.status };
         }
+        logInboxFailure(method, tableName, resp.status, mode, text);
         return { ok: false, missing: false, data: null, status: resp.status, errorText: text };
       }
       if (!text) return { ok: true, missing: false, data: null, status: resp.status };
@@ -153,14 +218,81 @@ export function registerInboxRoutes(app, deps) {
         return { ok: true, missing: false, data: null, status: resp.status };
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      logInboxFailure(method, tableName, 0, mode, errMsg);
       return {
         ok: false,
         missing: false,
         data: null,
         status: 0,
-        errorText: err instanceof Error ? err.message : String(err),
+        errorText: errMsg,
       };
     }
+  }
+
+  /**
+   * Calls an atomic SECURITY DEFINER PostgreSQL RPC via PostgREST (`/rest/v1/rpc/<fnName>`).
+   * Tries `serviceKey` first (using `buildSupabaseHeaders` so `sb_secret_...` works), then falls
+   * back to the caller's verified user JWT if service-role auth is unavailable or rejected.
+   */
+  async function sbRpc(fnName, params, userToken = '') {
+    if (!canUseRpc(fnName)) return { ok: false, missing: true, data: null, status: 0 };
+
+    const attempts = [];
+    if (supabase.serviceKey) {
+      attempts.push({ apiKey: supabase.serviceKey, bearer: supabase.serviceKey });
+    }
+    if (userToken && isJwtLike(userToken) && (supabase.key || supabase.serviceKey)) {
+      attempts.push({ apiKey: supabase.key || supabase.serviceKey, bearer: userToken });
+    }
+
+    let lastFailure = { ok: false, missing: false, data: null, status: 0, errorText: '' };
+
+    for (const att of attempts) {
+      const mode = describeKeyMode(att.apiKey, att.bearer);
+      try {
+        const headers = buildSupabaseHeaders(att.apiKey, att.bearer, {
+          'Content-Type': 'application/json',
+        });
+        const resp = await fetch(`${supabase.url}/rest/v1/rpc/${fnName}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(params),
+        });
+        const text = await resp.text();
+        if (resp.ok) {
+          try {
+            return { ok: true, missing: false, data: text ? JSON.parse(text) : null, status: resp.status };
+          } catch {
+            return { ok: true, missing: false, data: null, status: resp.status };
+          }
+        }
+        if (isMissingRpcResponse(resp.status, text)) {
+          missingRpcs.add(fnName);
+          console.warn(
+            `[streka-inbox] RPC ${fnName} not found (HTTP ${resp.status}, auth=${mode}); run supabase/migration_atomic_gifts.sql. Falling back to REST.`,
+          );
+          return { ok: false, missing: true, data: null, status: resp.status, errorText: text };
+        }
+        const pgMsg = extractPgErrorMessage(text);
+        const domainErr = parseRpcDomainError(pgMsg);
+        if (domainErr) {
+          return { ok: false, missing: false, data: null, status: domainErr.status, domainError: domainErr, errorText: pgMsg };
+        }
+        logInboxFailure('RPC', fnName, resp.status, mode, text);
+        lastFailure = { ok: false, missing: false, data: null, status: resp.status, errorText: pgMsg };
+        // Retry with userToken ONLY on auth/permission rejection (401/403)
+        if (resp.status !== 401 && resp.status !== 403) {
+          return lastFailure;
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        logInboxFailure('RPC', fnName, 0, mode, errMsg);
+        lastFailure = { ok: false, missing: false, data: null, status: 0, errorText: errMsg };
+      }
+    }
+
+    return lastFailure;
   }
 
   function rememberGift(gift) {
@@ -427,6 +559,51 @@ export function registerInboxRoutes(app, deps) {
         24,
       );
 
+      // Primary path: single atomic PostgreSQL transaction via send_streka_gift RPC
+      if (canUseRpc('send_streka_gift')) {
+        const rpcRes = await sbRpc(
+          'send_streka_gift',
+          {
+            p_sender_id: senderId,
+            p_recipient_id: recipientUserId,
+            p_amount: rawAmount,
+            p_message: message,
+            p_sender_name: senderName,
+            p_recipient_name: recipientName,
+          },
+          caller.token,
+        );
+        if (rpcRes.ok && rpcRes.data && rpcRes.data.gift) {
+          const gift = mapGiftRow(rpcRes.data.gift);
+          const senderBalance = Number(rpcRes.data.sender_balance);
+          const dailyGiftSentToday = Number(rpcRes.data.daily_gift_sent_today) || sentToday + rawAmount;
+          const dailyGiftRemaining =
+            typeof rpcRes.data.daily_gift_remaining === 'number'
+              ? Math.max(0, rpcRes.data.daily_gift_remaining)
+              : Math.max(0, DAILY_GIFT_LIMIT - dailyGiftSentToday);
+          rememberGift(gift);
+          addMemDailySent(senderId, day, rawAmount);
+          emitToUser(recipientUserId, 'inbox_gift_received', { gift });
+          res.json({
+            ok: true,
+            gift,
+            senderBalance: Number.isFinite(senderBalance) ? senderBalance : undefined,
+            dailyGiftSentToday,
+            dailyGiftRemaining,
+          });
+          return;
+        }
+        if (rpcRes.domainError) {
+          res.status(rpcRes.domainError.status).json({ error: rpcRes.domainError.message });
+          return;
+        }
+        if (!rpcRes.missing) {
+          res.status(500).json({ error: 'Could not complete gift transfer. Please try again.' });
+          return;
+        }
+      }
+
+      // Fallback path (when migration_atomic_gifts.sql has not been applied yet):
       // Atomically validate & deduct from sender balance first
       const deduct = await economy.adjustBalance(senderId, -rawAmount, { userToken: caller.token });
       if (!deduct || !deduct.ok || typeof deduct.balance !== 'number' || !Number.isFinite(deduct.balance) || deduct.balance < 0) {
@@ -474,6 +651,14 @@ export function registerInboxRoutes(app, deps) {
         if (ins.ok && Array.isArray(ins.data) && ins.data[0]) {
           gift = mapGiftRow(ins.data[0]);
         } else if (!ins.ok && !ins.missing) {
+          logInboxFailure(
+            'INSERT_ROLLBACK',
+            'inbox_gifts',
+            ins.status || 0,
+            describeKeyMode(supabase.serviceKey, supabase.serviceKey),
+            ins.errorText || 'unknown insert failure',
+            `sender=${senderId}, recipient=${recipientUserId}, amount=${rawAmount}`,
+          );
           // Database write failed (not missing table) -> refund sender atomically
           await economy.adjustBalance(senderId, rawAmount, { userToken: caller.token }).catch(() => {});
           res.status(500).json({ error: 'Could not record gift transfer. Your Strekas were refunded.' });
@@ -524,6 +709,37 @@ export function registerInboxRoutes(app, deps) {
 
     claimingGiftIds.add(giftId);
     try {
+      // Primary path: single atomic PostgreSQL transaction via claim_streka_gift RPC
+      if (canUseRpc('claim_streka_gift')) {
+        const rpcRes = await sbRpc(
+          'claim_streka_gift',
+          {
+            p_gift_id: giftId,
+            p_recipient_id: userId,
+          },
+          caller.token,
+        );
+        if (rpcRes.ok && rpcRes.data && rpcRes.data.gift) {
+          const claimedGift = mapGiftRow(rpcRes.data.gift);
+          const newBalance = Number(rpcRes.data.new_balance);
+          rememberGift(claimedGift);
+          res.json({
+            ok: true,
+            gift: claimedGift,
+            newBalance: Number.isFinite(newBalance) ? newBalance : undefined,
+          });
+          return;
+        }
+        if (rpcRes.domainError) {
+          res.status(rpcRes.domainError.status).json({ error: rpcRes.domainError.message });
+          return;
+        }
+        if (!rpcRes.missing) {
+          res.status(500).json({ error: 'Could not claim gift right now. Please try again.' });
+          return;
+        }
+      }
+
       const nowIso = new Date().toISOString();
       let claimedGift = null;
       let persistedInDb = false;
