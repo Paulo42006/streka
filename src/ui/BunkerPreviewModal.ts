@@ -521,6 +521,8 @@ export class BunkerPreviewModal {
 
     const titleText = b.title ? `${b.title}` : `${ownerName}'s Bunker`;
 
+    const prevBodyScroll = this.backdrop.querySelector<HTMLElement>('.bkr-body')?.scrollTop ?? 0;
+
     this.backdrop.innerHTML = `
       <div class="bkr-modal" style="--bkr-accent:${esc(theme.accentColor)};--bkr-glow:${esc(lighting.glowColor)}">
         <div class="bkr-header">
@@ -539,7 +541,8 @@ export class BunkerPreviewModal {
           <button type="button" class="mkt-btn bkr-close" data-bkr-close title="Close (Esc)">✕</button>
         </div>
 
-        <div class="bkr-hero" style="background:linear-gradient(155deg, ${esc(backdropDef.skyTop)} 0%, ${esc(theme.wallColor)} 58%, ${esc(theme.floorColor)} 100%)">
+        <div class="bkr-body">
+          <div class="bkr-hero" style="background:linear-gradient(155deg, ${esc(backdropDef.skyTop)} 0%, ${esc(theme.wallColor)} 58%, ${esc(theme.floorColor)} 100%)">
           <div class="bkr-hero-badges">
             <span class="bkr-env-badge">🎨 Theme: <b>${esc(theme.name)}</b></span>
             <span class="bkr-env-badge">💡 Lighting: <b>${esc(lighting.name)}</b></span>
@@ -608,12 +611,16 @@ export class BunkerPreviewModal {
           <div class="bkr-catalog-grid">${itemsHtml}</div>
         </div>
 
-        <div class="bkr-phase2-teaser">
-          <span class="bkr-p2-badge">PHASE 2</span>
-          <span><b>Interactive 2D Bunker Room & Real-Time Builder arriving in Phase 2</b> — walk, bounce, test every weapon at your shooting range, and customize up to ${BUNKER_MAX_OBJECTS} objects across 3 floors.</span>
+          <div class="bkr-phase2-teaser">
+            <span class="bkr-p2-badge">PHASE 2</span>
+            <span><b>Interactive 2D Bunker Room & Real-Time Builder arriving in Phase 2</b> — walk, bounce, test every weapon at your shooting range, and customize up to ${BUNKER_MAX_OBJECTS} objects across 3 floors.</span>
+          </div>
         </div>
       </div>
     `;
+
+    const bodyEl = this.backdrop.querySelector<HTMLElement>('.bkr-body');
+    if (bodyEl && prevBodyScroll > 0) bodyEl.scrollTop = prevBodyScroll;
 
     this.bindEvents();
   }

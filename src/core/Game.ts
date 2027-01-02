@@ -1113,6 +1113,9 @@ export class Game {
 
   private syncInteractiveUiState(): void {
     const uiOpen = Boolean(this.chat?.typing || this.adminPanel?.isOpen || this.bunkerPreviewModal?.isOpen || this.profileModal?.isOpen || this.inboxModal?.isOpen);
+    if (!uiOpen && this.state === 'menu') {
+      this.renderDirty = true;
+    }
     const cursorUnlocked = uiOpen || this.tabHeld || this.gpTabHeld || this.world?.match.phase === 'ended';
     if (this.state === 'playing' && this.world?.match.phase !== 'ended') {
       this.input.enabled = !uiOpen && !this.isSpectating;
@@ -2007,14 +2010,19 @@ export class Game {
     if (this.endedHandled && this.nextMatchAt > 0 && (this.netRole === 'host' || this.netRole === 'client')) {
       this.hud.updateEndCountdown(Math.max(0, Math.ceil((this.nextMatchAt - Date.now()) / 1000)));
     }
-    // In Lobby Menu, pace background attract canvas at ~30 Hz so Lobby UI & live skin previews stay silky-smooth;
-    // in live matches, render every native frame (60 / 120 / 144 Hz).
+    // In Lobby Menu, pace background attract canvas at ~30 Hz (and pause repainting while heavy modals are open)
+    // so Lobby UI & modals stay locked at 60 FPS; in live matches, render every native frame (60 / 120 / 144 Hz).
     if (this.state === 'menu') {
-      this.menuRenderAcc += rawDt;
-      if (this.menuRenderAcc >= 1 / 30 || this.renderDirty) {
-        this.menuRenderAcc = 0;
-        this.renderDirty = false;
-        this.render();
+      const heavyModalOpen = Boolean(
+        this.bunkerPreviewModal?.isOpen || this.profileModal?.isOpen || this.inboxModal?.isOpen || this.adminPanel?.isOpen,
+      );
+      if (!heavyModalOpen) {
+        this.menuRenderAcc += rawDt;
+        if (this.menuRenderAcc >= 1 / 30 || this.renderDirty) {
+          this.menuRenderAcc = 0;
+          this.renderDirty = false;
+          this.render();
+        }
       }
     } else {
       this.menuRenderAcc = 0;

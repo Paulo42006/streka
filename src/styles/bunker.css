@@ -9,29 +9,45 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(5, 8, 13, 0.78);
-  backdrop-filter: blur(5px);
+  /* Zero backdrop-filter for locked 60 FPS GPU compositor performance over live canvas */
+  background: rgba(5, 8, 13, 0.86);
 }
 
 .bkr-modal {
-  width: min(760px, 95vw);
-  max-height: 90vh;
-  overflow-y: auto;
+  width: min(780px, 95vw);
+  max-height: min(88vh, 840px);
+  overflow: hidden;
   background: linear-gradient(165deg, #131823 0%, #0b0f17 100%);
   border: 1px solid rgba(245, 185, 66, 0.45);
   border-radius: 12px;
-  padding: 16px 18px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  box-shadow: 0 26px 70px rgba(0, 0, 0, 0.78), 0 0 28px var(--bkr-glow, rgba(245, 185, 66, 0.14));
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
+  contain: layout style;
 }
 
 .bkr-header {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(11, 15, 23, 0.96);
+}
+
+.bkr-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 14px 18px 16px;
+  scrollbar-width: thin;
 }
 
 .bkr-title-block {
@@ -98,6 +114,7 @@
 
 /* Hero theme preview card */
 .bkr-hero {
+  flex-shrink: 0;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   padding: 12px 14px;
@@ -105,7 +122,6 @@
   flex-direction: column;
   gap: 10px;
   position: relative;
-  overflow: hidden;
 }
 
 .bkr-hero-badges {
@@ -260,6 +276,7 @@
 
 /* Status & Guest banners */
 .bkr-banner {
+  flex-shrink: 0;
   padding: 8px 11px;
   border-radius: 7px;
   font-size: 12.5px;
@@ -288,6 +305,7 @@
 
 /* Sections */
 .bkr-section {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -484,13 +502,11 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
-  max-height: 220px;
-  overflow-y: auto;
-  padding-right: 4px;
+  contain: layout style;
 }
 
 .bkr-item-card {
-  background: rgba(14, 18, 27, 0.92);
+  background: rgba(14, 18, 27, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.09);
   border-left: 3px solid var(--item-accent, var(--gold));
   border-radius: 7px;
@@ -498,6 +514,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  contain: layout style paint;
 }
 
 .bkr-item-card.unlocked {
@@ -571,6 +588,7 @@
 
 /* Phase 2 Teaser Banner */
 .bkr-phase2-teaser {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 10px;
