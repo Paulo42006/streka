@@ -137,6 +137,8 @@ export class ProfileModal {
   private giftAmountDraft = '100';
   private giftMsgDraft = '';
   private giftBusy = false;
+  private giftCooldownUntil = 0;
+  private giftCooldownTimer = 0;
   private giftFeedback = '';
   private giftFeedbackErr = false;
   private devInfoOpen = false;
@@ -171,6 +173,8 @@ export class ProfileModal {
     this.giftAmountDraft = '100';
     this.giftMsgDraft = '';
     this.giftBusy = false;
+    this.clearGiftCooldownTimer();
+    this.giftCooldownUntil = 0;
     this.giftFeedback = '';
     this.giftFeedbackErr = false;
     this.devInfoOpen = false;
@@ -245,6 +249,7 @@ export class ProfileModal {
 
   close(): void {
     this.fetchToken++;
+    this.clearGiftCooldownTimer();
     if (this.keyHandler) {
       window.removeEventListener('keydown', this.keyHandler, true);
       this.keyHandler = null;
@@ -428,6 +433,16 @@ export class ProfileModal {
             const parsedAmt = Math.floor(Number(this.giftAmountDraft) || 0);
             const invalidAmt = !Number.isFinite(parsedAmt) || parsedAmt < 10 || parsedAmt > 5000;
             const cantAfford = !invalidAmt && parsedAmt > p.coins;
+            const cooldownRemMs = Math.max(0, this.giftCooldownUntil - Date.now());
+            const cooldownSec = cooldownRemMs > 0 ? Math.ceil(cooldownRemMs / 1000) : 0;
+            const sendDisabled = this.giftBusy || cooldownRemMs > 0 || invalidAmt || cantAfford;
+            const sendLabel = this.giftBusy
+              ? 'Sending...'
+              : cooldownRemMs >= 1000
+                ? `Wait ${cooldownSec}s...`
+                : cooldownRemMs > 0
+                  ? 'Wait...'
+                  : 'Send';
             return `<form class="pm-gift-drawer" id="pmGiftForm">
               <div class="pm-gift-drawer-head">
                 <span>🎁 Send Strekas Gift to ${esc(displayName)}</span>
@@ -442,7 +457,7 @@ export class ProfileModal {
               <div class="pm-gift-row">
                 <input id="pmGiftAmount" class="text-input" type="number" min="10" max="5000" step="1" value="${esc(this.giftAmountDraft)}" placeholder="10 – 5000" style="width:120px;font-family:var(--font-mono);" />
                 <input id="pmGiftMsg" class="text-input" type="text" maxlength="140" value="${esc(this.giftMsgDraft)}" placeholder="Optional note (max 140 chars)..." style="flex:1;" />
-                <button type="submit" class="play-btn" style="padding:7px 14px;font-size:12.5px;" ${this.giftBusy || invalidAmt || cantAfford ? 'disabled' : ''}>${this.giftBusy ? 'Sending...' : 'Send'}</button>
+                <button type="submit" class="play-btn" data-pm-gift-submit style="padding:7px 14px;font-size:12.5px;" ${sendDisabled ? 'disabled' : ''}>${sendLabel}</button>
               </div>
               ${cantAfford ? `<div class="pm-gift-feedback err">Insufficient Strekas balance (${p.coins.toLocaleString()} available).</div>` : ''}
               ${this.giftFeedback ? `<div class="pm-gift-feedback ${this.giftFeedbackErr ? 'err' : 'ok'}">${esc(this.giftFeedback)}</div>` : ''}
@@ -721,7 +736,7 @@ export class ProfileModal {
 
     this.backdrop.querySelector<HTMLFormElement>('#pmGiftForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (this.giftBusy) return;
+      if (this.giftBusy || Date.now() < this.giftCooldownUntil) return;
       const amount = Math.floor(Number(this.giftAmountDraft));
       if (!Number.isFinite(amount) || amount < 10 || amount > 5000) {
         this.giftFeedback = 'Enter a whole amount between 10 and 5,000 Strekas.';
@@ -771,14 +786,53 @@ export class ProfileModal {
         this.giftMsgDraft = '';
         this.giftFeedback = `Sent ${amount.toLocaleString()} Strekas to ${recipientName}! (${res.dailyGiftRemaining.toLocaleString()} daily limit remaining)`;
         this.giftFeedbackErr = false;
+        this.startGiftCooldown(5000);
       } catch (err) {
         this.giftFeedback = err instanceof Error ? err.message : 'Gift transfer failed.';
         this.giftFeedbackErr = true;
+        this.startGiftCooldown(600);
       } finally {
         this.giftBusy = false;
         if (this.isOpen) this.render();
       }
     });
+  }
+
+  private clearGiftCooldownTimer(): void {
+    if (this.giftCooldownTimer) {
+      window.clearInterval(this.giftCooldownTimer);
+      this.giftCooldownTimer = 0;
+    }
+  }
+
+  private startGiftCooldown(durationMs: number): void {
+    this.clearGiftCooldownTimer();
+    this.giftCooldownUntil = Date.now() + durationMs;
+    const tick = (): void => {
+      if (!this.isOpen) {
+        this.clearGiftCooldownTimer();
+        return;
+      }
+      const rem = Math.max(0, this.giftCooldownUntil - Date.now());
+      const btn = this.backdrop?.querySelector<HTMLButtonElement>('[data-pm-gift-submit]');
+      if (rem <= 0) {
+        this.clearGiftCooldownTimer();
+        this.giftCooldownUntil = 0;
+        if (btn) {
+          const parsedAmt = Math.floor(Number(this.giftAmountDraft) || 0);
+          const invalidAmt = !Number.isFinite(parsedAmt) || parsedAmt < 10 || parsedAmt > 5000;
+          const cantAfford = !invalidAmt && parsedAmt > this.deps.profile.coins;
+          btn.textContent = 'Send';
+          btn.disabled = this.giftBusy || invalidAmt || cantAfford;
+        }
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = rem >= 1000 ? `Wait ${Math.ceil(rem / 1000)}s...` : 'Wait...';
+      }
+    };
+    this.giftCooldownTimer = window.setInterval(tick, 250);
   }
 
   private bindDevInfoEvents(targetUserId: string | null, targetGuestId: string | null, callsign: string): void {

@@ -4,6 +4,9 @@ import { buildSupabaseHeaders, isJwtLike } from './economy.js';
 const MIN_GIFT = 10;
 const MAX_GIFT = 5000;
 const DAILY_GIFT_LIMIT = 5000;
+const GIFT_COOLDOWN_MS = 5000;
+const GIFT_BURST_WINDOW_MS = 60_000;
+const GIFT_BURST_MAX = 5;
 const MAX_MESSAGE_LEN = 140;
 const MAX_MEM_GIFTS = 2000;
 const MAX_MEM_REQUESTS = 2000;
@@ -121,7 +124,7 @@ function extractPgErrorMessage(errorText) {
 function parseRpcDomainError(rawMessage) {
   const msg = String(rawMessage || '');
   const match = msg.match(
-    /\b(FORBIDDEN|INVALID_INPUT|SELF_GIFT|INVALID_AMOUNT|RECIPIENT_NOT_FOUND|SENDER_NOT_FOUND|BALANCE_UNAVAILABLE|DAILY_LIMIT_EXCEEDED|INSUFFICIENT_BALANCE|GIFT_NOT_FOUND|GIFT_FORBIDDEN|GIFT_ALREADY_CLAIMED):(.*)$/,
+    /\b(FORBIDDEN|INVALID_INPUT|SELF_GIFT|INVALID_AMOUNT|RECIPIENT_NOT_FOUND|SENDER_NOT_FOUND|BALANCE_UNAVAILABLE|DAILY_LIMIT_EXCEEDED|INSUFFICIENT_BALANCE|GIFT_NOT_FOUND|GIFT_FORBIDDEN|GIFT_ALREADY_CLAIMED|GIFT_COOLDOWN|GIFT_RATE_LIMIT):(.*)$/,
   );
   if (!match) return null;
   const code = match[1];
@@ -133,10 +136,19 @@ function parseRpcDomainError(rawMessage) {
         ? 403
         : code === 'GIFT_ALREADY_CLAIMED'
           ? 409
-          : code === 'BALANCE_UNAVAILABLE'
-            ? 503
-            : 400;
-  return { code, message: clean, status };
+          : code === 'GIFT_COOLDOWN' || code === 'GIFT_RATE_LIMIT'
+            ? 429
+            : code === 'BALANCE_UNAVAILABLE'
+              ? 503
+              : 400;
+  let retryAfterSec;
+  if (code === 'GIFT_COOLDOWN') {
+    const secMatch = clean.match(/(\d+)\s*s\b/i);
+    retryAfterSec = secMatch ? Math.max(1, Number(secMatch[1])) : 5;
+  } else if (code === 'GIFT_RATE_LIMIT') {
+    retryAfterSec = 15;
+  }
+  return { code, message: clean, status, retryAfterSec };
 }
 
 function logInboxFailure(op, target, status, authMode, errorText, extra = '') {
@@ -170,6 +182,49 @@ export function registerInboxRoutes(app, deps) {
   const memUpdates = [{ ...SEED_UPDATE }];
   /** @type {Map<string, number>} key = `${senderId}:${utcDay}` */
   const memDailySent = new Map();
+  /** @type {Map<string, number[]>} per-sender recent gift timestamps (rolling 60s burst guard) */
+  const memSenderGiftTimes = new Map();
+
+  function checkSenderBurstLimit(senderId, now = Date.now()) {
+    const cutoff = now - GIFT_BURST_WINDOW_MS;
+    const raw = memSenderGiftTimes.get(senderId);
+    if (!raw || raw.length === 0) return null;
+    const recent = raw.filter((ts) => ts > cutoff);
+    if (recent.length !== raw.length) {
+      if (recent.length > 0) memSenderGiftTimes.set(senderId, recent);
+      else memSenderGiftTimes.delete(senderId);
+    }
+    if (recent.length === 0) return null;
+    const latest = recent[recent.length - 1];
+    if (now - latest < GIFT_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((GIFT_COOLDOWN_MS - (now - latest)) / 1000));
+      return {
+        error: `Please wait ${retryAfterSec}s before sending another gift.`,
+        retryAfterSec,
+      };
+    }
+    if (recent.length >= GIFT_BURST_MAX) {
+      const oldestInWindow = recent[0];
+      const retryAfterSec = Math.max(1, Math.ceil((GIFT_BURST_WINDOW_MS - (now - oldestInWindow)) / 1000));
+      return {
+        error: `Too many gifts sent recently (max ${GIFT_BURST_MAX} per minute). Please wait ${retryAfterSec}s.`,
+        retryAfterSec,
+      };
+    }
+    return null;
+  }
+
+  function recordSenderGiftTime(senderId, now = Date.now()) {
+    const cutoff = now - GIFT_BURST_WINDOW_MS;
+    const prev = memSenderGiftTimes.get(senderId) || [];
+    const next = prev.filter((ts) => ts > cutoff);
+    next.push(now);
+    memSenderGiftTimes.set(senderId, next);
+    if (memSenderGiftTimes.size > 2000) {
+      const oldestKey = memSenderGiftTimes.keys().next().value;
+      if (oldestKey) memSenderGiftTimes.delete(oldestKey);
+    }
+  }
 
   // Per-gift atomic claim lock & per-sender send lock to prevent concurrent double-claims or cap bypass
   const claimingGiftIds = new Set();
@@ -526,7 +581,16 @@ export function registerInboxRoutes(app, deps) {
     }
 
     if (sendingUserIds.has(senderId)) {
-      res.status(429).json({ error: 'Another gift transfer is currently processing. Please wait a moment.' });
+      res.status(429).json({
+        error: 'Another gift transfer is currently processing. Please wait a moment.',
+        retryAfterSec: 2,
+      });
+      return;
+    }
+
+    const burstBlocked = checkSenderBurstLimit(senderId);
+    if (burstBlocked) {
+      res.status(429).json(burstBlocked);
       return;
     }
 
@@ -583,6 +647,7 @@ export function registerInboxRoutes(app, deps) {
               : Math.max(0, DAILY_GIFT_LIMIT - dailyGiftSentToday);
           rememberGift(gift);
           addMemDailySent(senderId, day, rawAmount);
+          recordSenderGiftTime(senderId);
           emitToUser(recipientUserId, 'inbox_gift_received', { gift });
           res.json({
             ok: true,
@@ -594,7 +659,12 @@ export function registerInboxRoutes(app, deps) {
           return;
         }
         if (rpcRes.domainError) {
-          res.status(rpcRes.domainError.status).json({ error: rpcRes.domainError.message });
+          res.status(rpcRes.domainError.status).json({
+            error: rpcRes.domainError.message,
+            ...(typeof rpcRes.domainError.retryAfterSec === 'number'
+              ? { retryAfterSec: rpcRes.domainError.retryAfterSec }
+              : {}),
+          });
           return;
         }
         if (!rpcRes.missing) {
@@ -668,6 +738,7 @@ export function registerInboxRoutes(app, deps) {
 
       rememberGift(gift);
       addMemDailySent(senderId, day, rawAmount);
+      recordSenderGiftTime(senderId);
       const dailyGiftSentToday = sentToday + rawAmount;
       const dailyGiftRemaining = Math.max(0, DAILY_GIFT_LIMIT - dailyGiftSentToday);
 

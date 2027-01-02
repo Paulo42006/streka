@@ -468,14 +468,15 @@ export function registerBunkerRoutes(app, deps) {
     const viewedRecently = lastView !== null && now - lastView < BUNKER_COOLDOWN_MS;
     const likedRecently = lastLike !== null && now - lastLike < BUNKER_COOLDOWN_MS;
 
+    const isOwner = Boolean(visitor.userId && visitor.userId.toLowerCase() === ownerId.toLowerCase());
     return {
       canViewNow: !viewedRecently,
-      canLikeNow: !likedRecently,
+      canLikeNow: !isOwner && !likedRecently,
       viewedRecently,
       likedRecently,
-      isOwner: Boolean(visitor.userId && visitor.userId === ownerId),
+      isOwner,
       nextViewEligibleAt: viewedRecently ? lastView + BUNKER_COOLDOWN_MS : null,
-      nextLikeEligibleAt: likedRecently ? lastLike + BUNKER_COOLDOWN_MS : null,
+      nextLikeEligibleAt: !isOwner && likedRecently ? lastLike + BUNKER_COOLDOWN_MS : null,
     };
   }
 
@@ -926,6 +927,11 @@ export function registerBunkerRoutes(app, deps) {
     const visitor = await resolveVisitor(req, req.body?.guestId);
     if (!visitor) {
       res.status(400).json({ ok: false, error: 'Visitor identity (account JWT or guestId) is required.' });
+      return;
+    }
+
+    if (visitor.userId && visitor.userId.toLowerCase() === ownerId.toLowerCase()) {
+      res.status(403).json({ ok: false, error: 'You cannot like your own bunker.' });
       return;
     }
 

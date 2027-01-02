@@ -245,6 +245,15 @@
   color: #bbf7d0;
 }
 
+.bkr-like-btn.owner-muted,
+.bkr-like-btn.owner-muted:disabled {
+  cursor: default;
+  opacity: 0.72;
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #94a3b8;
+}
+
 /* 5-second dwell view progress */
 .bkr-dwell-wrap {
   display: flex;

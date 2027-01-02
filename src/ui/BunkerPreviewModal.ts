@@ -294,6 +294,7 @@ export class BunkerPreviewModal {
 
   private async handleLikeClick(): Promise<void> {
     if (!this.target || !this.bunker || this.likeBusy) return;
+    if (this.viewerState.isOwner || this.target.isOwner) return;
     if (this.viewerState.likedRecently) {
       const rem = formatCooldownRemaining(this.viewerState.nextLikeEligibleAt);
       this.setNotice(rem ? `Already liked — next like available in ${rem}.` : 'Already liked in the last 24h.', 'info');
@@ -403,12 +404,14 @@ export class BunkerPreviewModal {
     const objPct = Math.min(100, Math.round((objCount / BUNKER_MAX_OBJECTS) * 100));
 
     const likeCooldown = formatCooldownRemaining(this.viewerState.nextLikeEligibleAt);
-    const likeDisabled = this.likeBusy || this.viewerState.likedRecently;
-    const likeLabel = this.likeBusy
-      ? 'Liking...'
-      : this.viewerState.likedRecently
-        ? `👍 Liked${likeCooldown ? ` (${likeCooldown})` : ''}`
-        : '👍 Like Bunker';
+    const likeDisabled = isOwner || this.likeBusy || this.viewerState.likedRecently;
+    const likeLabel = isOwner
+      ? '🏠 Your Bunker'
+      : this.likeBusy
+        ? 'Liking...'
+        : this.viewerState.likedRecently
+          ? `👍 Liked${likeCooldown ? ` (${likeCooldown})` : ''}`
+          : '👍 Like Bunker';
 
     const unlockedAchievements =
       this.target.unlockedAchievements ?? (isOwner ? this.deps.getUnlockedAchievements?.() ?? [] : []);
@@ -565,7 +568,7 @@ export class BunkerPreviewModal {
               </div>
               <div class="bkr-cap-bar"><i style="width:${objPct}%"></i></div>
             </div>
-            <button type="button" class="bkr-like-btn ${this.viewerState.likedRecently ? 'liked' : ''}" data-bkr-like ${likeDisabled ? 'disabled' : ''}>
+            <button type="button" class="bkr-like-btn ${isOwner ? 'owner-muted' : this.viewerState.likedRecently ? 'liked' : ''}" data-bkr-like ${likeDisabled ? 'disabled' : ''} ${isOwner ? 'title="You cannot like your own bunker."' : ''}>
               ${esc(likeLabel)}
             </button>
           </div>
