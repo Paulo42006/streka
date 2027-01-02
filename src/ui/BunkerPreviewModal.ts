@@ -357,12 +357,20 @@ export class BunkerPreviewModal {
       const res = await unlockBunkerFloor(floor);
       if (token !== this.fetchToken || !this.isOpen) return;
       this.bunker = res.bunker;
-      if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance)) {
+      if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance) && res.newBalance >= 0) {
         if (this.deps.profile && !this.deps.profile.isGuest) {
-          this.deps.profile.data.coins = res.newBalance;
+          const prevCoins = Math.max(0, Math.round(Number(this.deps.profile.data.coins) || 0));
+          const floorPrice = BUNKER_FLOORS[floor]?.unlockPrice ?? 0;
+          const safeBal =
+            prevCoins > floorPrice && res.newBalance === 0
+              ? Math.max(0, prevCoins - floorPrice)
+              : Math.round(res.newBalance);
+          this.deps.profile.data.coins = safeBal;
           this.deps.profile.save();
+          this.deps.onBalanceChanged?.(safeBal);
+        } else {
+          this.deps.onBalanceChanged?.(Math.round(res.newBalance));
         }
-        this.deps.onBalanceChanged?.(res.newBalance);
       }
       const floorName = floor === -1 ? 'Basement' : 'Upper Floor';
       this.setNotice(`${floorName} unlocked! Ready for Phase 2 customization.`, 'ok');

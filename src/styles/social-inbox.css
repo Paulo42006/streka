@@ -493,18 +493,53 @@
 
 /* --- ProfileModal: Tabs, Inline Send Gift Form & Achievements --- */
 .pm-card.pm-card-wide {
-  width: min(640px, 95vw);
-  max-height: 88vh;
+  width: min(680px, 95vw);
+  max-height: min(88vh, 820px);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.pm-card.pm-card-wide.pm-tab-achievements {
+  width: min(920px, 95vw);
+  height: min(88vh, 820px);
+  max-height: min(88vh, 820px);
+}
+
+.pm-card.pm-tab-achievements .pm-head {
+  padding-bottom: 6px;
+  gap: 11px;
+  flex-shrink: 0;
+}
+
+.pm-card.pm-tab-achievements .pm-avatar-wrap {
+  width: 54px;
+  height: 66px;
+  flex-shrink: 0;
+}
+
+.pm-card.pm-tab-achievements .pm-avatar-canvas {
+  width: 50px;
+  height: 62px;
+}
+
+.pm-card.pm-tab-achievements .pm-subline {
+  margin-top: 2px;
+  font-size: 11px;
 }
 
 .pm-tabs {
   display: flex;
   gap: 6px;
-  margin: 10px 0 8px;
+  margin: 8px 0 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  padding-bottom: 8px;
+  padding-bottom: 7px;
+  flex-shrink: 0;
+}
+
+.pm-card.pm-tab-achievements .pm-tabs {
+  margin: 6px 0 7px;
+  padding-bottom: 6px;
 }
 
 .pm-tab-btn {
@@ -606,17 +641,25 @@
 }
 
 /* --- ProfileModal Achievements View --- */
+.pm-ach-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .pm-ach-summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 12px;
+  padding: 7px 11px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.035);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  margin-bottom: 8px;
+  margin-bottom: 7px;
   font-size: 12.5px;
+  flex-shrink: 0;
 }
 
 .pm-ach-summary b {
@@ -639,9 +682,14 @@
 
 .pm-ach-filters {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
-  margin-bottom: 9px;
+  margin-bottom: 8px;
+  padding-bottom: 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  flex-shrink: 0;
 }
 
 .pm-ach-pill {
@@ -652,6 +700,8 @@
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -666,13 +716,56 @@
 }
 
 .pm-ach-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  max-height: 360px;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-content: start;
   overflow-y: auto;
   padding-right: 4px;
   scrollbar-width: thin;
+}
+
+@media (max-width: 720px) {
+  .pm-ach-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Main menu PROFILE tab Achievements & Full Profile shortcut bar */
+.profile-ach-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(245, 185, 66, 0.09), rgba(16, 20, 28, 0.85));
+  border: 1px solid rgba(245, 185, 66, 0.28);
+}
+
+.profile-ach-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.profile-ach-summary b {
+  font-family: var(--font-mono);
+  color: var(--gold);
+}
+
+.profile-ach-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
 }
 
 .pm-ach-card {

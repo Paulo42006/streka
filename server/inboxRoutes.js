@@ -430,10 +430,11 @@ export function registerInboxRoutes(app, deps) {
 
       // Atomically validate & deduct from sender balance first
       const deduct = await economy.adjustBalance(senderId, -rawAmount, { userToken: caller.token });
-      if (!deduct || !deduct.ok) {
-        res.status(400).json({
-          error: deduct?.error || 'Insufficient Strekas balance.',
-          senderBalance: typeof deduct?.balance === 'number' ? deduct.balance : undefined,
+      if (!deduct || !deduct.ok || typeof deduct.balance !== 'number' || !Number.isFinite(deduct.balance) || deduct.balance < 0) {
+        const status = deduct?.balance === null ? 503 : 400;
+        res.status(status).json({
+          error: deduct?.error || 'Could not verify or deduct Strekas balance.',
+          senderBalance: typeof deduct?.balance === 'number' && Number.isFinite(deduct.balance) ? deduct.balance : undefined,
         });
         return;
       }
@@ -586,7 +587,7 @@ export function registerInboxRoutes(app, deps) {
 
       // Credit recipient AFTER exclusively transitioning status to claimed
       const credit = await economy.adjustBalance(userId, claimedGift.amount, { userToken: caller.token });
-      if (!credit || !credit.ok) {
+      if (!credit || !credit.ok || typeof credit.balance !== 'number' || !Number.isFinite(credit.balance) || credit.balance < 0) {
         // Roll back claim status on credit error
         if (persistedInDb && canUseTable('inbox_gifts')) {
           await sbRest('inbox_gifts', `?id=eq.${encodeURIComponent(giftId)}`, {

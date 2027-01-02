@@ -749,13 +749,13 @@ export function registerBunkerRoutes(app, deps) {
         }
 
         const charge = await economy.adjustBalance(userId, -floorDef.unlockPrice, { userToken: token });
-        if (!charge || !charge.ok) {
+        if (!charge || !charge.ok || typeof charge.balance !== 'number' || !Number.isFinite(charge.balance) || charge.balance < 0) {
           return {
-            status: 402,
+            status: charge?.balance === null ? 503 : 402,
             payload: {
               ok: false,
               error: charge?.error || `Need ${floorDef.unlockPrice} Strekas to unlock ${floorDef.name}.`,
-              balance: charge?.balance ?? null,
+              balance: typeof charge?.balance === 'number' && Number.isFinite(charge.balance) ? charge.balance : null,
             },
           };
         }
@@ -819,13 +819,13 @@ export function registerBunkerRoutes(app, deps) {
         }
 
         const charge = await economy.adjustBalance(userId, -item.price, { userToken: token });
-        if (!charge || !charge.ok) {
+        if (!charge || !charge.ok || typeof charge.balance !== 'number' || !Number.isFinite(charge.balance) || charge.balance < 0) {
           return {
-            status: 402,
+            status: charge?.balance === null ? 503 : 402,
             payload: {
               ok: false,
               error: charge?.error || `Need ${item.price} Strekas to purchase this item.`,
-              balance: charge?.balance ?? null,
+              balance: typeof charge?.balance === 'number' && Number.isFinite(charge.balance) ? charge.balance : null,
             },
           };
         }

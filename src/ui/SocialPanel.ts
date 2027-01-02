@@ -1,6 +1,7 @@
 import { KITS, getKit } from '../data/kits';
 import type { Profile } from '../data/storage';
 import type { NetworkClient } from '../network/NetworkClient';
+import { buildAchievementViewForSelf } from '../services/achievements';
 import { isAdminAccount, renderStyledNameHtml } from '../services/admin';
 import {
   fetchDirectMessages,
@@ -31,7 +32,16 @@ export interface SocialCallbacks {
   onRender: () => void;
   onUiSound: () => void;
   onAccountChanged: () => void;
-  onOpenPlayerProfile?: (target: { userId?: string; name: string; level?: number; statusLabel?: string }) => void;
+  onOpenPlayerProfile?: (target: {
+    userId?: string;
+    guestId?: string;
+    isGuest?: boolean;
+    isSelf?: boolean;
+    initialTab?: 'overview' | 'achievements';
+    name: string;
+    level?: number;
+    statusLabel?: string;
+  }) => void;
 }
 
 export function formatTimePlayed(totalSec: number): string {
@@ -423,6 +433,7 @@ export class SocialPanel {
     const favKit = getKit(s.favoriteKit || p.data.kit);
     const joined = formatJoinDate(this.account?.createdAt || p.data.createdAt);
     const played = formatTimePlayed(s.timePlayedSec);
+    const achSummary = buildAchievementViewForSelf(p, 'all');
 
     const kitBreakdown = KITS.map((k) => {
       const count = s.kitUsage?.[k.id] ?? 0;
@@ -474,6 +485,17 @@ export class SocialPanel {
               <span class="field-label" style="margin:0;">Kit Deployments:</span>
               <div class="prof-kit-list">${kitBreakdown}</div>
             </div>
+          </div>
+        </div>
+
+        <div class="profile-ach-bar">
+          <div class="profile-ach-summary">
+            <span>🏆 Achievements: <b>${achSummary.unlockedCount} / ${achSummary.total}</b></span>
+            <span class="pm-ach-trophy-count">🏆 ${achSummary.trophiesUnlocked}/${achSummary.trophiesTotal} Bunker Trophies</span>
+          </div>
+          <div class="profile-ach-actions">
+            <button type="button" class="mkt-btn pm-gift-btn" data-social-act="open-self-achievements">🏆 View Achievements</button>
+            <button type="button" class="mkt-btn pm-bunker-btn" data-social-act="open-self-profile">${p.isGuest ? '👤 Full Profile' : '🏰 Full Profile & My Bunker'}</button>
           </div>
         </div>
 
@@ -837,6 +859,32 @@ export class SocialPanel {
         this.searchBusy = false;
         this.cb.onRender();
       }
+    });
+
+    root.querySelector('[data-social-act="open-self-achievements"]')?.addEventListener('click', () => {
+      this.cb.onUiSound();
+      this.cb.onOpenPlayerProfile?.({
+        name: this.profile.data.name,
+        userId: this.account?.userId,
+        guestId: this.profile.isGuest ? this.profile.guestId : undefined,
+        isGuest: this.profile.isGuest,
+        isSelf: true,
+        level: this.profile.level,
+        initialTab: 'achievements',
+      });
+    });
+
+    root.querySelector('[data-social-act="open-self-profile"]')?.addEventListener('click', () => {
+      this.cb.onUiSound();
+      this.cb.onOpenPlayerProfile?.({
+        name: this.profile.data.name,
+        userId: this.account?.userId,
+        guestId: this.profile.isGuest ? this.profile.guestId : undefined,
+        isGuest: this.profile.isGuest,
+        isSelf: true,
+        level: this.profile.level,
+        initialTab: 'overview',
+      });
     });
 
     root.querySelector('[data-social-act="refresh-friends"]')?.addEventListener('click', () => {

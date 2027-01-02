@@ -43,6 +43,7 @@ export interface ProfileTarget {
   isBot?: boolean;
   isAdmin?: boolean;
   isSelf?: boolean;
+  initialTab?: 'overview' | 'achievements';
   skin?: SkinLoadout;
   statusLabel?: string;
   botPersonality?: BotPersonality;
@@ -164,7 +165,7 @@ export class ProfileModal {
     this.cloudData = null;
     this.actionBusy = false;
     this.actionNotice = '';
-    this.activeTab = 'overview';
+    this.activeTab = target.initialTab === 'achievements' ? 'achievements' : 'overview';
     this.achCategory = 'all';
     this.giftFormOpen = false;
     this.giftAmountDraft = '100';
@@ -534,7 +535,7 @@ export class ProfileModal {
     }
 
     this.backdrop.innerHTML = `
-      <div class="pm-card pm-card-wide">
+      <div class="pm-card pm-card-wide ${this.activeTab === 'achievements' ? 'pm-tab-achievements' : ''}">
         <div class="pm-head">
           <div class="pm-avatar-wrap">
             <canvas class="pm-avatar-canvas" width="76" height="96"></canvas>
@@ -655,12 +656,14 @@ export class ProfileModal {
       .join('');
 
     return `
-      <div class="pm-ach-summary">
-        <span>Unlocked <b>${view.unlockedCount} / ${view.total}</b> Achievements</span>
-        <span class="pm-ach-trophy-count">🏆 ${view.trophiesUnlocked} / ${view.trophiesTotal} Bunker Trophies</span>
+      <div class="pm-ach-panel">
+        <div class="pm-ach-summary">
+          <span>Unlocked <b>${view.unlockedCount} / ${view.total}</b> Achievements</span>
+          <span class="pm-ach-trophy-count">🏆 ${view.trophiesUnlocked} / ${view.trophiesTotal} Bunker Trophies</span>
+        </div>
+        <div class="pm-ach-filters">${filterBtns}</div>
+        <div class="pm-ach-list">${cardsHtml}</div>
       </div>
-      <div class="pm-ach-filters">${filterBtns}</div>
-      <div class="pm-ach-list">${cardsHtml}</div>
     `;
   }
 
@@ -738,6 +741,7 @@ export class ProfileModal {
       this.giftFeedbackErr = false;
       this.render();
       try {
+        const prevCoins = Math.max(0, Math.round(Number(this.deps.profile.data.coins) || 0));
         const token = (await (this.deps.getAccessToken ?? this.deps.getAdminAccessToken)?.()) || '';
         const res = await sendInboxGift(token, {
           recipientUserId: targetUserId,
@@ -745,10 +749,16 @@ export class ProfileModal {
           amount,
           message: this.giftMsgDraft.trim().slice(0, 140),
         });
-        if (typeof res.senderBalance === 'number' && Number.isFinite(res.senderBalance)) {
-          this.deps.profile.data.coins = Math.max(0, Math.round(res.senderBalance));
+        const expectedLocalNext = Math.max(0, prevCoins - amount);
+        if (
+          typeof res.senderBalance === 'number' &&
+          Number.isFinite(res.senderBalance) &&
+          res.senderBalance >= 0 &&
+          !(prevCoins > amount && res.senderBalance === 0)
+        ) {
+          this.deps.profile.data.coins = Math.round(res.senderBalance);
         } else {
-          this.deps.profile.data.coins = Math.max(0, this.deps.profile.data.coins - amount);
+          this.deps.profile.data.coins = expectedLocalNext;
         }
         this.deps.profile.save();
         void flushCloudProfileSync(this.deps.profile);

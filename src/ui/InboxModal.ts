@@ -472,10 +472,12 @@ export class InboxModal {
           // Update local gift record & balance immediately
           const idx = this.bundle.gifts.findIndex((g) => g.id === giftId);
           if (idx >= 0) this.bundle.gifts[idx] = res.gift;
-          if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance)) {
+          const prevCoins = Math.max(0, Math.round(Number(this.deps.profile.data.coins) || 0));
+          const expectedMin = prevCoins + Math.max(0, Math.round(res.gift.amount));
+          if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance) && res.newBalance >= res.gift.amount) {
             this.deps.profile.data.coins = Math.max(0, Math.round(res.newBalance));
           } else {
-            this.deps.profile.data.coins = Math.max(0, Math.round(this.deps.profile.data.coins + res.gift.amount));
+            this.deps.profile.data.coins = expectedMin;
           }
           this.deps.profile.save();
           void flushCloudProfileSync(this.deps.profile);

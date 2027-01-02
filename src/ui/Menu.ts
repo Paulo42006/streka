@@ -75,7 +75,16 @@ export interface MenuCallbacks {
   onOpenAdmin?: () => void;
   onOpenInbox?: () => void;
   onIdentityChanged?: () => void;
-  onOpenPlayerProfile?: (target: { userId?: string; name: string; level?: number; statusLabel?: string }) => void;
+  onOpenPlayerProfile?: (target: {
+    userId?: string;
+    guestId?: string;
+    isGuest?: boolean;
+    isSelf?: boolean;
+    initialTab?: 'overview' | 'achievements';
+    name: string;
+    level?: number;
+    statusLabel?: string;
+  }) => void;
 }
 
 const ROULETTE_TOTAL_CARDS = 46;
